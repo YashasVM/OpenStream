@@ -14,6 +14,7 @@ import dev.openstream.app.stream.VideoQuality
 
 class SettingsActivity : Activity() {
     private lateinit var qualityGroup: RadioGroup
+    private lateinit var adaptiveSwitch: Switch
     private lateinit var microphoneSwitch: Switch
     private lateinit var keepAwakeSwitch: Switch
     private lateinit var listeningPort: EditText
@@ -24,6 +25,7 @@ class SettingsActivity : Activity() {
         setContentView(R.layout.activity_settings)
 
         qualityGroup = findViewById(R.id.settingsQuality)
+        adaptiveSwitch = findViewById(R.id.settingsAdaptive)
         microphoneSwitch = findViewById(R.id.settingsMicrophone)
         keepAwakeSwitch = findViewById(R.id.settingsKeepAwake)
         listeningPort = findViewById(R.id.settingsListeningPort)
@@ -35,6 +37,7 @@ class SettingsActivity : Activity() {
             VideoQuality.Balanced -> R.id.qualityBalanced
             VideoQuality.High -> R.id.qualityHigh
         })
+        adaptiveSwitch.isChecked = prefs.getBoolean(KEY_ADAPTIVE_BITRATE, true)
         microphoneSwitch.isChecked = prefs.getBoolean(KEY_MICROPHONE_ENABLED, true)
         keepAwakeSwitch.isChecked = prefs.getBoolean(KEY_KEEP_AWAKE, false)
         listeningPort.setText(prefs.getInt(KEY_LISTENING_PORT, ConnectionTarget.DEFAULT_PORT).toString())
@@ -58,6 +61,7 @@ class SettingsActivity : Activity() {
         }
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putString(KEY_VIDEO_QUALITY, quality.name)
+            .putBoolean(KEY_ADAPTIVE_BITRATE, adaptiveSwitch.isChecked)
             .putBoolean(KEY_MICROPHONE_ENABLED, microphoneSwitch.isChecked)
             .putBoolean(KEY_KEEP_AWAKE, keepAwakeSwitch.isChecked)
             .putInt(KEY_LISTENING_PORT, port)
@@ -84,6 +88,7 @@ class SettingsActivity : Activity() {
         const val PREFS_NAME = "shin_settings"
         const val KEY_LISTENING_PORT = "listening_port"
         const val KEY_VIDEO_QUALITY = "video_quality"
+        const val KEY_ADAPTIVE_BITRATE = "adaptive_bitrate"
         const val KEY_MICROPHONE_ENABLED = "microphone_enabled"
         const val KEY_KEEP_AWAKE = "keep_awake"
         const val EXTRA_SETTINGS_CHANGED = "settings_changed"
