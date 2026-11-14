@@ -72,7 +72,10 @@
                 android:text="Data saver · 720p30 · 8 Mbps"
                 android:textColor="@color/os_text_primary"
                 android:buttonTint="@color/os_accent" />
-        </RadioGroup>
+        <RadioButton android:id="@+id/qualityUsb4k" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp" android:text="USB · 4K SDR · 30 fps" android:textColor="@color/os_text_primary" android:buttonTint="@color/os_accent" />
+<RadioButton android:id="@+id/qualityUsbHdr" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp" android:text="USB · 1080p HLG10 HDR · 30 fps" android:textColor="@color/os_text_primary" android:buttonTint="@color/os_accent" />
+<RadioButton android:id="@+id/qualityUsb4kHdr" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp" android:text="USB · 4K HLG10 HDR · 30 fps" android:textColor="@color/os_text_primary" android:buttonTint="@color/os_accent" />
+</RadioGroup>
 
         <TextView
             android:layout_width="match_parent"
@@ -83,7 +86,7 @@
             android:layout_marginBottom="20dp" />
 
         <Switch android:id="@+id/settingsAdaptive" android:layout_width="match_parent" android:layout_height="56dp" android:text="Adaptive bitrate · respond to SRT congestion" android:textColor="@color/os_text_primary" />
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="4K SDR requires a verified USB route, camera and hardware encoder support, and receiver capability confirmation. It is unavailable until receiver negotiation is complete. HDR is unavailable: the current AVC pipeline does not provide 10-bit capture, Main10 encoding and HDR receiver signalling. SDR remains active." android:textColor="@color/os_text_secondary" android:layout_marginBottom="16dp" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="USB modes require a compatible OBS receiver and a directly attached, verified USB network peer. Unsupported cameras, encoders or routes are rejected with a reason. HLG10 needs Android 13 and a ten-bit camera/HEVC encoder; local preview is paused during HDR. Screen sharing uses SDR only." android:textColor="@color/os_text_secondary" android:layout_marginBottom="16dp" />
         <Switch
             android:id="@+id/settingsMicrophone"
             android:layout_width="match_parent"

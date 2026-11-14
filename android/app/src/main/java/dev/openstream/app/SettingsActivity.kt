@@ -6,6 +6,8 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.EditText
 import android.widget.RadioGroup
+import android.widget.RadioButton
+import dev.openstream.app.network.HighQualityCapabilities
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -36,12 +38,39 @@ class SettingsActivity : Activity() {
             VideoQuality.DataSaver -> R.id.qualityDataSaver
             VideoQuality.Balanced -> R.id.qualityBalanced
             VideoQuality.High -> R.id.qualityHigh
+            VideoQuality.Usb4k -> R.id.qualityUsb4k
+            VideoQuality.UsbHdr -> R.id.qualityUsbHdr
+            VideoQuality.Usb4kHdr -> R.id.qualityUsb4kHdr
         })
         adaptiveSwitch.isChecked = prefs.getBoolean(KEY_ADAPTIVE_BITRATE, true)
         microphoneSwitch.isChecked = prefs.getBoolean(KEY_MICROPHONE_ENABLED, true)
         keepAwakeSwitch.isChecked = prefs.getBoolean(KEY_KEEP_AWAKE, false)
         listeningPort.setText(prefs.getInt(KEY_LISTENING_PORT, ConnectionTarget.DEFAULT_PORT).toString())
         showVersionInfo()
+        val cameraId = intent.getStringExtra("cameraId")
+        val modes = listOf(R.id.qualityUsb4k, R.id.qualityUsbHdr, R.id.qualityUsb4kHdr)
+        modes.forEach { findViewById<RadioButton>(it).isEnabled = false }
+        Thread({
+            val supports = if (cameraId == null) modes.map {
+                HighQualityCapabilities.Support(false, "Select a camera before checking this mode")
+            } else listOf(
+                HighQualityCapabilities.camera4kSdr(this, cameraId, 30, 35_000_000),
+                HighQualityCapabilities.hdr(this, cameraId),
+                HighQualityCapabilities.hdr(this, cameraId, 3840, 2160, 30, 40_000_000),
+            )
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                modes.zip(supports).forEach { (id, support) ->
+                    findViewById<RadioButton>(id).apply {
+                        isEnabled = support.available
+                        if (!support.available) {
+                            text = "$text\n${support.reason}"
+                            if (isChecked) qualityGroup.check(R.id.qualityBalanced)
+                        }
+                    }
+                }
+            }
+        }, "OpenStreamModeCapabilities").start()
 
         findViewById<TextView>(R.id.btnSaveSettings).setOnClickListener { saveSettings() }
         findViewById<TextView>(R.id.btnBackSettings).setOnClickListener { finish() }
@@ -57,6 +86,9 @@ class SettingsActivity : Activity() {
         val quality = when (qualityGroup.checkedRadioButtonId) {
             R.id.qualityDataSaver -> VideoQuality.DataSaver
             R.id.qualityBalanced -> VideoQuality.Balanced
+            R.id.qualityUsb4k -> VideoQuality.Usb4k
+            R.id.qualityUsbHdr -> VideoQuality.UsbHdr
+            R.id.qualityUsb4kHdr -> VideoQuality.Usb4kHdr
             else -> VideoQuality.High
         }
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
