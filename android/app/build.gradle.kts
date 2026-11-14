@@ -32,6 +32,7 @@ val developmentVersionCode = maxOf(
 android {
     namespace = "dev.openstream.app"
     compileSdk = 35
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         // Keep the published OpenStream identity so existing installs update
