@@ -919,6 +919,7 @@ struct OpenStreamSource {
   double camera_zoom_min = 1.0;
   double camera_zoom_max = 10.0;
   double battery_temperature = NAN;
+  std::string camera_pro_state = "{}";
   bool camera_torch_available = false;
   bool camera_torch_enabled = false;
   bool camera_status_fetch_pending = false;
@@ -1214,6 +1215,7 @@ void set_active_phone(OpenStreamSource *ctx, std::optional<PhoneDevice> phone) {
   if (changed) {
     ctx->available_camera_lenses.clear();
     ctx->current_camera_lens.clear();
+    ctx->camera_pro_state = "{}";
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
   }
@@ -1246,6 +1248,7 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
     ctx->available_camera_lenses.clear();
     ctx->current_camera_lens.clear();
+    ctx->camera_pro_state = "{}";
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
     return false;
@@ -1294,11 +1297,15 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
           ctx->active_phone->control_port != port) return;
       ctx->available_camera_lenses = received ? std::move(labels) : std::vector<std::string>{};
       ctx->current_camera_lens = received ? current : std::string{};
+      const auto pro = control_json_value(response, "cameraControls");
+      ctx->camera_pro_state = received && pro.isObject()
+          ? QJsonDocument(pro.toObject()).toJson(QJsonDocument::Compact).toStdString() : "{}";
       const auto temperature = control_json_value(response, "batteryTemperatureC");
       ctx->battery_temperature = received && temperature.isDouble() ? temperature.toDouble() : NAN;
       if (received && torch_available_value.isBool()) {
         ctx->camera_torch_available = torch_available_value.toBool();
       } else if (!received) {
+        ctx->camera_pro_state = "{}";
         ctx->camera_torch_available = false;
         ctx->camera_torch_enabled = false;
       }
@@ -2965,4 +2972,15 @@ double openstream_camera_temperature(obs_source_t *source) {
     std::lock_guard<std::mutex> lock(owned->settings_mutex);
     return owned->battery_temperature;
   });
+}
+
+const char *openstream_camera_pro_state(obs_source_t *source) {
+  thread_local std::string state;
+  state = "{}";
+  forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) {
+    if (!owned) return;
+    std::lock_guard<std::mutex> lock(owned->settings_mutex);
+    state = owned->camera_pro_state;
+  });
+  return state.c_str();
 }

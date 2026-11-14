@@ -109,7 +109,7 @@ void start_release_probe(ReleaseProbe &probe) {
 void test_async_camera_status_loads_phone_lenses_and_zoom_range() {
   ReleaseProbe probe;
   probe.response_body =
-      R"({"zoom":0.6,"zoomMin":0.6,"zoomMax":8.0,"currentLens":"0.6×","availableLenses":["0.6×","1×","3×","5×","Front"],"torchAvailable":true,"torchEnabled":false})";
+      R"({"zoom":0.6,"zoomMin":0.6,"zoomMax":8.0,"currentLens":"0.6×","availableLenses":["0.6×","1×","3×","5×","Front"],"torchAvailable":true,"torchEnabled":false,"cameraControls":{"exposureMin":-12,"exposureMax":12,"aeLock":true,"focusLocked":false}})";
   start_release_probe(probe);
   std::future<std::string> request = probe.request.get_future();
 
@@ -145,6 +145,11 @@ void test_async_camera_status_loads_phone_lenses_and_zoom_range() {
           "phone zoom value or per-lens limits were not applied");
   require(context->camera_torch_available && !context->camera_torch_enabled,
           "torch availability or state was not parsed from phone status");
+  const auto controls = QJsonDocument::fromJson(QByteArray::fromStdString(context->camera_pro_state)).object();
+  require(controls.value("exposureMin").toInt() == -12 && controls.value("aeLock").toBool(),
+          "pro control capabilities were not preserved in the dock status cache");
+  set_active_phone(context.get(), std::nullopt);
+  require(context->camera_pro_state == "{}", "pro controls from the prior phone leaked into a new selection");
   context->camera_controls->stop();
 }
 

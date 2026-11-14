@@ -6,6 +6,9 @@
 #include <QAbstractButton>
 #include <QButtonGroup>
 #include <QComboBox>
+#include <QCheckBox>
+#include <QSpinBox>
+#include <QJsonArray>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QFrame>
@@ -217,6 +220,66 @@ class OpenStreamDock final : public QWidget {
       send("/identify", R"({"label":"OBS"})");
     });
 
+    auto *pro = new QFormLayout();
+    exposure_ = new QSpinBox(this);
+    exposure_->setAccessibleName("Exposure compensation steps");
+    pro->addRow("Exposure steps", exposure_);
+    connect(exposure_, &QSpinBox::valueChanged, this, [this](int value) {
+      sendPro({{"command", "exposure"}, {"value", value}});
+    });
+    ae_lock_ = new QCheckBox("Lock exposure", this);
+    awb_lock_ = new QCheckBox("Lock white balance", this);
+    focus_lock_ = new QCheckBox("Lock focus", this);
+    for (auto pair : {std::make_pair(ae_lock_, "aeLock"), std::make_pair(awb_lock_, "awbLock"), std::make_pair(focus_lock_, "focusLock")}) {
+      pro->addRow(pair.first);
+      connect(pair.first, &QCheckBox::toggled, this, [this, command = pair.second](bool enabled) {
+        sendPro({{"command", command}, {"enabled", enabled}});
+      });
+    }
+    white_balance_ = new QComboBox(this);
+    white_balance_->setAccessibleName("White balance preset");
+    pro->addRow("White balance", white_balance_);
+    connect(white_balance_, &QComboBox::activated, this, [this](int index) {
+      sendPro({{"command", "whiteBalance"}, {"mode", white_balance_->itemData(index).toInt()}});
+    });
+    focus_x_ = new QDoubleSpinBox(this);
+    focus_y_ = new QDoubleSpinBox(this);
+    for (auto *coordinate : {focus_x_, focus_y_}) { coordinate->setRange(0, 1); coordinate->setSingleStep(.05); coordinate->setValue(.5); }
+    focus_x_->setAccessibleName("Focus sensor horizontal coordinate");
+    focus_y_->setAccessibleName("Focus sensor vertical coordinate");
+    pro->addRow("Focus sensor X", focus_x_);
+    pro->addRow("Focus sensor Y", focus_y_);
+    focus_at_ = new QPushButton("Focus at point", this);
+    pro->addRow(focus_at_);
+    connect(focus_at_, &QPushButton::clicked, this, [this] {
+      sendPro({{"command", "focus"}, {"x", focus_x_->value()}, {"y", focus_y_->value()}});
+    });
+    manual_focus_ = new QDoubleSpinBox(this);
+    manual_focus_->setAccessibleName("Manual focus diopters");
+    manual_focus_->setDecimals(2);
+    pro->addRow("Focus diopters", manual_focus_);
+    manual_focus_apply_ = new QPushButton("Apply manual focus", this);
+    pro->addRow(manual_focus_apply_);
+    connect(manual_focus_apply_, &QPushButton::clicked, this, [this] {
+      sendPro({{"command", "manualFocus"}, {"diopters", manual_focus_->value()}});
+    });
+    shutter_ = new QDoubleSpinBox(this);
+    shutter_->setAccessibleName("Manual shutter milliseconds");
+    shutter_->setDecimals(3);
+    iso_ = new QSpinBox(this);
+    iso_->setAccessibleName("Manual ISO");
+    pro->addRow("Shutter ms", shutter_);
+    pro->addRow("ISO", iso_);
+    manual_exposure_apply_ = new QPushButton("Apply manual exposure", this);
+    pro->addRow(manual_exposure_apply_);
+    connect(manual_exposure_apply_, &QPushButton::clicked, this, [this] {
+      sendPro({{"command", "manualExposure"}, {"exposureTimeNs", std::round(shutter_->value() * 1000000)}, {"sensitivityIso", iso_->value()}});
+    });
+    auto *reset = new QPushButton("Restore automatic camera", this);
+    pro->addRow(reset);
+    connect(reset, &QPushButton::clicked, this, [this] { sendPro({{"command", "reset"}}); });
+    controls_layout->addLayout(pro);
+
     layout->addWidget(controls_group);
 
     layout->addStretch();
@@ -418,7 +481,58 @@ class OpenStreamDock final : public QWidget {
     }
   }
 
+  void sendPro(const QJsonObject &body) {
+    const auto json = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    send("/camera", json.constData());
+  }
+
+  void refreshProState(obs_source_t *source) {
+    const auto state = QJsonDocument::fromJson(openstream_camera_pro_state(source)).object();
+    const bool available = !state.isEmpty();
+    {
+      QSignalBlocker block(exposure_);
+      exposure_->setRange(state.value("exposureMin").toInt(), state.value("exposureMax").toInt());
+      exposure_->setEnabled(available && exposure_->minimum() < exposure_->maximum());
+      if (!exposure_->hasFocus()) exposure_->setValue(state.value("exposureCompensation").toInt());
+      exposure_->setToolTip("One step = " + QString::number(state.value("exposureStep").toDouble()) + " EV");
+    }
+    const char *capabilities[] = {"aeLock", "awbLock", "focusLock"};
+    const char *values[] = {"aeLocked", "awbLocked", "focusLocked"};
+    QCheckBox *locks[] = {ae_lock_, awb_lock_, focus_lock_};
+    for (int i = 0; i < 3; ++i) {
+      QSignalBlocker block(locks[i]);
+      locks[i]->setEnabled(state.value(capabilities[i]).toBool());
+      locks[i]->setChecked(state.value(values[i]).toBool());
+    }
+    {
+      QSignalBlocker block(white_balance_);
+      white_balance_->clear();
+      const QStringList names = {"Off", "Auto", "Incandescent", "Fluorescent", "Warm fluorescent", "Daylight", "Cloudy", "Twilight", "Shade"};
+      for (const auto mode : state.value("whiteBalanceModes").toArray()) {
+        const int value = mode.toInt();
+        white_balance_->addItem(value >= 0 && value < names.size() ? names[value] : QString::number(value), value);
+      }
+      white_balance_->setCurrentIndex(white_balance_->findData(state.value("whiteBalanceMode").toInt()));
+      white_balance_->setEnabled(white_balance_->count() > 0);
+    }
+    focus_at_->setEnabled(state.value("tapFocus").toBool());
+    focus_x_->setEnabled(focus_at_->isEnabled());
+    focus_y_->setEnabled(focus_at_->isEnabled());
+    const double max_focus = state.value("focusMaxDiopters").toDouble();
+    manual_focus_->setRange(0, max_focus);
+    manual_focus_->setEnabled(max_focus > 0);
+    manual_focus_apply_->setEnabled(max_focus > 0);
+    const double min_time = state.value("exposureTimeMinNs").toDouble() / 1000000;
+    const double max_time = state.value("exposureTimeMaxNs").toDouble() / 1000000;
+    shutter_->setRange(min_time, max_time);
+    iso_->setRange(state.value("isoMin").toInt(), state.value("isoMax").toInt());
+    shutter_->setEnabled(min_time > 0);
+    iso_->setEnabled(min_time > 0);
+    manual_exposure_apply_->setEnabled(min_time > 0);
+  }
+
   void refreshTorchState(obs_source_t *source) {
+    refreshProState(source);
     const double temperature = openstream_camera_temperature(source);
     temperature_->setText(std::isfinite(temperature)
         ? "Battery temperature: " + QString::number(temperature, 'f', 1) + " °C"
@@ -509,6 +623,19 @@ class OpenStreamDock final : public QWidget {
   QHBoxLayout *lens_buttons_layout_ = nullptr;
   QButtonGroup *lens_button_group_ = nullptr;
   QStringList lens_labels_ = {QStringLiteral("__loading__")};
+  QSpinBox *exposure_ = nullptr;
+  QCheckBox *ae_lock_ = nullptr;
+  QCheckBox *awb_lock_ = nullptr;
+  QCheckBox *focus_lock_ = nullptr;
+  QComboBox *white_balance_ = nullptr;
+  QDoubleSpinBox *focus_x_ = nullptr;
+  QDoubleSpinBox *focus_y_ = nullptr;
+  QPushButton *focus_at_ = nullptr;
+  QDoubleSpinBox *manual_focus_ = nullptr;
+  QPushButton *manual_focus_apply_ = nullptr;
+  QDoubleSpinBox *shutter_ = nullptr;
+  QSpinBox *iso_ = nullptr;
+  QPushButton *manual_exposure_apply_ = nullptr;
   QPushButton *torch_on_ = nullptr;
   QPushButton *torch_off_ = nullptr;
   QLabel *torch_status_ = nullptr;
