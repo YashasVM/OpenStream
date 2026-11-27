@@ -2210,6 +2210,8 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   MediaClock media_clock;
   uint64_t video_frames_output = 0;
   uint64_t audio_frames_output = 0;
+  uint64_t consecutive_stale_video = 0;
+  constexpr uint64_t kStaleVideoReanchorThreshold = 10;
 
   const auto drain_video = [&]() -> int {
     while (!ctx->stop_requested.load()) {
@@ -2223,42 +2225,11 @@ uint64_t decode_packets(OpenStreamSource *ctx,
              av_error(result).c_str());
         return result;
       }
-      const auto source_ns = source_timestamp_ns(frame.get(), video_stream);
-      bool video_discontinuity = false;
-      const auto timestamp_ns = source_ns
-                                    ? media_clock.map(*source_ns, os_gettime_ns(),
-                                                      &video_discontinuity,
-                                                      MediaClock::Stream::Video)
-                                    : std::nullopt;
-      if (video_discontinuity) {
-        blog(LOG_WARNING,
-             "[OpenStream] MediaClock discontinuity: video gap surfaced "
-             "(jump exceeded %lld ms; total media gaps=%" PRIu64 ")",
-             static_cast<long long>(MediaClock::kMaxJumpNs / 1'000'000),
-             media_clock.gap_count());
-      }
-      if (!timestamp_ns) {
-        blog(LOG_WARNING,
-             "[OpenStream] Dropping video frame without a usable source timestamp (media gap surfaced)");
-        av_frame_unref(frame.get());
-        continue;
-      }
-      if (stream_timestamp_is_stale(*timestamp_ns)) {
-        const uint64_t dropped = ++ctx->stale_video_frames;
-        if (dropped == 1 || dropped % 60 == 0) {
-          blog(LOG_WARNING,
-               "[OpenStream] Dropped stale video frame(s): %" PRIu64
-               " (receiver backlog exceeded %u ms; media gap surfaced)",
-               dropped,
-               static_cast<unsigned>(kMaximumMediaBacklogNs / 1'000'000));
-        }
-        av_frame_unref(frame.get());
-        continue;
-      }
+      const uint64_t out_timestamp_ns = os_gettime_ns();
       if (output_decoded_frame(ctx,
                                video_decoder_ctx,
                                frame.get(),
-                               *timestamp_ns,
+                               out_timestamp_ns,
                                &sws_ctx,
                                &bgra_buffer)) {
         ++video_frames_output;
@@ -2297,42 +2268,10 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         return AVERROR(EINVAL);
       }
 
-      const auto source_ns = source_timestamp_ns(audio_frame.get(), audio_stream);
-      bool audio_discontinuity = false;
-      const auto timestamp_ns = source_ns
-                                    ? media_clock.map(*source_ns, os_gettime_ns(),
-                                                      &audio_discontinuity,
-                                                      MediaClock::Stream::Audio)
-                                    : std::nullopt;
-      if (audio_discontinuity) {
-        blog(LOG_WARNING,
-             "[OpenStream] MediaClock discontinuity: audio gap surfaced "
-             "(jump exceeded %lld ms; total media gaps=%" PRIu64 ")",
-             static_cast<long long>(MediaClock::kMaxJumpNs / 1'000'000),
-             media_clock.gap_count());
-      }
-      if (!timestamp_ns) {
-        blog(LOG_WARNING,
-             "[OpenStream] Dropping audio frame without a usable source timestamp (media gap surfaced)");
-        av_frame_unref(audio_frame.get());
-        continue;
-      }
-      if (stream_timestamp_is_stale(*timestamp_ns)) {
-        const uint64_t dropped = ++ctx->stale_audio_frames;
-        if (dropped == 1 || dropped % 100 == 0) {
-          blog(LOG_WARNING,
-               "[OpenStream] Dropped stale audio frame(s): %" PRIu64
-               " (audio gap surfaced)",
-               dropped);
-        }
-        av_frame_unref(audio_frame.get());
-        continue;
-      }
-
       struct obs_source_audio obs_audio = {};
       obs_audio.samples_per_sec = sample_rate;
       obs_audio.frames = static_cast<uint32_t>(audio_frame->nb_samples);
-      obs_audio.timestamp = *timestamp_ns;
+      obs_audio.timestamp = os_gettime_ns();
       obs_audio.format = obs_format;
       obs_audio.speakers = speakers;
       for (int i = 0; i < MAX_AV_PLANES && audio_frame->data[i]; i++) {

@@ -103,6 +103,16 @@ class MediaClock {
     return mapped;
   }
 
+  uint64_t reanchor(int64_t source_ns, uint64_t obs_now_ns,
+                    Stream stream = Stream::Generic) {
+    source_origin_ns_ = source_ns;
+    obs_origin_ns_ = obs_now_ns;
+    last_source_ns_.fill(std::nullopt);
+    last_source_ns_[static_cast<std::size_t>(stream)] = source_ns;
+    ++gap_count_;
+    return obs_now_ns;
+  }
+
   uint64_t gap_count() const { return gap_count_; }
 
  private:
