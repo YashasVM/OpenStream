@@ -51,7 +51,7 @@ main > section, .footer { padding-left: var(--pad); padding-right: var(--pad); }
 .hero-tag { color: var(--dim); }
 .hero-gh { justify-self: end; font-weight: 500; transition: color 0.3s; }
 .hero-gh:hover { color: var(--o); }
-.hero-title { display: grid; margin: auto 0 0; padding: 8vh var(--pad) 0; font: 800 clamp(40px, 9.4vw, 168px)/0.88 var(--display); letter-spacing: -0.055em; }
+.hero-title { display: grid; margin: auto 0 clamp(20px, 5svh, 48px); padding: 5svh var(--pad) 0; font: 800 clamp(40px, 9.4vw, 168px)/0.88 var(--display); letter-spacing: -0.055em; }
 .hl { display: flex; align-items: center; gap: 0.15em; }
 .hl-2 { padding-left: 8vw; }
 .hl-3 { justify-content: flex-end; }
@@ -229,7 +229,7 @@ main > section, .footer { padding-left: var(--pad); padding-right: var(--pad); }
   .hero-top { grid-template-columns: 1fr auto; }
   .hero-tag { display: none; }
   .hl-2 { padding-left: 0; }
-  .hero-title { padding-top: 14vh; }
+  .hero-title { padding-top: 9svh; }
   .numbers { grid-template-columns: 1fr; }
   .moves { grid-template-columns: 1fr; }
   .install { border-radius: 28px 28px 0 0; }
