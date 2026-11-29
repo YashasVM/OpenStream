@@ -51,6 +51,38 @@ class AdaptiveBitrateControllerTest {
         assertEquals(3_000_000, control.update(blocked, 2000))
     }
 
+    @Test fun thermalThrottleCapsHighModeBitrateAndRecoversAfterCooldown() {
+        val control = AdaptiveBitrateController(40_000_000) // 4K HLG10 profile
+        assertNull(control.update(sample(0), 0, batteryTemperatureC = 38.0))
+        assertFalse(control.thermallyThrottled)
+        // Entering >= 43.0 C caps bitrate smoothly without dropping the session.
+        val stepped = control.update(sample(1), 1000, batteryTemperatureC = 43.5)
+        assertNotNull(stepped)
+        assertTrue(control.thermallyThrottled)
+        assertTrue(stepped!! <= 28_000_000)
+        // Critical >= 46.0 C further caps to 50% (20 Mbps).
+        val critical = control.update(sample(2), 5000, batteryTemperatureC = 46.5)
+        assertNotNull(critical)
+        assertTrue(critical!! <= 20_000_000)
+        // Hysteresis keeps thermal cap active between 40 C and 43 C.
+        for (i in 3..12) {
+            assertNull(control.update(sample(i), i * 1000L + 4000L, batteryTemperatureC = 41.5))
+        }
+        assertTrue(control.thermallyThrottled)
+        // Once cooled <= 40.0 C, healthy samples allow gradual recovery.
+        var recovered: Int? = null
+        for (i in 13..25) {
+            val next = control.update(sample(i), i * 1000L + 4000L, batteryTemperatureC = 39.5)
+            if (next != null) {
+                recovered = next
+                break
+            }
+        }
+        assertFalse(control.thermallyThrottled)
+        assertNotNull(recovered)
+        assertTrue(recovered!! > critical)
+    }
+
     @Test fun externalBudgetCapClampsImmediatelyAndPreventsOvershootOnRecovery() {
         val control = AdaptiveBitrateController(maxBitrate = 12_000_000, minBitrate = 3_000_000)
         // Live budget cap steps down immediately without waiting for congestion samples.

@@ -23,20 +23,23 @@ class UsbStreamRoute(private val context: Context) {
         val targets = InetAddress.getAllByName(targetHost).filterIsInstance<Inet4Address>()
         val requiredLocal = expectedLocalAddress?.trim()?.takeIf { it.isNotEmpty() }
         var verified: Verified? = null
+        var bestPrefix = -1
         for (target in targets) {
             for (networkInterface in NetworkInterface.getNetworkInterfaces().asSequence()) {
-                val local = networkInterface.inetAddresses.asSequence().filterIsInstance<Inet4Address>()
-                    .firstOrNull { candidate ->
-                        (requiredLocal == null || candidate.hostAddress == requiredLocal) &&
-                        networkInterface.interfaceAddresses.any { address ->
-                            candidate != target && address.address == candidate && sameSubnet(candidate.address, target.address, address.networkPrefixLength.toInt())
-                        }
-                    } ?: continue
                 if (!networkInterface.isUp || networkInterface.isLoopback) continue
-                // Restrict to a directly attached peer. Internet/default routes cannot certify the OBS cable.
-                if (networkInterface.interfaceAddresses.none { address ->
-                    address.address == local && sameSubnet(local.address, target.address, address.networkPrefixLength.toInt())
-                }) continue
+                val matchedAddress = networkInterface.interfaceAddresses
+                    .asSequence()
+                    .mapNotNull { ifaceAddr ->
+                        val candidate = ifaceAddr.address as? Inet4Address ?: return@mapNotNull null
+                        val prefix = ifaceAddr.networkPrefixLength.toInt()
+                        if (candidate == target) return@mapNotNull null
+                        if (requiredLocal != null && candidate.hostAddress != requiredLocal) return@mapNotNull null
+                        if (!sameSubnet(candidate.address, target.address, prefix)) return@mapNotNull null
+                        candidate to prefix
+                    }
+                    .maxByOrNull { it.second } ?: continue
+                val (local, prefix) = matchedAddress
+                if (prefix <= bestPrefix) continue
                 val declaredUsb = Build.VERSION.SDK_INT >= 31 && connectivity.allNetworks.any { network ->
                     val capabilities = connectivity.getNetworkCapabilities(network)
                     capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_USB) == true &&
@@ -62,9 +65,8 @@ class UsbStreamRoute(private val context: Context) {
                 )
                 if (!declaredUsb && !usbDevice && !gadget) continue
                 verified = Verified(checkNotNull(local.hostAddress), networkInterface.name, checkNotNull(target.hostAddress))
-                break
+                bestPrefix = prefix
             }
-            if (verified != null) break
         }
         if (verified == null) Result(null,
             "No verified USB route to OBS. Enable USB tethering and use the computer's USB network address; this Android build may hide USB route evidence.")
@@ -75,7 +77,7 @@ class UsbStreamRoute(private val context: Context) {
 
     /** Recheck before connecting and periodically while live; stop high modes on any mismatch. */
     fun isCurrent(route: Verified, targetPort: Int): Boolean =
-        matches(route, verify(route.targetAddress, targetPort).route)
+        matches(route, verify(route.targetAddress, targetPort, route.localAddress).route)
 
     companion object {
         internal fun matches(expected: Verified, current: Verified?): Boolean = expected == current

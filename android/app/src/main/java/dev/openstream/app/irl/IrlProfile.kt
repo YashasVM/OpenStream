@@ -41,9 +41,9 @@ data class LiveSettings(
 data class SrtPublishUrl(val url: String, val streamId: String?, val passphrase: String?, val latencyMs: Int, val pbkeylen: Int)
 
 object PublishUrl {
-    /** The bundled libsrt is built without HaiCrypt (SRT_ENABLE_ENCRYPTION off). */
-    const val SRT_ENCRYPTION_SUPPORTED = false
-    const val SRT_PASSPHRASE_UNSUPPORTED = "This beta's SRT doesn't support passphrases yet. Remove passphrase= from the URL."
+    /** Bundled libsrt is built with MbedTLS HaiCrypt (SRT_ENABLE_ENCRYPTION on). */
+    const val SRT_ENCRYPTION_SUPPORTED = true
+    const val SRT_PASSPHRASE_UNSUPPORTED = "SRT passphrase encryption is not supported by this build. Remove passphrase= from the URL."
 
     private fun uri(value: String): URI {
         val uri = try { URI(value.trim()) } catch (_: Exception) {

@@ -44,18 +44,45 @@ class SrtStreamClient : EncodedMediaSink {
 
     @Volatile var requiredInterfaceName: String? = null
     @Volatile var requiredPeerAddress: String? = null
+    @Volatile var sessionPassphrase: String? = null
+        set(value) {
+            if (value != null) {
+                val bytes = value.toByteArray(Charsets.UTF_8)
+                require(bytes.size in 10..79 && '\u0000' !in value) {
+                    "SRT passphrase must be 10-79 UTF-8 bytes without NUL"
+                }
+            }
+            field = value
+        }
+    @Volatile var sessionPbkeylen: Int = 32
+        set(value) {
+            require(value in setOf(16, 24, 32)) { "SRT pbkeylen must be 16, 24, or 32" }
+            field = value
+        }
 
-    private fun boundUrl(url: String): String = requiredLocalAddress?.let {
-        url + (if ('?' in url) "&" else "?") + "localaddr=$it" +
-            "&localif=${checkNotNull(requiredInterfaceName).also { name -> require(name.matches(Regex("[a-zA-Z0-9_.-]+"))) }}" +
-            "&peeraddr=${checkNotNull(requiredPeerAddress).also { peer -> require(peer.matches(Regex("[0-9.]+"))) }}"
-    } ?: url
+    internal fun boundUrl(url: String): String {
+        val params = ArrayList<String>(5)
+        requiredLocalAddress?.let { local ->
+            params += "localaddr=$local"
+            params += "localif=${checkNotNull(requiredInterfaceName).also { name -> require(name.matches(Regex("[a-zA-Z0-9_.-]+"))) }}"
+            params += "peeraddr=${checkNotNull(requiredPeerAddress).also { peer -> require(peer.matches(Regex("[0-9.]+"))) }}"
+        }
+        sessionPassphrase?.let { secret ->
+            val encoded = java.net.URLEncoder.encode(secret, "UTF-8").replace("+", "%20")
+            params += "passphrase=$encoded"
+            params += "pbkeylen=$sessionPbkeylen"
+        }
+        if (params.isEmpty()) return url
+        return url + (if ('?' in url) "&" else "?") + params.joinToString("&")
+    }
     private val sessionGeneration = AtomicLong()
     private val operationLock = Any()
     private val stateLock = Any()
 
     val isNativeAvailable: Boolean
         get() = SrtNativeBridge.isAvailable
+    val isEncryptionSupported: Boolean
+        get() = SrtNativeBridge.encryptionSupported()
     val nativeLoadError: Throwable?
         get() = SrtNativeBridge.loadError
     val stats: StreamStats
@@ -445,6 +472,8 @@ private object SrtNativeBridge {
         guardOr("CONFIG: Native SRT library unavailable") { nativeConnectError() }
     fun stats(sessionGeneration: Long): LongArray? =
         guardOr(null) { nativeStats(sessionGeneration)?.takeIf { it.size == 5 } }
+    fun encryptionSupported(): Boolean =
+        guardOr(false) { nativeEncryptionSupported() }
 
     private external fun nativeBeginSession(sessionGeneration: Long)
     private external fun nativeConnect(
@@ -478,4 +507,5 @@ private object SrtNativeBridge {
     private external fun nativeDisconnect(sessionGeneration: Long)
     private external fun nativeConnectError(): String
     private external fun nativeStats(sessionGeneration: Long): LongArray?
+    private external fun nativeEncryptionSupported(): Boolean
 }

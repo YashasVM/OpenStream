@@ -25,4 +25,33 @@ class ReceiverCapabilitiesTest {
         assertEquals("hlg10", ReceiverCapabilities.session(hdr).getString("dynamicRange"))
         assertEquals("video/hevc", ReceiverCapabilities.session(hdr).getString("codec"))
     }
+
+    @Test fun negotiatesPerSessionSrtEncryptionAndFallsBackForLegacyPeers() {
+        val modern = receiver().put("srtEncryption", true).put("srtKeyLengths", org.json.JSONArray("[16,24,32]"))
+        assertTrue(ReceiverCapabilities.supportsSrtEncryption(modern))
+        assertEquals(32, ReceiverCapabilities.preferredSrtKeyLength(modern))
+        assertFalse(ReceiverCapabilities.supportsSrtEncryption(receiver()))
+        assertFalse(ReceiverCapabilities.supportsSrtEncryption(null))
+
+        val aes128Only = receiver().put("srtEncryption", true).put("srtKeyLengths", org.json.JSONArray("[16]"))
+        assertEquals(16, ReceiverCapabilities.preferredSrtKeyLength(aes128Only))
+
+        val key1 = ReceiverCapabilities.generateSessionPassphrase()
+        val key2 = ReceiverCapabilities.generateSessionPassphrase()
+        assertEquals(64, key1.length)
+        assertTrue(key1.matches(Regex("[0-9a-f]{64}")))
+        assertNotEquals(key1, key2)
+
+        val encryptedSession = ReceiverCapabilities.session(StreamConfig.forQuality(VideoQuality.Usb4kHdr), key1, 32)
+        assertTrue(encryptedSession.getBoolean("srtEncryption"))
+        assertEquals(key1, encryptedSession.getString("srtPassphrase"))
+        assertEquals(32, encryptedSession.getInt("srtPbkeylen"))
+        assertEquals(3840, encryptedSession.getInt("width"))
+        assertEquals(2160, encryptedSession.getInt("height"))
+        assertEquals("hlg10", encryptedSession.getString("dynamicRange"))
+
+        val legacySession = ReceiverCapabilities.session(StreamConfig.Default1080p30)
+        assertFalse(legacySession.has("srtPassphrase"))
+        assertFalse(legacySession.has("srtEncryption"))
+    }
 }

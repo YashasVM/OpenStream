@@ -24,6 +24,7 @@
 #include "openstream-control-api.hpp"
 #include "media-clock.hpp"
 #include "control-json.hpp"
+#include "network-routing.hpp"
 #include "wifi-bandwidth-budget.hpp"
 #include <QJsonArray>
 #include "socket-send.hpp"
@@ -432,6 +433,84 @@ std::vector<std::string> discovery_broadcast_addresses() {
   return addresses;
 }
 
+std::vector<openstream::LocalAdapter> local_ipv4_adapters() {
+  std::vector<openstream::LocalAdapter> adapters;
+#ifdef _WIN32
+  ULONG buffer_size = 15 * 1024;
+  std::vector<uint8_t> buffer(buffer_size);
+  IP_ADAPTER_ADDRESSES *list =
+      reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buffer.data());
+  ULONG result = GetAdaptersAddresses(AF_INET,
+                                      GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                          GAA_FLAG_SKIP_DNS_SERVER,
+                                      nullptr,
+                                      list,
+                                      &buffer_size);
+  if (result == ERROR_BUFFER_OVERFLOW) {
+    buffer.assign(buffer_size, 0);
+    list = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buffer.data());
+    result = GetAdaptersAddresses(AF_INET,
+                                  GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                      GAA_FLAG_SKIP_DNS_SERVER,
+                                  nullptr,
+                                  list,
+                                  &buffer_size);
+  }
+  if (result != NO_ERROR) return adapters;
+  for (auto *adapter = list; adapter != nullptr; adapter = adapter->Next) {
+    if (adapter->OperStatus != IfOperStatusUp) continue;
+    bool usb_hint = false;
+    if (adapter->Description) {
+      std::wstring desc(adapter->Description);
+      for (auto &ch : desc) ch = static_cast<wchar_t>(towlower(ch));
+      usb_hint = desc.find(L"rndis") != std::wstring::npos ||
+                 desc.find(L"usb") != std::wstring::npos ||
+                 desc.find(L"ncm") != std::wstring::npos;
+    }
+    for (auto *unicast = adapter->FirstUnicastAddress; unicast != nullptr;
+         unicast = unicast->Next) {
+      auto *addr = reinterpret_cast<sockaddr_in *>(unicast->Address.lpSockaddr);
+      if (!addr) continue;
+      char host[INET_ADDRSTRLEN] = {};
+      if (inet_ntop(AF_INET, &addr->sin_addr, host, sizeof(host)) &&
+          std::strncmp(host, "127.", 4) != 0) {
+        adapters.push_back(openstream::LocalAdapter{
+            host,
+            static_cast<unsigned>(unicast->OnLinkPrefixLength),
+            static_cast<unsigned>(adapter->IfIndex),
+            usb_hint,
+        });
+      }
+    }
+  }
+#else
+  ifaddrs *interfaces = nullptr;
+  if (getifaddrs(&interfaces) != 0) return adapters;
+  for (ifaddrs *iface = interfaces; iface != nullptr; iface = iface->ifa_next) {
+    if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_INET) continue;
+    if ((iface->ifa_flags & IFF_LOOPBACK) != 0 || (iface->ifa_flags & IFF_UP) == 0) continue;
+    char host[INET_ADDRSTRLEN] = {};
+    const auto *addr = reinterpret_cast<sockaddr_in *>(iface->ifa_addr);
+    if (!inet_ntop(AF_INET, &addr->sin_addr, host, sizeof(host))) continue;
+    unsigned prefix = 0;
+    if (iface->ifa_netmask && iface->ifa_netmask->sa_family == AF_INET) {
+      uint32_t mask = ntohl(reinterpret_cast<sockaddr_in *>(iface->ifa_netmask)->sin_addr.s_addr);
+      while ((mask & 0x80000000u) != 0u) {
+        ++prefix;
+        mask <<= 1u;
+      }
+    }
+    const std::string name = iface->ifa_name ? iface->ifa_name : "";
+    const bool usb_hint = name.rfind("usb", 0) == 0 || name.rfind("rndis", 0) == 0 ||
+                          name.rfind("enx", 0) == 0 || name.rfind("ncm", 0) == 0;
+    const unsigned ifindex = iface->ifa_name ? if_nametoindex(iface->ifa_name) : 0u;
+    adapters.push_back(openstream::LocalAdapter{host, prefix, ifindex, usb_hint});
+  }
+  freeifaddrs(interfaces);
+#endif
+  return adapters;
+}
+
 std::string first_pairing_host() {
   for (const std::string &address : local_ipv4_addresses()) {
     if (address != "0.0.0.0") {
@@ -457,6 +536,9 @@ struct PhoneDevice {
   int bitrate_mbps = kDefaultBitrateMbps;
   std::string session_codec;
   std::string session_dynamic_range;
+  std::string session_srt_passphrase;
+  int session_srt_pbkeylen = 32;
+  bool session_srt_encrypted = false;
   bool busy = false;
   std::string reserved_by;
   std::string reservation_token;
@@ -928,14 +1010,26 @@ std::string receiver_capabilities_json() {
   return std::string("{\"version\":1,\"codecs\":[\"video/avc\"") +
       (hevc ? ",\"video/hevc\"" : "") +
       "],\"maxWidth\":3840,\"maxHeight\":2160,\"maxFps\":30,\"dynamicRanges\":[\"sdr\"" +
-      (hevc ? ",\"hlg10\"" : "") + "]}";
+      (hevc ? ",\"hlg10\"" : "") +
+      "],\"srtEncryption\":true,\"srtKeyLengths\":[16,24,32]}";
 }
 
-bool accept_receiver_session(const std::string &response, PhoneDevice &phone) {
+bool accept_receiver_session(const std::string &response,
+                             PhoneDevice &phone,
+                             bool require_encryption = false,
+                             bool *missing_encryption_out = nullptr) {
+  if (missing_encryption_out) *missing_encryption_out = false;
+  phone.session_srt_passphrase.clear();
+  phone.session_srt_pbkeylen = 32;
+  phone.session_srt_encrypted = false;
   const auto value = control_json_value(response, "session");
   if (value.isUndefined()) {
     phone.session_codec.clear();
     phone.session_dynamic_range.clear();
+    if (require_encryption) {
+      if (missing_encryption_out) *missing_encryption_out = true;
+      return false;
+    }
     return true; // Legacy phones remain SDR compatible.
   }
   if (!value.isObject()) return false;
@@ -952,6 +1046,20 @@ bool accept_receiver_session(const std::string &response, PhoneDevice &phone) {
       (*codec != "video/avc" && *codec != "video/hevc") ||
       (*codec == "video/hevc" && !avcodec_find_decoder(AV_CODEC_ID_HEVC)) ||
       (*range != "sdr" && (*range != "hlg10" || *codec != "video/hevc"))) return false;
+  const auto srt_passphrase = json_string_value(session, "srtPassphrase");
+  if (srt_passphrase.has_value()) {
+    const int pbkeylen = json_int_value(session, "srtPbkeylen").value_or(32);
+    if (!openstream::is_valid_srt_passphrase(*srt_passphrase) ||
+        !openstream::is_valid_srt_pbkeylen(pbkeylen)) {
+      return false;
+    }
+    phone.session_srt_passphrase = *srt_passphrase;
+    phone.session_srt_pbkeylen = pbkeylen;
+    phone.session_srt_encrypted = true;
+  } else if (require_encryption) {
+    if (missing_encryption_out) *missing_encryption_out = true;
+    return false;
+  }
   phone.session_codec = *codec;
   phone.session_dynamic_range = *range;
   phone.width = *width;
@@ -1123,6 +1231,9 @@ struct OpenStreamSource {
   int listener_port = 0;
   int latency_ms = 120;
   int bitrate_mbps = kDefaultBitrateMbps;
+  std::string srt_passphrase;
+  int srt_pbkeylen = 32;
+  bool require_srt_encryption = false;
   bool listener_enabled = true;
   bool enabled = false;
   std::atomic<bool> listener_running = false;
@@ -1151,6 +1262,9 @@ struct OpenStreamSource {
   int active_listener_port = 0;
   int active_latency_ms = 0;
   int active_bitrate_mbps = 0;
+  std::string active_srt_passphrase;
+  int active_srt_pbkeylen = 32;
+  bool active_require_srt_encryption = false;
   std::string active_device_name;
   std::string active_slot_id;
   std::string active_slot_label;
@@ -1343,6 +1457,28 @@ bool send_control_request(const std::string &host, int port,
     return false;
   }
 
+  // Multi-USB hardening: when the peer is on a directly-attached local subnet
+  // (such as one of multiple tethered Android USB RNDIS/NCM adapters), bind
+  // the outgoing control socket to that adapter's IPv4 address (and pin
+  // IP_UNICAST_IF on Windows) so control traffic cannot leak across adapters.
+  if (const auto local_adapter =
+          openstream::select_local_adapter_for_peer(host, local_ipv4_adapters());
+      local_adapter.has_value()) {
+#ifdef _WIN32
+    if (local_adapter->ifindex != 0) {
+      const DWORD net_ifindex = htonl(static_cast<u_long>(local_adapter->ifindex));
+      setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF,
+                 reinterpret_cast<const char *>(&net_ifindex), sizeof(net_ifindex));
+    }
+#endif
+    sockaddr_in local_bind = {};
+    local_bind.sin_family = AF_INET;
+    local_bind.sin_port = 0;
+    if (inet_pton(AF_INET, local_adapter->address.c_str(), &local_bind.sin_addr) == 1) {
+      ::bind(sock, reinterpret_cast<sockaddr *>(&local_bind), sizeof(local_bind));
+    }
+  }
+
   if (!connect_socket_with_timeout(sock,
                                    reinterpret_cast<sockaddr *>(&addr),
                                    static_cast<int>(sizeof(addr)),
@@ -1496,6 +1632,9 @@ void set_active_phone(OpenStreamSource *ctx, std::optional<PhoneDevice> phone) {
     ctx->stream_min_bitrate_kbps = 0;
     ctx->stream_max_bitrate_kbps = 0;
     ctx->stream_usb_verified.reset();
+  }
+  if (ctx->active_phone.has_value()) {
+    openstream::secure_wipe_string(ctx->active_phone->session_srt_passphrase);
   }
   ctx->slot_busy = phone.has_value();
   ctx->active_phone = std::move(phone);
@@ -1811,7 +1950,19 @@ bool reserve_phone(OpenStreamSource *ctx, PhoneDevice &phone) {
     }
   }
   phone.reservation_token = candidate_token;
-  if (!accept_receiver_session(response_body, phone)) {
+  bool require_encryption = false;
+  {
+    std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+    require_encryption = ctx->require_srt_encryption;
+  }
+  bool missing_encryption = false;
+  if (!accept_receiver_session(response_body, phone, require_encryption, &missing_encryption)) {
+    if (missing_encryption) {
+      blog(LOG_WARNING,
+           "[OpenStream] Rejected phone %s: peer does not support required SRT encryption",
+           phone.name.c_str());
+      set_slot_status(ctx, "Peer does not support SRT encryption");
+    }
     queue_release_phone(ctx, phone);
     phone.reservation_token.clear();
     return false;
@@ -2208,13 +2359,19 @@ bool output_decoded_frame(OpenStreamSource *ctx,
 
   const bool can_output_i420 =
       (source_format == AV_PIX_FMT_YUV420P || source_format == AV_PIX_FMT_YUVJ420P) &&
-      decoded_frame->data[0] && decoded_frame->data[1] && decoded_frame->data[2];
+      decoded_frame->data[0] && decoded_frame->data[1] && decoded_frame->data[2] &&
+      decoded_frame->linesize[0] > 0 && decoded_frame->linesize[1] > 0 &&
+      decoded_frame->linesize[2] > 0;
   const bool can_output_nv12 =
-      source_format == AV_PIX_FMT_NV12 && decoded_frame->data[0] && decoded_frame->data[1];
+      source_format == AV_PIX_FMT_NV12 && decoded_frame->data[0] && decoded_frame->data[1] &&
+      decoded_frame->linesize[0] > 0 && decoded_frame->linesize[1] > 0;
   const bool can_output_i010 = source_format == AV_PIX_FMT_YUV420P10LE &&
-      decoded_frame->data[0] && decoded_frame->data[1] && decoded_frame->data[2];
+      decoded_frame->data[0] && decoded_frame->data[1] && decoded_frame->data[2] &&
+      decoded_frame->linesize[0] > 0 && decoded_frame->linesize[1] > 0 &&
+      decoded_frame->linesize[2] > 0;
   const bool can_output_p010 = source_format == AV_PIX_FMT_P010LE &&
-      decoded_frame->data[0] && decoded_frame->data[1];
+      decoded_frame->data[0] && decoded_frame->data[1] &&
+      decoded_frame->linesize[0] > 0 && decoded_frame->linesize[1] > 0;
   const bool hdr = decoded_frame->color_trc == AVCOL_TRC_ARIB_STD_B67 ||
                    decoded_frame->color_trc == AVCOL_TRC_SMPTE2084;
   // HDR must reach OBS at ten bits with BT.2020 metadata, never via BGRA8.
@@ -2785,10 +2942,12 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       // so "Reserved" is diagnosable instead of stuck.
       set_slot_status(ctx, "Reserved — waiting for SRT media to " + phone->host + ":" +
                                std::to_string(phone->port));
+      const std::string redacted_connect_url = openstream::redact_srt_url(srt_url);
       blog(LOG_INFO,
-           "[OpenStream] Connecting source to phone %s at %s (control OK; waiting for media)",
+           "[OpenStream] Connecting source to phone %s at %s%s (control OK; waiting for media)",
            phone->name.c_str(),
-           srt_url.c_str());
+           redacted_connect_url.c_str(),
+           phone->session_srt_encrypted ? " [SRT encrypted]" : "");
     } else {
       set_active_phone(ctx, std::nullopt);
       set_slot_status(ctx, "Waiting for manual phone connection");
@@ -2809,6 +2968,20 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     raw_format_ctx->interrupt_callback.callback = ffmpeg_interrupt_callback;
     raw_format_ctx->interrupt_callback.opaque = ctx;
 
+    std::string active_passphrase;
+    int active_pbkeylen = 32;
+    if (reserved_phone.has_value() && reserved_phone->session_srt_encrypted &&
+        openstream::is_valid_srt_passphrase(reserved_phone->session_srt_passphrase)) {
+      active_passphrase = reserved_phone->session_srt_passphrase;
+      active_pbkeylen = reserved_phone->session_srt_pbkeylen;
+    } else if (!reserved_phone.has_value()) {
+      std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+      if (openstream::is_valid_srt_passphrase(ctx->srt_passphrase)) {
+        active_passphrase = ctx->srt_passphrase;
+        active_pbkeylen = openstream::is_valid_srt_pbkeylen(ctx->srt_pbkeylen) ? ctx->srt_pbkeylen : 32;
+      }
+    }
+
     AVDictionary *options = nullptr;
     av_dict_set(&options, "fflags", "nobuffer", 0);
     av_dict_set(&options, "flags", "low_delay", 0);
@@ -2816,18 +2989,28 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     av_dict_set(&options, "analyzeduration", "250000", 0);
     av_dict_set_int(&options, "timeout", kSrtIoTimeoutUs, 0);
     av_dict_set_int(&options, "connect_timeout", kSrtConnectTimeoutMs, 0);
+    if (!active_passphrase.empty()) {
+      av_dict_set(&options, "passphrase", active_passphrase.c_str(), 0);
+      av_dict_set_int(&options, "pbkeylen", active_pbkeylen, 0);
+    }
 
+    const bool was_encrypted = !active_passphrase.empty();
+    const std::string redacted_url = openstream::redact_srt_url(srt_url);
     blog(LOG_INFO,
-         "[OpenStream] Opening Android stream at %s",
-         srt_url.c_str());
+         "[OpenStream] Opening Android stream at %s%s",
+         redacted_url.c_str(),
+         was_encrypted ? " (SRT encrypted)" : "");
     const AVInputFormat *mpegts_input = av_find_input_format("mpegts");
     int result =
         avformat_open_input(&raw_format_ctx, srt_url.c_str(), mpegts_input, &options);
     av_dict_free(&options);
+    openstream::secure_wipe_string(active_passphrase);
     if (result < 0) {
       if (!ctx->stop_requested.load()) {
         blog(LOG_WARNING,
-             "[OpenStream] Could not open SRT input: %s",
+             was_encrypted
+                 ? "[OpenStream] Could not open encrypted SRT input (check passphrase/key length if manual): %s"
+                 : "[OpenStream] Could not open SRT input: %s",
              av_error(result).c_str());
         avformat_close_input(&raw_format_ctx);
         if (reserved_phone.has_value()) {
@@ -2951,6 +3134,9 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   int listener_port = kDefaultListenerPort;
   int latency_ms = 120;
   int bitrate_mbps = kDefaultBitrateMbps;
+  std::string srt_passphrase;
+  int srt_pbkeylen = 32;
+  bool require_srt_encryption = false;
   std::string source_name;
   std::string instance_id;
   std::string slot_id;
@@ -2963,6 +3149,9 @@ void openstream_start_worker(OpenStreamSource *ctx) {
     listener_port = ctx->listener_port;
     latency_ms = ctx->latency_ms;
     bitrate_mbps = ctx->bitrate_mbps;
+    srt_passphrase = ctx->srt_passphrase;
+    srt_pbkeylen = ctx->srt_pbkeylen;
+    require_srt_encryption = ctx->require_srt_encryption;
     source_name = ctx->device_name.empty() ? kOpenStreamSourceName : ctx->device_name;
     instance_id = ctx->instance_id;
     slot_id = ctx->slot_id;
@@ -2979,6 +3168,9 @@ void openstream_start_worker(OpenStreamSource *ctx) {
       ctx->active_listener_port == listener_port &&
       ctx->active_latency_ms == latency_ms &&
       ctx->active_bitrate_mbps == bitrate_mbps &&
+      ctx->active_srt_passphrase == srt_passphrase &&
+      ctx->active_srt_pbkeylen == srt_pbkeylen &&
+      ctx->active_require_srt_encryption == require_srt_encryption &&
       ctx->active_device_name == source_name &&
       ctx->active_slot_id == slot_id &&
       ctx->active_slot_label == slot_label &&
@@ -2994,6 +3186,9 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   ctx->active_listener_port = listener_port;
   ctx->active_latency_ms = latency_ms;
   ctx->active_bitrate_mbps = bitrate_mbps;
+  ctx->active_srt_passphrase = srt_passphrase;
+  ctx->active_srt_pbkeylen = srt_pbkeylen;
+  ctx->active_require_srt_encryption = require_srt_encryption;
   ctx->active_device_name = source_name;
   ctx->active_slot_id = slot_id;
   ctx->active_slot_label = slot_label;
@@ -3042,6 +3237,17 @@ void openstream_update(void *data, obs_data_t *settings) {
         static_cast<int>(obs_data_get_int(settings, "bitrate_mbps")),
         kMinBitrateMbps,
         kMaxBitrateMbps);
+    const char *raw_passphrase = obs_data_get_string(settings, "srt_passphrase");
+    std::string candidate_passphrase = raw_passphrase ? raw_passphrase : "";
+    if (!candidate_passphrase.empty() && !openstream::is_valid_srt_passphrase(candidate_passphrase)) {
+      blog(LOG_WARNING,
+           "[OpenStream] Ignoring invalid manual SRT passphrase (must be 10-79 bytes)");
+      candidate_passphrase.clear();
+    }
+    ctx->srt_passphrase = std::move(candidate_passphrase);
+    const int raw_pbkeylen = static_cast<int>(obs_data_get_int(settings, "srt_pbkeylen"));
+    ctx->srt_pbkeylen = openstream::is_valid_srt_pbkeylen(raw_pbkeylen) ? raw_pbkeylen : 32;
+    ctx->require_srt_encryption = obs_data_get_bool(settings, "require_srt_encryption");
     ctx->sync_manual_offset_ms = std::clamp(
         static_cast<int>(obs_data_get_int(settings, "sync_manual_offset_ms")),
         static_cast<int>(MultiCamSyncCoordinator::kMinManualOffsetMs),
@@ -3132,6 +3338,37 @@ void openstream_update(void *data, obs_data_t *settings) {
     obs_data_set_string(settings, "pairing_url", ctx->pairing_url.c_str());
     should_start = ctx->enabled;
   }
+  if (obs_data_get_bool(settings, "manual_receive")) {
+    int self_port = 0;
+    std::string self_id;
+    {
+      std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+      self_port = ctx->listener_port;
+      self_id = ctx->instance_id;
+    }
+    std::vector<std::shared_ptr<OpenStreamSource>> others;
+    {
+      std::lock_guard<std::mutex> reg_lock(g_slot_registry_mutex);
+      for (const auto &entry : g_source_contexts) {
+        if (entry.second && entry.second.get() != ctx) {
+          others.push_back(entry.second);
+        }
+      }
+    }
+    std::vector<std::pair<std::string, int>> other_manual;
+    for (const auto &other : others) {
+      std::lock_guard<std::mutex> lock(other->settings_mutex);
+      if (other->srt_url.rfind("srt://0.0.0.0:", 0) == 0) {
+        other_manual.emplace_back(other->instance_id, other->listener_port);
+      }
+    }
+    if (openstream::has_manual_port_collision(self_port, self_id, other_manual)) {
+      blog(LOG_WARNING,
+           "[OpenStream] Manual receive port %d collides with another OpenStream source; choose a distinct port per manual camera",
+           self_port);
+      set_slot_status(ctx, "Port " + std::to_string(self_port) + " already used by another manual source");
+    }
+  }
   if (should_start) {
     queue_lifecycle_request(lookup_source_context_by_raw(ctx), true);
   } else {
@@ -3221,6 +3458,9 @@ void openstream_defaults(obs_data_t *settings) {
   obs_data_set_default_string(settings, "pairing_url", "shin://connect");
   obs_data_set_default_bool(settings, "show_advanced", false);
   obs_data_set_default_bool(settings, "manual_receive", false);
+  obs_data_set_default_bool(settings, "require_srt_encryption", false);
+  obs_data_set_default_string(settings, "srt_passphrase", "");
+  obs_data_set_default_int(settings, "srt_pbkeylen", 32);
   obs_data_set_default_int(settings, "listener_port", kDefaultListenerPort);
   obs_data_set_default_int(settings, "latency_ms", 120);
   obs_data_set_default_int(settings, "bitrate_mbps", kDefaultBitrateMbps);
@@ -3389,6 +3629,22 @@ obs_properties_t *openstream_properties(void *data) {
                                     1);
   obs_property_int_set_suffix(bitrate, " Mbps");
   obs_property_set_long_description(bitrate, "Used in discovery so the phone can tune stream quality.");
+  obs_property_t *require_enc = obs_properties_add_bool(
+      advanced_group, "require_srt_encryption", "Require SRT encryption");
+  obs_property_set_long_description(
+      require_enc,
+      "When enabled, reject automatic connections from phones that do not negotiate per-session SRT encryption.");
+  obs_property_t *passphrase_prop = obs_properties_add_text(
+      advanced_group, "srt_passphrase", "Manual SRT passphrase (optional)", OBS_TEXT_PASSWORD);
+  obs_property_set_long_description(
+      passphrase_prop,
+      "Optional 10-79 character passphrase used only when Receive manual connection from phone is enabled.");
+  obs_property_t *pbkeylen_prop = obs_properties_add_list(
+      advanced_group, "srt_pbkeylen", "Manual SRT key length",
+      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+  obs_property_list_add_int(pbkeylen_prop, "AES-256 (32 bytes)", 32);
+  obs_property_list_add_int(pbkeylen_prop, "AES-192 (24 bytes)", 24);
+  obs_property_list_add_int(pbkeylen_prop, "AES-128 (16 bytes)", 16);
   obs_properties_add_bool(advanced_group, "sync_auto_align", "Auto-align multi-cam sync");
   obs_property_t *sync_offset = obs_properties_add_int_slider(
       advanced_group,

@@ -200,6 +200,17 @@ int main() {
     assert(irlConnectFailure(reason).find("CONFIG:") == 0);
   for (int reason : std::vector<int>{SRT_REJ_UNKNOWN, SRT_REJ_BACKLOG, SRT_REJ_TIMEOUT, 1402, 1500, 1503})
     assert(irlConnectFailure(reason).find("TRANSIENT:") == 0);
+
+  // OBS non-IRL URLs support negotiated/manual passphrase + pbkeylen and redact secrets.
+  auto obs_enc = parseSrtUrl("srt://192.168.42.129:9100?mode=caller&latency=120&passphrase=0123456789abcdef&pbkeylen=32");
+  assert(obs_enc && !obs_enc->irl && obs_enc->passphrase && *obs_enc->passphrase == "0123456789abcdef" && obs_enc->pbkeylen == 32);
+  const std::string redacted = redactSrtUrl("srt://192.168.42.129:9100?mode=caller&passphrase=0123456789abcdef&pbkeylen=32");
+  assert(redacted == "srt://192.168.42.129:9100 (encrypted)");
+  assert(redacted.find("0123456789abcdef") == std::string::npos);
+  applied.clear();
+  assert(configureSrtEncryption(1, *obs_enc, error));
+  assert(integerOption(SRTO_PBKEYLEN) == 32);
+  assert(stringOption(SRTO_PASSPHRASE) == "0123456789abcdef");
 }
 """
     cpp = tmp_path / "srt_options_test.cpp"

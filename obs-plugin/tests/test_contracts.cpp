@@ -1,5 +1,6 @@
 #include "../src/async-control-client.hpp"
 #include "../src/media-clock.hpp"
+#include "../src/network-routing.hpp"
 #include "contract_helpers.hpp"
 
 #include <atomic>
@@ -205,6 +206,72 @@ int main() {
     check(discontinuity);
     check(after_gap.value() == obs_origin + 5'000'000'000ULL);
     check(clock.gap_count() == 1);
+  }
+
+  {
+    // Multi-USB adapter selection: two simultaneously tethered Android phones on
+    // distinct USB RNDIS subnets alongside Wi-Fi must each pin to their own
+    // adapter and interface index.
+    const std::vector<openstream::LocalAdapter> adapters = {
+        {"192.168.1.50", 24, 3, false},     // Wi-Fi
+        {"192.168.42.10", 24, 11, true},    // USB Phone 1
+        {"192.168.43.10", 24, 14, true},    // USB Phone 2
+        {"127.0.0.1", 8, 1, false},         // Loopback (must never match)
+    };
+    const auto phone1 = openstream::select_local_adapter_for_peer("192.168.42.129", adapters);
+    const auto phone2 = openstream::select_local_adapter_for_peer("192.168.43.129", adapters);
+    const auto wifi_phone = openstream::select_local_adapter_for_peer("192.168.1.99", adapters);
+    check(phone1.has_value() && phone1->address == "192.168.42.10" && phone1->ifindex == 11);
+    check(phone2.has_value() && phone2->address == "192.168.43.10" && phone2->ifindex == 14);
+    check(wifi_phone.has_value() && wifi_phone->address == "192.168.1.50" && wifi_phone->ifindex == 3);
+    // Self IP, loopback, and unrelated subnets must not match.
+    check(!openstream::select_local_adapter_for_peer("192.168.42.10", adapters).has_value());
+    check(!openstream::select_local_adapter_for_peer("127.0.0.2", adapters).has_value());
+    check(!openstream::select_local_adapter_for_peer("10.0.0.5", adapters).has_value());
+    // Longest prefix wins, and USB hint wins ties.
+    const std::vector<openstream::LocalAdapter> overlapping = {
+        {"192.168.0.1", 16, 2, false},
+        {"192.168.42.2", 24, 8, false},
+        {"192.168.42.3", 24, 9, true},
+    };
+    const auto chosen = openstream::select_local_adapter_for_peer("192.168.42.129", overlapping);
+    check(chosen.has_value() && chosen->address == "192.168.42.3" && chosen->ifindex == 9);
+  }
+
+  {
+    // Manual listener port collision detection for multi-camera setups.
+    const std::vector<std::pair<std::string, int>> active = {
+        {"cam-a", 9100},
+        {"cam-b", 9102},
+    };
+    check(openstream::has_manual_port_collision(9100, "cam-c", active));
+    check(!openstream::has_manual_port_collision(9100, "cam-a", active));
+    check(!openstream::has_manual_port_collision(9104, "cam-c", active));
+  }
+
+  {
+    // SRT encryption validation and URL secret redaction.
+    check(openstream::is_valid_srt_passphrase("0123456789"));
+    check(openstream::is_valid_srt_passphrase(std::string(79, 'k')));
+    check(!openstream::is_valid_srt_passphrase(""));
+    check(!openstream::is_valid_srt_passphrase("123456789"));
+    check(!openstream::is_valid_srt_passphrase(std::string(80, 'k')));
+    std::string with_nul = "1234567890";
+    with_nul[5] = '\0';
+    check(!openstream::is_valid_srt_passphrase(with_nul));
+    check(openstream::is_valid_srt_pbkeylen(16));
+    check(openstream::is_valid_srt_pbkeylen(24));
+    check(openstream::is_valid_srt_pbkeylen(32));
+    check(!openstream::is_valid_srt_pbkeylen(0));
+    check(!openstream::is_valid_srt_pbkeylen(20));
+
+    const std::string secret_url =
+        "srt://192.168.42.129:9100?mode=caller&passphrase=super-secret-key&pbkeylen=32";
+    const std::string redacted = openstream::redact_srt_url(secret_url);
+    check(redacted == "srt://192.168.42.129:9100?[redacted]");
+    check(redacted.find("super-secret-key") == std::string::npos);
+    check(openstream::redact_srt_url("srt://192.168.42.129:9100") ==
+          "srt://192.168.42.129:9100");
   }
 
   {
