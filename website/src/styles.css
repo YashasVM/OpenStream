@@ -138,6 +138,8 @@ main > section, .footer { padding-left: var(--pad); padding-right: var(--pad); }
 .quality-modes > div { display: grid; grid-template-columns: minmax(130px, 1fr) 3fr; gap: 8px 20px; padding: 12px 0; border-top: 1px solid var(--line); }
 .quality-modes dt { font-weight: 700; }
 .quality-modes dd { margin: 0; }
+.quality-modes ul { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 0; padding: 0; }
+.quality-modes li { border-radius: 5px; background: var(--k2); padding: 3px 8px; }
 .quality > p { margin: 0; color: var(--dim); }
 
 /* ── Install (orange block) ── */

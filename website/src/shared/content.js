@@ -49,8 +49,8 @@ export const features = [
 ];
 
 export const qualityModes = [
-  { connection: "Wi-Fi or USB", modes: "720p30 ? 1080p30 (default) ? 1080p60" },
-  { connection: "USB tethering", modes: "4K30 SDR ? 1080p30 or 4K30 in 10-bit HLG HDR" },
+  { connection: "Wi-Fi or USB", modes: ["720p30", "1080p30 (default)", "1080p60"] },
+  { connection: "USB tethering only", modes: ["4K30 SDR", "10-bit HLG HDR at 1080p30 or 4K30"] },
 ];
 
 export const platforms = {

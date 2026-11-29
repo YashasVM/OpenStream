@@ -235,7 +235,11 @@ function Quality() {
         {qualityModes.map(({ connection, modes }) => (
           <div key={connection}>
             <dt>{connection}</dt>
-            <dd>{modes}</dd>
+            <dd>
+              <ul>
+                {modes.map((mode) => <li key={mode}>{mode}</li>)}
+              </ul>
+            </dd>
           </div>
         ))}
       </dl>
