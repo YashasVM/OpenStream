@@ -1,4 +1,5 @@
 #include "openstream-control-api.hpp"
+#include "multicam-batch.hpp"
 
 #include <obs-frontend-api.h>
 
@@ -62,6 +63,59 @@ class OpenStreamDock final : public QWidget {
     version->setObjectName("openstreamPluginVersion");
     version->setAlignment(Qt::AlignRight);
     version->setEnabled(false);
+
+    auto *overview_group = new QGroupBox("Multi-Cam Overview", this);
+    overview_group->setObjectName("openstreamMultiCamOverview");
+    auto *overview_layout = new QVBoxLayout(overview_group);
+    overview_layout->setContentsMargins(8, 8, 8, 8);
+    overview_layout->setSpacing(5);
+
+    auto *batch_conn_row = new QHBoxLayout();
+    batch_conn_row->setSpacing(4);
+    connect_all_ = new QPushButton("Connect All", overview_group);
+    connect_all_->setObjectName("openstreamConnectAll");
+    connect_all_->setToolTip("Connect all OpenStream camera sources");
+    disconnect_all_ = new QPushButton("Disconnect All", overview_group);
+    disconnect_all_->setObjectName("openstreamDisconnectAll");
+    disconnect_all_->setToolTip("Disconnect all OpenStream camera sources");
+    batch_conn_row->addWidget(connect_all_);
+    batch_conn_row->addWidget(disconnect_all_);
+    overview_layout->addLayout(batch_conn_row);
+
+    auto *batch_pro_row = new QHBoxLayout();
+    batch_pro_row->setSpacing(4);
+    batch_match_wb_exp_ = new QPushButton("Match WB & Exp", overview_group);
+    batch_match_wb_exp_->setObjectName("openstreamBatchMatchWbExp");
+    batch_match_wb_exp_->setToolTip(
+        "Copy white balance, EV exposure, and AE/AWB lock from the selected camera to all other connected cameras");
+    batch_lock_ae_awb_ = new QPushButton("Lock All AE/AWB", overview_group);
+    batch_lock_ae_awb_->setObjectName("openstreamBatchLockAeAwb");
+    batch_lock_ae_awb_->setToolTip(
+        "Lock or unlock exposure and white balance across all connected cameras");
+    batch_pro_row->addWidget(batch_match_wb_exp_);
+    batch_pro_row->addWidget(batch_lock_ae_awb_);
+    overview_layout->addLayout(batch_pro_row);
+
+    batch_status_ = new QLabel(overview_group);
+    batch_status_->setObjectName("openstreamBatchStatus");
+    batch_status_->setWordWrap(true);
+    batch_status_->setVisible(false);
+    overview_layout->addWidget(batch_status_);
+
+    overview_cards_widget_ = new QWidget(overview_group);
+    overview_cards_widget_->setObjectName("openstreamOverviewList");
+    overview_cards_layout_ = new QVBoxLayout(overview_cards_widget_);
+    overview_cards_layout_->setContentsMargins(0, 0, 0, 0);
+    overview_cards_layout_->setSpacing(4);
+    overview_layout->addWidget(overview_cards_widget_);
+    layout->addWidget(overview_group);
+
+    connect(connect_all_, &QPushButton::clicked, this, [this] { connectAllSources(); });
+    connect(disconnect_all_, &QPushButton::clicked, this, [this] { disconnectAllSources(); });
+    connect(batch_match_wb_exp_, &QPushButton::clicked, this,
+            [this] { batchMatchWhiteBalanceAndExposure(); });
+    connect(batch_lock_ae_awb_, &QPushButton::clicked, this,
+            [this] { batchToggleAeAwbLock(); });
 
     auto *connection_group = new QGroupBox("Connection", this);
     auto *connection_form = new QFormLayout(connection_group);
@@ -282,6 +336,52 @@ class OpenStreamDock final : public QWidget {
 
     layout->addWidget(controls_group);
 
+    auto *sync_group = new QGroupBox("Multi-Cam Sync", this);
+    auto *sync_form = new QFormLayout(sync_group);
+    sync_form->setContentsMargins(8, 8, 8, 8);
+    sync_form->setVerticalSpacing(4);
+    sync_form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    sync_form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    auto_align_sync_ = new QCheckBox("Auto-align multi-cam sync", this);
+    auto_align_sync_->setObjectName("openstreamAutoAlignSync");
+    auto_align_sync_->setToolTip(
+        "Align active OpenStream cameras to a common bounded target latency.");
+    auto_align_sync_->setChecked(openstream_get_multicam_auto_align());
+    sync_form->addRow(auto_align_sync_);
+    connect(auto_align_sync_, &QCheckBox::toggled, this, [this](bool enabled) {
+      openstream_set_multicam_auto_align(enabled);
+      refreshSyncState(currentSource());
+    });
+
+    sync_manual_offset_ = new QSpinBox(this);
+    sync_manual_offset_->setObjectName("openstreamSyncManualOffset");
+    sync_manual_offset_->setAccessibleName("Manual sync offset milliseconds");
+    sync_manual_offset_->setRange(-250, 500);
+    sync_manual_offset_->setSingleStep(5);
+    sync_manual_offset_->setSuffix(" ms");
+    sync_manual_offset_->setToolTip(
+        "Fine-tune per-camera sync delay on top of multi-cam auto-alignment.");
+    sync_form->addRow("Manual offset", sync_manual_offset_);
+    connect(sync_manual_offset_, &QSpinBox::valueChanged, this, [this](int value) {
+      obs_source_t *source = currentSource();
+      if (!source) return;
+      openstream_set_camera_sync_manual_offset(source, value);
+      refreshSyncState(source);
+    });
+
+    sync_latency_ = new QLabel("Measured latency: waiting for stream", this);
+    sync_latency_->setObjectName("openstreamSyncLatency");
+    sync_latency_->setWordWrap(true);
+    sync_form->addRow(sync_latency_);
+
+    sync_offset_ = new QLabel("Applied offset: 0 ms", this);
+    sync_offset_->setObjectName("openstreamSyncOffset");
+    sync_offset_->setWordWrap(true);
+    sync_form->addRow(sync_offset_);
+
+    layout->addWidget(sync_group);
+
     auto *budget_group = new QGroupBox("Wi-Fi Bandwidth Budget", this);
     budget_group->setObjectName("openstreamWifiBudgetGroup");
     auto *budget_form = new QFormLayout(budget_group);
@@ -394,6 +494,7 @@ class OpenStreamDock final : public QWidget {
       QSignalBlocker blocker(source_selector_);
       source_selector_->setItemText(index, name);
     }
+    refreshMultiCamOverview();
     status_->setText("Source name saved.");
   }
 
@@ -439,6 +540,7 @@ class OpenStreamDock final : public QWidget {
       phone_selector_->setEnabled(false);
       refreshTorchState(nullptr);
       refreshLensSelector(nullptr);
+      refreshSyncState(nullptr);
       if (!name_->hasFocus()) name_->clear();
       if (sources_.size() > 1) {
         status_->setText("Select an OpenStream source.");
@@ -452,12 +554,265 @@ class OpenStreamDock final : public QWidget {
     openstream_request_camera_status(source);
     refreshLensSelector(source);
     refreshTorchState(source);
+    refreshSyncState(source);
 
     if (replace_name || !name_->hasFocus()) {
       QSignalBlocker blocker(name_);
       name_->setText(QString::fromUtf8(obs_source_get_name(source)));
     }
     status_->setText(QString::fromUtf8(openstream_source_status(source)));
+    syncOverviewSelection();
+  }
+
+  void setBatchStatus(const QString &message) {
+    batch_status_->setText(message);
+    batch_status_->setVisible(!message.isEmpty());
+  }
+
+  void connectAllSources() {
+    if (sources_.empty()) {
+      showNoSource();
+      setBatchStatus("No OpenStream sources to connect.");
+      return;
+    }
+    int queued = 0;
+    for (obs_source_t *source : sources_) {
+      if (openstream_start_camera_source(source)) ++queued;
+    }
+    setBatchStatus(QString("Connect queued for %1 of %2 camera(s).")
+                       .arg(queued)
+                       .arg(static_cast<int>(sources_.size())));
+  }
+
+  void disconnectAllSources() {
+    if (sources_.empty()) {
+      showNoSource();
+      setBatchStatus("No OpenStream sources to disconnect.");
+      return;
+    }
+    int queued = 0;
+    for (obs_source_t *source : sources_) {
+      if (openstream_stop_camera_source(source)) ++queued;
+    }
+    setBatchStatus(QString("Disconnect queued for %1 of %2 camera(s).")
+                       .arg(queued)
+                       .arg(static_cast<int>(sources_.size())));
+  }
+
+  void batchMatchWhiteBalanceAndExposure() {
+    obs_source_t *ref = currentSource();
+    if (!ref) {
+      showNoSource();
+      setBatchStatus("Select a connected reference camera first.");
+      return;
+    }
+    const QJsonObject ref_state =
+        QJsonDocument::fromJson(openstream_camera_pro_state(ref)).object();
+    if (ref_state.isEmpty()) {
+      setBatchStatus("Reference camera controls are not ready yet.");
+      return;
+    }
+
+    int matched_cameras = 0;
+    int target_candidates = 0;
+    for (obs_source_t *target : sources_) {
+      if (!target || target == ref) continue;
+      OpenStreamCameraTelemetry telemetry{};
+      if (!openstream_camera_telemetry(target, &telemetry) || !telemetry.has_active_phone) {
+        continue;
+      }
+      ++target_candidates;
+      const QJsonObject target_state =
+          QJsonDocument::fromJson(openstream_camera_pro_state(target)).object();
+      const auto commands =
+          openstream::build_batch_wb_exposure_match_commands(ref_state, target_state);
+      bool any_queued = false;
+      for (const QByteArray &payload : commands) {
+        if (openstream_post_camera_command(target, "/camera", payload.constData())) {
+          any_queued = true;
+        }
+      }
+      if (any_queued) {
+        openstream_request_camera_status(target);
+        ++matched_cameras;
+      }
+    }
+
+    if (target_candidates == 0) {
+      setBatchStatus("No other connected cameras to match.");
+      return;
+    }
+    const char *raw_ref_name = obs_source_get_name(ref);
+    const QString ref_name =
+        raw_ref_name && raw_ref_name[0] ? QString::fromUtf8(raw_ref_name) : QStringLiteral("reference");
+    setBatchStatus(QString("Matched WB & exposure from %1 to %2 of %3 camera(s).")
+                       .arg(ref_name)
+                       .arg(matched_cameras)
+                       .arg(target_candidates));
+  }
+
+  void batchToggleAeAwbLock() {
+    std::vector<QJsonObject> connected_states;
+    std::vector<obs_source_t *> connected_sources;
+    for (obs_source_t *source : sources_) {
+      OpenStreamCameraTelemetry telemetry{};
+      if (!openstream_camera_telemetry(source, &telemetry) || !telemetry.has_active_phone) {
+        continue;
+      }
+      const QJsonObject state =
+          QJsonDocument::fromJson(openstream_camera_pro_state(source)).object();
+      if (!state.isEmpty()) {
+        connected_states.push_back(state);
+        connected_sources.push_back(source);
+      }
+    }
+    if (connected_sources.empty()) {
+      setBatchStatus("No connected cameras with lock support.");
+      return;
+    }
+
+    const bool should_lock = !openstream::all_cameras_ae_awb_locked(connected_states);
+    int updated = 0;
+    for (size_t i = 0; i < connected_sources.size(); ++i) {
+      const auto commands =
+          openstream::build_batch_lock_ae_awb_commands(connected_states[i], should_lock);
+      bool any_queued = false;
+      for (const QByteArray &payload : commands) {
+        if (openstream_post_camera_command(connected_sources[i], "/camera", payload.constData())) {
+          any_queued = true;
+        }
+      }
+      if (any_queued) {
+        openstream_request_camera_status(connected_sources[i]);
+        ++updated;
+      }
+    }
+    setBatchStatus(QString("%1 AE/AWB on %2 camera(s).")
+                       .arg(should_lock ? QStringLiteral("Locked") : QStringLiteral("Unlocked"))
+                       .arg(updated));
+  }
+
+  void syncOverviewSelection() {
+    const QString selected_uuid =
+        source_selector_->currentIndex() >= 0 ? source_selector_->currentData().toString() : QString();
+    for (const OverviewCard &card : overview_cards_) {
+      if (!card.button) continue;
+      QSignalBlocker block(card.button);
+      card.button->setChecked(!selected_uuid.isEmpty() && card.uuid == selected_uuid);
+    }
+  }
+
+  void refreshMultiCamOverview() {
+    QStringList current_uuids;
+    current_uuids.reserve(static_cast<int>(sources_.size()));
+    for (obs_source_t *source : sources_) {
+      const char *raw_uuid = obs_source_get_uuid(source);
+      current_uuids.append(raw_uuid ? QString::fromUtf8(raw_uuid) : QString());
+    }
+
+    if (current_uuids != overview_uuids_) {
+      overview_uuids_ = current_uuids;
+      overview_cards_.clear();
+      while (QLayoutItem *item = overview_cards_layout_->takeAt(0)) {
+        delete item->widget();
+        delete item;
+      }
+      if (sources_.empty()) {
+        auto *empty_label =
+            new QLabel("No OpenStream sources in OBS.", overview_cards_widget_);
+        empty_label->setWordWrap(true);
+        empty_label->setEnabled(false);
+        overview_cards_layout_->addWidget(empty_label);
+      } else {
+        for (int i = 0; i < current_uuids.size(); ++i) {
+          const QString uuid = current_uuids[i];
+          auto *card = new QToolButton(overview_cards_widget_);
+          card->setCheckable(true);
+          card->setToolButtonStyle(Qt::ToolButtonTextOnly);
+          card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+          card->setStyleSheet(
+              "QToolButton { text-align: left; padding: 6px 8px; border: 1px solid palette(mid); border-radius: 4px; }"
+              "QToolButton:checked { border: 2px solid palette(highlight); }");
+          overview_cards_layout_->addWidget(card);
+          overview_cards_.push_back(OverviewCard{card, uuid});
+          connect(card, &QToolButton::clicked, this, [this, uuid] {
+            const int idx = source_selector_->findData(uuid);
+            if (idx >= 0) {
+              source_selector_->setCurrentIndex(idx);
+            }
+          });
+        }
+      }
+    }
+
+    int connected_count = 0;
+    std::vector<QJsonObject> connected_states;
+    for (size_t i = 0; i < sources_.size() && i < overview_cards_.size(); ++i) {
+      obs_source_t *source = sources_[i];
+      OpenStreamCameraTelemetry telemetry{};
+      const bool ok = openstream_camera_telemetry(source, &telemetry);
+      const char *raw_name = obs_source_get_name(source);
+      const QString source_name =
+          raw_name && raw_name[0] ? QString::fromUtf8(raw_name) : QStringLiteral("OpenStream source");
+      const QString phone_name = ok ? QString::fromUtf8(telemetry.phone_name) : QString();
+      const QString full_state_text = ok && telemetry.slot_status[0]
+                                          ? QString::fromUtf8(telemetry.slot_status)
+                                          : QStringLiteral("Offline");
+      const QString state_text =
+          full_state_text.startsWith(QStringLiteral("Reserved"))
+              ? QStringLiteral("Reserved")
+              : full_state_text;
+      const QString transport =
+          openstream::format_transport_badge(
+              ok ? QString::fromUtf8(telemetry.transport) : QString(),
+              ok && telemetry.has_active_phone);
+      const QString bitrate = openstream::format_bitrate_metric(
+          ok ? telemetry.live_bitrate_mbps : NAN);
+      const QString srt = openstream::format_srt_metrics(
+          ok ? telemetry.srt_rtt_ms : NAN,
+          ok ? telemetry.srt_loss_percent : NAN);
+      const QString battery = openstream::format_battery_metrics(
+          ok ? telemetry.battery_percent : -1,
+          ok ? telemetry.battery_temperature_c : NAN);
+
+      QString title = source_name;
+      if (!phone_name.isEmpty()) {
+        title += QStringLiteral(" (") + phone_name + QStringLiteral(")");
+      }
+      const QString status_dot =
+          (ok && telemetry.connected) ? QStringLiteral("● ") : QStringLiteral("○ ");
+      const QString card_text =
+          status_dot + title + QStringLiteral("  [") + transport + QStringLiteral("]  ") +
+          state_text + QStringLiteral("\n") +
+          bitrate + QStringLiteral(" · ") + srt + QStringLiteral("\n") +
+          battery;
+
+      QToolButton *button = overview_cards_[i].button;
+      button->setText(card_text);
+      button->setAccessibleName(source_name + QStringLiteral(" overview"));
+      button->setToolTip(
+          QStringLiteral("%1 (%2)\nClick to select for detailed controls")
+              .arg(source_name, full_state_text));
+
+      if (ok && telemetry.has_active_phone) {
+        ++connected_count;
+        const QJsonObject pro_state =
+            QJsonDocument::fromJson(openstream_camera_pro_state(source)).object();
+        if (!pro_state.isEmpty()) {
+          connected_states.push_back(pro_state);
+        }
+      }
+    }
+
+    const bool has_sources = !sources_.empty();
+    connect_all_->setEnabled(has_sources);
+    disconnect_all_->setEnabled(has_sources);
+    batch_match_wb_exp_->setEnabled(connected_count >= 2 && currentSource() != nullptr);
+    batch_lock_ae_awb_->setEnabled(!connected_states.empty());
+    const bool all_locked = openstream::all_cameras_ae_awb_locked(connected_states);
+    batch_lock_ae_awb_->setText(
+        all_locked ? QStringLiteral("Unlock All AE/AWB") : QStringLiteral("Lock All AE/AWB"));
+    syncOverviewSelection();
   }
 
   void refreshLensSelector(obs_source_t *source) {
@@ -584,9 +939,8 @@ class OpenStreamDock final : public QWidget {
   void refreshTorchState(obs_source_t *source) {
     refreshProState(source);
     const double temperature = openstream_camera_temperature(source);
-    temperature_->setText(std::isfinite(temperature)
-        ? "Battery temperature: " + QString::number(temperature, 'f', 1) + " °C"
-        : "Battery temperature: unavailable");
+    const int battery_percent = openstream_camera_battery_percent(source);
+    temperature_->setText(openstream::format_battery_metrics(battery_percent, temperature));
     bool available = false;
     bool enabled = false;
     if (source) openstream_camera_torch_state(source, &available, &enabled);
@@ -596,6 +950,49 @@ class OpenStreamDock final : public QWidget {
     torch_status_->setText(!has_source ? "No source"
                             : !available ? "Unavailable for this lens"
                             : enabled ? "On" : "Off");
+  }
+
+  void refreshSyncState(obs_source_t *source) {
+    OpenStreamSyncState sync_state;
+    openstream_camera_sync_state(source, &sync_state);
+    {
+      QSignalBlocker blocker(auto_align_sync_);
+      auto_align_sync_->setChecked(sync_state.auto_align_enabled);
+    }
+    const bool has_source = source != nullptr;
+    sync_manual_offset_->setEnabled(has_source);
+    if (has_source && !sync_manual_offset_->hasFocus()) {
+      QSignalBlocker blocker(sync_manual_offset_);
+      sync_manual_offset_->setValue(static_cast<int>(std::lround(sync_state.manual_offset_ms)));
+    } else if (!has_source) {
+      QSignalBlocker blocker(sync_manual_offset_);
+      sync_manual_offset_->setValue(0);
+    }
+    if (!has_source) {
+      sync_latency_->setText("Measured latency: no source");
+      sync_offset_->setText("Applied offset: 0 ms");
+      return;
+    }
+    if (sync_state.active) {
+      const int measured = static_cast<int>(std::lround(sync_state.measured_latency_ms));
+      const int target = static_cast<int>(std::lround(sync_state.target_latency_ms));
+      sync_latency_->setText(QString("Measured: %1 ms · Target: %2 ms (%3 active)")
+                                 .arg(measured)
+                                 .arg(target)
+                                 .arg(static_cast<qulonglong>(sync_state.active_source_count)));
+    } else {
+      sync_latency_->setText("Measured latency: waiting for active stream");
+    }
+    const int applied = static_cast<int>(std::lround(sync_state.applied_offset_ms));
+    const int auto_ms = static_cast<int>(std::lround(sync_state.auto_offset_ms));
+    const int manual_ms = static_cast<int>(std::lround(sync_state.manual_offset_ms));
+    const auto signed_ms = [](int v) {
+      return (v >= 0 ? QStringLiteral("+") : QString()) + QString::number(v);
+    };
+    sync_offset_->setText(QString("Applied offset: %1 ms (auto %2, manual %3)")
+                              .arg(signed_ms(applied))
+                              .arg(signed_ms(auto_ms))
+                              .arg(signed_ms(manual_ms)));
   }
 
   void refreshSources() {
@@ -633,15 +1030,11 @@ class OpenStreamDock final : public QWidget {
       }
       source_selector_->setCurrentIndex(selected_index);
     }
-    updateSelectedSource(false);
-    // Keep SRT congestion and ABR telemetry fresh across all active cameras so
-    // the shared Wi-Fi bandwidth coordinator can rebalance non-selected cams.
-    obs_source_t *selected = currentSource();
     for (obs_source_t *source : sources_) {
-      if (source && source != selected) {
-        openstream_request_camera_status(source);
-      }
+      openstream_request_camera_status(source);
     }
+    updateSelectedSource(false);
+    refreshMultiCamOverview();
     refreshWifiBudget();
   }
 
@@ -727,6 +1120,20 @@ class OpenStreamDock final : public QWidget {
     phone_selector_->setEnabled(phone_selector_->count() > 0);
   }
 
+  struct OverviewCard {
+    QToolButton *button = nullptr;
+    QString uuid;
+  };
+
+  QPushButton *connect_all_ = nullptr;
+  QPushButton *disconnect_all_ = nullptr;
+  QPushButton *batch_match_wb_exp_ = nullptr;
+  QPushButton *batch_lock_ae_awb_ = nullptr;
+  QLabel *batch_status_ = nullptr;
+  QWidget *overview_cards_widget_ = nullptr;
+  QVBoxLayout *overview_cards_layout_ = nullptr;
+  std::vector<OverviewCard> overview_cards_;
+  QStringList overview_uuids_ = {QStringLiteral("__loading__")};
   QComboBox *source_selector_ = nullptr;
   QComboBox *phone_selector_ = nullptr;
   QLabel *status_ = nullptr;
@@ -759,6 +1166,10 @@ class OpenStreamDock final : public QWidget {
   QPushButton *torch_off_ = nullptr;
   QLabel *torch_status_ = nullptr;
   QPushButton *identify_ = nullptr;
+  QCheckBox *auto_align_sync_ = nullptr;
+  QSpinBox *sync_manual_offset_ = nullptr;
+  QLabel *sync_latency_ = nullptr;
+  QLabel *sync_offset_ = nullptr;
   QCheckBox *wifi_budget_enabled_ = nullptr;
   QSpinBox *wifi_budget_total_mbps_ = nullptr;
   QLabel *wifi_budget_summary_ = nullptr;

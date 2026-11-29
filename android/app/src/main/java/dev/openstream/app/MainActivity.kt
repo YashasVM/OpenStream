@@ -118,6 +118,7 @@ class MainActivity : Activity() {
     @Volatile private var highRoute: UsbStreamRoute.Verified? = null
     private var pendingHighRoute: UsbStreamRoute.Verified? = null
     @Volatile private var highModeError: String? = null
+    @Volatile private var latestSrtTelemetry: dev.openstream.app.stream.SrtTelemetry? = null
     private var screenConsentPending = false
     private var screenConsentListenerGen = -1L
     private var screenConsentCallerGen = -1L
@@ -221,6 +222,19 @@ class MainActivity : Activity() {
             },
             sessionProvider = { ReceiverCapabilities.session(streamConfig) },
             batteryTemperatureProvider = { readBatteryTemperatureC() },
+            batteryPercentProvider = { readBatteryPercent() },
+            srtTelemetryProvider = { streamClient.telemetry() },
+            syncTelemetryProvider = {
+                val sample = latestSrtTelemetry
+                val cfg = streamConfig
+                CameraControlServer.buildSyncTelemetryJson(
+                    srtLatencyMs = cfg.latencyMs,
+                    rttMs = sample?.rttMs,
+                    sendBufferMs = sample?.sendBufferMs,
+                    fps = cfg.fps,
+                    isUsbTransport = highRoute != null || cfg.requiresUsb,
+                )
+            },
             streamHealthProvider = { buildStreamHealthJson() },
             onBitrateCap = { capBps -> applyLiveBitrateCap(capBps) },
             onReserve = { sourceInstanceId, slotLabel, bitrateMbps ->
@@ -549,6 +563,15 @@ class MainActivity : Activity() {
             ?: return null
         val tenths = battery.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
         return if (tenths == Int.MIN_VALUE) null else tenths / 10.0
+    }
+
+    private fun readBatteryPercent(): Int? {
+        val battery = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            ?: return null
+        val level = battery.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+        val scale = battery.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
+        if (level < 0 || scale <= 0) return null
+        return ((level * 100f) / scale).toInt().coerceIn(0, 100)
     }
 
     private fun createPhoneAdvertiser(): PhoneDiscoveryAdvertiser = PhoneDiscoveryAdvertiser(
@@ -1694,7 +1717,12 @@ class MainActivity : Activity() {
         adaptationPending = true
         adaptationWorker.execute {
             try {
-                val sample = streamClient.telemetry() ?: run { adaptiveFeedback = "SRT telemetry unavailable"; return@execute }
+                val sample = streamClient.telemetry() ?: run {
+                    latestSrtTelemetry = null
+                    adaptiveFeedback = "SRT telemetry unavailable"
+                    return@execute
+                }
+                latestSrtTelemetry = sample
                 val enabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
                     .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
                 val nowMs = android.os.SystemClock.elapsedRealtime()
