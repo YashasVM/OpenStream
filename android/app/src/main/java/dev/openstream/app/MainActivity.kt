@@ -219,6 +219,8 @@ class MainActivity : Activity() {
             },
             sessionProvider = { ReceiverCapabilities.session(streamConfig) },
             batteryTemperatureProvider = { readBatteryTemperatureC() },
+            batteryPercentProvider = { readBatteryPercent() },
+            srtTelemetryProvider = { streamClient.telemetry() },
             syncTelemetryProvider = {
                 val sample = latestSrtTelemetry
                 val cfg = streamConfig
@@ -556,6 +558,15 @@ class MainActivity : Activity() {
             ?: return null
         val tenths = battery.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
         return if (tenths == Int.MIN_VALUE) null else tenths / 10.0
+    }
+
+    private fun readBatteryPercent(): Int? {
+        val battery = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            ?: return null
+        val level = battery.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+        val scale = battery.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
+        if (level < 0 || scale <= 0) return null
+        return ((level * 100f) / scale).toInt().coerceIn(0, 100)
     }
 
     private fun createPhoneAdvertiser(): PhoneDiscoveryAdvertiser = PhoneDiscoveryAdvertiser(

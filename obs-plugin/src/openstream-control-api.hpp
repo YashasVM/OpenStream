@@ -31,6 +31,24 @@ void openstream_unregister_dock();
 const char *openstream_camera_pro_state(obs_source_t *source);
 
 double openstream_camera_temperature(obs_source_t *source);
+int openstream_camera_battery_percent(obs_source_t *source);
+
+struct OpenStreamCameraTelemetry {
+  bool connected;
+  bool has_active_phone;
+  char slot_label[128];
+  char slot_status[128];
+  char phone_name[128];
+  char transport[16];
+  double live_bitrate_mbps;
+  double srt_rtt_ms;
+  double srt_loss_percent;
+  int battery_percent;
+  double battery_temperature_c;
+};
+
+bool openstream_camera_telemetry(obs_source_t *source,
+                                 OpenStreamCameraTelemetry *out);
 
 struct OpenStreamSyncState {
   bool active = false;

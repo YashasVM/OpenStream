@@ -36,6 +36,73 @@ data class CameraControlState(
     val focusDiopters: Float? = null, val whiteBalanceMode: Int = CaptureRequest.CONTROL_AWB_MODE_AUTO,
 )
 
+internal data class BatchWbExposureResult(
+    val nextState: CameraControlState,
+    val changed: Boolean,
+    val appliedAny: Boolean,
+)
+
+/**
+ * Pure state transition for batch white balance and exposure matching/locking.
+ * Applies only capabilities supported by the target lens, clears manual exposure
+ * when EV compensation is requested, and reports whether state actually changed
+ * so repeated identical batch calls remain idempotent.
+ */
+internal fun computeBatchWbExposureState(
+    caps: CameraControlCapabilities,
+    current: CameraControlState,
+    whiteBalanceMode: Int? = null,
+    exposureCompensation: Int? = null,
+    aeLocked: Boolean? = null,
+    awbLocked: Boolean? = null,
+): BatchWbExposureResult {
+    var next = current
+    var appliedAny = false
+
+    if (whiteBalanceMode != null && whiteBalanceMode in caps.whiteBalanceModes) {
+        next = next.copy(whiteBalanceMode = whiteBalanceMode, awbLocked = false)
+        appliedAny = true
+    }
+
+    if (exposureCompensation != null && caps.exposureMin <= caps.exposureMax &&
+        (caps.exposureMin != 0 || caps.exposureMax != 0)
+    ) {
+        val clamped = exposureCompensation.coerceIn(caps.exposureMin, caps.exposureMax)
+        next = next.copy(
+            exposureCompensation = clamped,
+            exposureTimeNs = null,
+            sensitivityIso = null,
+        )
+        appliedAny = true
+    }
+
+    if (aeLocked != null) {
+        if (!aeLocked) {
+            next = next.copy(aeLocked = false)
+            appliedAny = true
+        } else if (caps.aeLock && next.exposureTimeNs == null) {
+            next = next.copy(aeLocked = true)
+            appliedAny = true
+        }
+    }
+
+    if (awbLocked != null) {
+        if (!awbLocked) {
+            next = next.copy(awbLocked = false)
+            appliedAny = true
+        } else if (caps.awbLock) {
+            next = next.copy(awbLocked = true)
+            appliedAny = true
+        }
+    }
+
+    return BatchWbExposureResult(
+        nextState = next,
+        changed = next != current,
+        appliedAny = appliedAny,
+    )
+}
+
 internal fun previewFocusPoint(x: Float, y: Float, sensorOrientation: Int, displayRotationDegrees: Int, frontFacing: Boolean): Pair<Float, Float>? {
     if (!x.isFinite() || !y.isFinite() || x !in 0f..1f || y !in 0f..1f) return null
     val rotation = ((sensorOrientation + (if (frontFacing) displayRotationDegrees else -displayRotationDegrees)) % 360 + 360) % 360
@@ -141,13 +208,16 @@ class Camera2Controller(
 
     fun setExposureCompensation(value: Int): Boolean = synchronized(lifecycleLock) {
         if (value !in proCapabilities.exposureMin..proCapabilities.exposureMax) return@synchronized false
-        proState = proState.copy(exposureCompensation = value)
+        val next = proState.copy(exposureCompensation = value, exposureTimeNs = null, sensitivityIso = null)
+        if (next == proState) return@synchronized true
+        proState = next
         rebuildRepeatingRequest()
         true
     }
 
     fun setAeLock(enabled: Boolean): Boolean = synchronized(lifecycleLock) {
         if (enabled && (!proCapabilities.aeLock || proState.exposureTimeNs != null)) return@synchronized false
+        if (proState.aeLocked == enabled) return@synchronized true
         proState = proState.copy(aeLocked = enabled)
         rebuildRepeatingRequest()
         true
@@ -155,6 +225,7 @@ class Camera2Controller(
 
     fun setAwbLock(enabled: Boolean): Boolean = synchronized(lifecycleLock) {
         if (enabled && !proCapabilities.awbLock) return@synchronized false
+        if (proState.awbLocked == enabled) return@synchronized true
         proState = proState.copy(awbLocked = enabled)
         rebuildRepeatingRequest()
         true
@@ -217,8 +288,32 @@ class Camera2Controller(
 
     fun setWhiteBalance(mode: Int): Boolean = synchronized(lifecycleLock) {
         if (mode !in proCapabilities.whiteBalanceModes) return@synchronized false
-        proState = proState.copy(whiteBalanceMode = mode, awbLocked = false)
+        val next = proState.copy(whiteBalanceMode = mode, awbLocked = false)
+        if (next == proState) return@synchronized true
+        proState = next
         rebuildRepeatingRequest()
+        true
+    }
+
+    fun applyBatchWbExposure(
+        whiteBalanceMode: Int? = null,
+        exposureCompensation: Int? = null,
+        aeLocked: Boolean? = null,
+        awbLocked: Boolean? = null,
+    ): Boolean = synchronized(lifecycleLock) {
+        val result = computeBatchWbExposureState(
+            caps = proCapabilities,
+            current = proState,
+            whiteBalanceMode = whiteBalanceMode,
+            exposureCompensation = exposureCompensation,
+            aeLocked = aeLocked,
+            awbLocked = awbLocked,
+        )
+        if (!result.appliedAny) return@synchronized false
+        if (result.changed) {
+            proState = result.nextState
+            rebuildRepeatingRequest()
+        }
         true
     }
 

@@ -3,6 +3,7 @@ package dev.openstream.app.control
 import android.util.Log
 import dev.openstream.app.camera.Camera2Controller
 import dev.openstream.app.camera.CameraLens
+import dev.openstream.app.stream.SrtTelemetry
 import dev.openstream.app.stream.StreamConfig
 import org.json.JSONException
 import org.json.JSONArray
@@ -36,6 +37,36 @@ internal fun strictFloat(json: JSONObject, key: String): Float {
     return value.toFloat().also { require(it.isFinite()) }
 }
 
+internal fun appendTelemetryToStatus(
+    json: JSONObject,
+    batteryTemperatureC: Double?,
+    batteryPercent: Int?,
+    srtTelemetry: SrtTelemetry?,
+) {
+    batteryTemperatureC?.takeIf { it.isFinite() }?.let {
+        json.put("batteryTemperatureC", it)
+    }
+    batteryPercent?.takeIf { it in 0..100 }?.let {
+        json.put("batteryPercent", it)
+    }
+    srtTelemetry?.let { telemetry ->
+        if (telemetry.rttMs.isFinite() && telemetry.rttMs >= 0.0) {
+            json.put("srtRttMs", telemetry.rttMs)
+        }
+        if (telemetry.sentPackets >= 0L && telemetry.lostPackets >= 0L) {
+            val lossPercent = if (telemetry.sentPackets > 0L) {
+                (telemetry.lostPackets.toDouble() * 100.0 / telemetry.sentPackets.toDouble())
+                    .coerceIn(0.0, 100.0)
+            } else {
+                0.0
+            }
+            json.put("srtLossPercent", lossPercent)
+            json.put("srtSentPackets", telemetry.sentPackets)
+            json.put("srtLostPackets", telemetry.lostPackets)
+        }
+    }
+}
+
 internal fun strictBoolean(json: JSONObject, key: String): Boolean =
     (json.get(key) as? Boolean) ?: throw IllegalArgumentException("boolean required")
 
@@ -66,6 +97,8 @@ class CameraControlServer(
     private val onReservationCommitted: () -> Unit = {},
     private val sessionProvider: () -> JSONObject = { JSONObject() },
     private val batteryTemperatureProvider: () -> Double? = { null },
+    private val batteryPercentProvider: () -> Int? = { null },
+    private val srtTelemetryProvider: () -> SrtTelemetry? = { null },
     private val syncTelemetryProvider: () -> JSONObject? = { null },
     private val onRelease: (String) -> Boolean,
     private val onIdentify: (String, String) -> Unit,
@@ -321,6 +354,11 @@ class CameraControlServer(
         return null
     }
 
+    internal fun handleStatusJson(): String = handleStatus()
+
+    internal fun handleCameraRequest(body: String, controllerAddress: String): Pair<Int, String> =
+        handleCamera(body, controllerAddress)
+
     private fun handleStatus(): String {
         val camera = cameraProvider()
         val json = JSONObject()
@@ -333,9 +371,12 @@ class CameraControlServer(
             .put("torchEnabled", camera.isTorchEnabled)
             .put("reservedBy", reservationProvider().orEmpty())
             .put("cameraControls", cameraControlsJson(camera))
-        batteryTemperatureProvider()?.takeIf { it.isFinite() }?.let {
-            json.put("batteryTemperatureC", it)
-        }
+        appendTelemetryToStatus(
+            json = json,
+            batteryTemperatureC = batteryTemperatureProvider(),
+            batteryPercent = batteryPercentProvider(),
+            srtTelemetry = srtTelemetryProvider(),
+        )
         syncTelemetryProvider()?.let {
             json.put("syncTelemetry", it)
         }
@@ -380,6 +421,12 @@ class CameraControlServer(
                 )
                 "manualFocus" -> camera.setManualFocus(if (json.isNull("diopters")) null else strictFloat(json, "diopters"))
                 "whiteBalance" -> camera.setWhiteBalance(strictInt(json, "mode"))
+                "batchMatch" -> camera.applyBatchWbExposure(
+                    whiteBalanceMode = if (!json.has("whiteBalanceMode") || json.isNull("whiteBalanceMode")) null else strictInt(json, "whiteBalanceMode"),
+                    exposureCompensation = if (!json.has("exposureCompensation") || json.isNull("exposureCompensation")) null else strictInt(json, "exposureCompensation"),
+                    aeLocked = if (!json.has("aeLocked") || json.isNull("aeLocked")) null else strictBoolean(json, "aeLocked"),
+                    awbLocked = if (!json.has("awbLocked") || json.isNull("awbLocked")) null else strictBoolean(json, "awbLocked"),
+                )
                 "reset" -> { camera.resetControls(); true }
                 else -> return malformedResponse("camera")
             }
