@@ -1161,6 +1161,10 @@ struct OpenStreamSource {
   double camera_zoom_min = 1.0;
   double camera_zoom_max = 10.0;
   double battery_temperature = NAN;
+  int battery_percent = -1;
+  double live_bitrate_mbps = NAN;
+  double srt_rtt_ms = NAN;
+  double srt_loss_percent = NAN;
   std::string camera_pro_state = "{}";
   bool camera_torch_available = false;
   bool camera_torch_enabled = false;
@@ -1454,6 +1458,13 @@ void set_active_phone(OpenStreamSource *ctx, std::optional<PhoneDevice> phone) {
     ctx->camera_pro_state = "{}";
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
+    ctx->battery_temperature = NAN;
+    ctx->battery_percent = -1;
+    ctx->srt_rtt_ms = NAN;
+    ctx->srt_loss_percent = NAN;
+    if (!phone.has_value()) {
+      ctx->live_bitrate_mbps = NAN;
+    }
   }
   ctx->slot_busy = phone.has_value();
   ctx->active_phone = std::move(phone);
@@ -1487,6 +1498,10 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
     ctx->camera_pro_state = "{}";
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
+    ctx->battery_temperature = NAN;
+    ctx->battery_percent = -1;
+    ctx->srt_rtt_ms = NAN;
+    ctx->srt_loss_percent = NAN;
     return false;
   }
   const auto client = ctx->camera_controls;
@@ -1538,6 +1553,23 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
           ? QJsonDocument(pro.toObject()).toJson(QJsonDocument::Compact).toStdString() : "{}";
       const auto temperature = control_json_value(response, "batteryTemperatureC");
       ctx->battery_temperature = received && temperature.isDouble() ? temperature.toDouble() : NAN;
+      const auto battery_pct = json_int_value(response, "batteryPercent");
+      ctx->battery_percent =
+          received && battery_pct.has_value() && *battery_pct >= 0 && *battery_pct <= 100
+              ? *battery_pct
+              : -1;
+      const auto rtt_value = control_json_value(response, "srtRttMs");
+      ctx->srt_rtt_ms =
+          received && rtt_value.isDouble() && std::isfinite(rtt_value.toDouble()) &&
+                  rtt_value.toDouble() >= 0.0
+              ? rtt_value.toDouble()
+              : NAN;
+      const auto loss_value = control_json_value(response, "srtLossPercent");
+      ctx->srt_loss_percent =
+          received && loss_value.isDouble() && std::isfinite(loss_value.toDouble()) &&
+                  loss_value.toDouble() >= 0.0 && loss_value.toDouble() <= 100.0
+              ? loss_value.toDouble()
+              : NAN;
       if (received && torch_available_value.isBool()) {
         ctx->camera_torch_available = torch_available_value.toBool();
       } else if (!received) {
@@ -2212,6 +2244,8 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   uint64_t audio_frames_output = 0;
   uint64_t consecutive_stale_video = 0;
   constexpr uint64_t kStaleVideoReanchorThreshold = 10;
+  uint64_t bitrate_window_bytes = 0;
+  auto bitrate_window_start = std::chrono::steady_clock::now();
 
   const auto drain_video = [&]() -> int {
     while (!ctx->stop_requested.load()) {
@@ -2308,6 +2342,24 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       break;
     }
 
+    if (packet->size > 0) {
+      bitrate_window_bytes += static_cast<uint64_t>(packet->size);
+      const auto now = std::chrono::steady_clock::now();
+      const auto elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - bitrate_window_start).count();
+      if (elapsed_ms >= 1000) {
+        const double mbps =
+            (static_cast<double>(bitrate_window_bytes) * 8.0) /
+            (static_cast<double>(elapsed_ms) * 1000.0);
+        {
+          std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+          ctx->live_bitrate_mbps = mbps;
+        }
+        bitrate_window_bytes = 0;
+        bitrate_window_start = now;
+      }
+    }
+
     if (packet->stream_index == video_stream_index) {
       int result = avcodec_send_packet(video_decoder_ctx, packet.get());
       if (result == AVERROR(EAGAIN)) {
@@ -2344,6 +2396,10 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     } else {
       av_packet_unref(packet.get());
     }
+  }
+  {
+    std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+    ctx->live_bitrate_mbps = NAN;
   }
   return video_frames_output;
 }
@@ -3300,6 +3356,53 @@ double openstream_camera_temperature(obs_source_t *source) {
     std::lock_guard<std::mutex> lock(owned->settings_mutex);
     return owned->battery_temperature;
   });
+}
+
+int openstream_camera_battery_percent(obs_source_t *source) {
+  return forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) -> int {
+    if (!owned) return -1;
+    std::lock_guard<std::mutex> lock(owned->settings_mutex);
+    return owned->battery_percent;
+  });
+}
+
+namespace {
+void copy_cstr_bounded(char *dst, size_t dst_size, const std::string &src) {
+  if (!dst || dst_size == 0) return;
+  const size_t n = std::min(src.size(), dst_size - 1);
+  if (n > 0) std::memcpy(dst, src.data(), n);
+  dst[n] = '\0';
+}
+}  // namespace
+
+bool openstream_camera_telemetry(obs_source_t *source,
+                                 OpenStreamCameraTelemetry *out) {
+  if (!out) return false;
+  std::memset(out, 0, sizeof(*out));
+  out->live_bitrate_mbps = NAN;
+  out->srt_rtt_ms = NAN;
+  out->srt_loss_percent = NAN;
+  out->battery_percent = -1;
+  out->battery_temperature_c = NAN;
+  return forward_to_camera(
+      source, [&](const std::shared_ptr<OpenStreamSource> &owned) -> bool {
+        if (!owned) return false;
+        std::lock_guard<std::mutex> lock(owned->settings_mutex);
+        out->connected = owned->phone_connected.load();
+        out->has_active_phone = owned->active_phone.has_value();
+        copy_cstr_bounded(out->slot_label, sizeof(out->slot_label), owned->slot_label);
+        copy_cstr_bounded(out->slot_status, sizeof(out->slot_status), owned->slot_status);
+        if (owned->active_phone.has_value()) {
+          copy_cstr_bounded(out->phone_name, sizeof(out->phone_name), owned->active_phone->name);
+          copy_cstr_bounded(out->transport, sizeof(out->transport), owned->active_phone->transport);
+        }
+        out->live_bitrate_mbps = owned->live_bitrate_mbps;
+        out->srt_rtt_ms = owned->srt_rtt_ms;
+        out->srt_loss_percent = owned->srt_loss_percent;
+        out->battery_percent = owned->battery_percent;
+        out->battery_temperature_c = owned->battery_temperature;
+        return true;
+      });
 }
 
 const char *openstream_camera_pro_state(obs_source_t *source) {

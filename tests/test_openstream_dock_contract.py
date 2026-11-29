@@ -58,6 +58,51 @@ class OpenStreamPluginContractTests(unittest.TestCase):
                         DOCK.index('layout->addWidget(controls_group)'))
         self.assertNotIn("obs_source_remove", DOCK)
 
+    def test_multicam_dock_overview_and_batch_controls_contract(self) -> None:
+        api = (ROOT / "obs-plugin/src/openstream-control-api.hpp").read_text(encoding="utf-8")
+        android_control = (
+            ROOT / "android/app/src/main/java/dev/openstream/app/control/CameraControlServer.kt"
+        ).read_text(encoding="utf-8")
+
+        for required in (
+            '"openstreamMultiCamOverview"',
+            '"openstreamOverviewList"',
+            '"openstreamConnectAll"',
+            '"openstreamDisconnectAll"',
+            '"openstreamBatchMatchWbExp"',
+            '"openstreamBatchLockAeAwb"',
+            "openstream_camera_telemetry",
+            "openstream_camera_battery_percent",
+            "build_batch_wb_exposure_match_commands",
+            "build_batch_lock_ae_awb_commands",
+        ):
+            self.assertIn(required, DOCK)
+
+        for required_api in (
+            "struct OpenStreamCameraTelemetry",
+            "openstream_camera_telemetry",
+            "openstream_camera_battery_percent",
+        ):
+            self.assertIn(required_api, api)
+
+        for required_source in (
+            "openstream_camera_telemetry(",
+            "openstream_camera_battery_percent(",
+            '"batteryPercent"',
+            '"srtRttMs"',
+            '"srtLossPercent"',
+            "live_bitrate_mbps",
+        ):
+            self.assertIn(required_source, SOURCE)
+
+        for required_android in (
+            '"batteryPercent"',
+            '"srtRttMs"',
+            '"srtLossPercent"',
+            '"batchMatch"',
+        ):
+            self.assertIn(required_android, android_control)
+
     def test_video_decoder_has_one_coherent_definition(self) -> None:
         self.assertEqual(
             len(re.findall(r"\bbool\s+open_video_decoder\s*\(", SOURCE)), 1
