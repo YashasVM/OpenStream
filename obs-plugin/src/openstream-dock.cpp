@@ -2,38 +2,109 @@
 
 #include <obs-frontend-api.h>
 
-#include <QByteArray>
 #include <QAbstractButton>
 #include <QButtonGroup>
-#include <QComboBox>
+#include <QByteArray>
 #include <QCheckBox>
-#include <QSpinBox>
-#include <QJsonArray>
 #include <QDoubleSpinBox>
+#include <QFont>
 #include <QFormLayout>
 #include <QFrame>
-#include <QGroupBox>
+#include <QGridLayout>
 #include <QHBoxLayout>
-#include <QLabel>
-#include <QLineEdit>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
 #include <QPushButton>
+#include <QRadioButton>
+#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSlider>
-#include <QScrollArea>
-#include <QToolButton>
+#include <QSpinBox>
+#include <QStyle>
+#include <QStringList>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
 
-#include <vector>
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace {
 constexpr int kSourceRefreshMs = 1500;
+constexpr int kFeedbackHoldMs = 4000;
+
+void makeSecondary(QLabel *label) {
+  // OBS 30+ themes style these classes; the font tweak keeps other themes tidy.
+  label->setProperty("class", "text-muted");
+  QFont font = label->font();
+  if (font.pointSizeF() > 0) font.setPointSizeF(std::max(7.0, font.pointSizeF() - 1.0));
+  label->setFont(font);
+  label->setWordWrap(true);
+}
+
+void makeBold(QWidget *widget) {
+  QFont font = widget->font();
+  font.setBold(true);
+  widget->setFont(font);
+}
+
+// A titled, collapsible block. Collapsed by default so rarely used controls
+// stay out of the way until asked for.
+class Section final : public QWidget {
+ public:
+  Section(const QString &title, QWidget *parent) : QWidget(parent) {
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(8);
+    toggle_ = new QToolButton(this);
+    toggle_->setText(title);
+    toggle_->setCheckable(true);
+    toggle_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    toggle_->setIconSize(QSize(10, 10));
+    toggle_->setIcon(toggle_->style()->standardIcon(QStyle::SP_ArrowRight));
+    toggle_->setStyleSheet(QStringLiteral("QToolButton { padding: 7px 8px; }"));
+    makeBold(toggle_);
+    QFont toggle_font = toggle_->font();
+    if (toggle_font.pointSizeF() > 0) {
+      toggle_font.setPointSizeF(std::max(8.0, toggle_font.pointSizeF() - 1.0));
+      toggle_->setFont(toggle_font);
+    }
+    toggle_->setMinimumWidth(toggle_->fontMetrics().horizontalAdvance(title) + 30);
+    body_ = new QWidget(this);
+    body_->setVisible(false);
+    layout->addWidget(toggle_, 0, Qt::AlignLeft);
+    layout->addWidget(body_);
+    connect(toggle_, &QToolButton::toggled, this, [this](bool open) {
+      toggle_->setIcon(toggle_->style()->standardIcon(
+          open ? QStyle::SP_ArrowDown : QStyle::SP_ArrowRight));
+      body_->setVisible(open);
+    });
+  }
+
+  QWidget *body() const { return body_; }
+
+ private:
+  QToolButton *toggle_ = nullptr;
+  QWidget *body_ = nullptr;
+};
+
+struct TransportChoice {
+  const char *value;
+  const char *label;
+  const char *tooltip;
+};
+
+constexpr TransportChoice kTransports[] = {
+    {"auto", "Auto", "Use USB when the phone is plugged in, otherwise Wi-Fi"},
+    {"usb", "USB", "Only connect over a USB data cable (turn on USB tethering on the phone)"},
+    {"wifi", "Wi-Fi", "Only connect over Wi-Fi"},
+};
 
 class OpenStreamDock final : public QWidget {
  public:
@@ -53,126 +124,242 @@ class OpenStreamDock final : public QWidget {
     auto *content = new QWidget(scroll);
     auto *layout = new QVBoxLayout(content);
     layout->setSizeConstraint(QLayout::SetMinAndMaxSize);
+    layout->setContentsMargins(10, 12, 10, 12);
+    layout->setSpacing(14);
     scroll->setWidget(content);
     outer->addWidget(scroll);
-    layout->setContentsMargins(6, 6, 6, 6);
-    layout->setSpacing(4);
-    auto *version = new QLabel(QStringLiteral("OpenStream OBS v") +
-                               QStringLiteral(OPENSTREAM_VERSION), this);
-    version->setObjectName("openstreamPluginVersion");
-    version->setAlignment(Qt::AlignRight);
-    version->setEnabled(false);
 
-    auto *connection_group = new QGroupBox("Connection", this);
-    auto *connection_form = new QFormLayout(connection_group);
-    connection_form->setContentsMargins(8, 8, 8, 8);
-    connection_form->setVerticalSpacing(4);
-    connection_form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    connection_form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    source_selector_ = new QComboBox(this);
-    source_selector_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    source_selector_->setMinimumContentsLength(12);
-    source_selector_->setObjectName("openstreamDeviceSelector");
-    source_selector_->setAccessibleName("OpenStream source");
-    connection_form->addRow("Source", source_selector_);
-    phone_selector_ = new QComboBox(this);
-    phone_selector_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    phone_selector_->setMinimumContentsLength(12);
-    phone_selector_->setObjectName("openstreamPhoneSelector");
-    phone_selector_->setAccessibleName("OpenStream phone");
-    connection_form->addRow("Phone", phone_selector_);
-
-    status_ = new QLabel("No OpenStream source", this);
-    status_->setObjectName("openstreamStatus");
-    status_->setWordWrap(true);
-    status_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    status_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    status_->setMinimumWidth(100);
-
-
-    name_ = new QLineEdit(this);
-    name_->setObjectName("openstreamSourceName");
-    name_->setAccessibleName("OpenStream source name");
-    name_->setMaxLength(128);
-    name_->setPlaceholderText("Name this source");
-    connection_form->addRow("Source name", name_);
-    connect(name_, &QLineEdit::editingFinished, this,
-            [this] { renameSelectedSource(); });
-
-    auto *connection = new QHBoxLayout();
-    test_connect_ = new QPushButton("Connect", this);
-    test_connect_->setObjectName("openstreamTestConnect");
-    test_connect_->setToolTip("Test the connection and connect the selected phone");
-    disconnect_ = new QPushButton("Disconnect", this);
+    buildHeader(content, layout);
+    buildSourcePicker(content, layout);
+    transport_panel_ = new QWidget(content);
+    auto *transport_layout = new QVBoxLayout(transport_panel_);
+    transport_layout->setContentsMargins(0, 0, 0, 0);
+    transport_layout->setSpacing(6);
+    auto *transport_label = new QLabel("Connect over", transport_panel_);
+    makeSecondary(transport_label);
+    transport_layout->addWidget(transport_label);
+    transport_layout->addWidget(buildTransportRow(transport_panel_));
+    layout->addWidget(transport_panel_);
+    buildEmptyPage(content, layout);
+    buildConnectPage(content, layout);
+    buildConnectingPage(content, layout);
+    disconnect_ = new QPushButton("Disconnect", content);
     disconnect_->setObjectName("openstreamDisconnect");
-    disconnect_->setToolTip("Disconnect and release the phone for another source");
-    connection->addWidget(test_connect_);
-    connection->addWidget(disconnect_);
-    connection_form->addRow(connection);
-    connection_form->addRow(status_);
-    temperature_ = new QLabel("Battery temperature: unavailable", this);
-    temperature_->setWordWrap(true);
-    connection_form->addRow(temperature_);
-    layout->addWidget(connection_group);
+    disconnect_->setToolTip("Stop the stream and release the phone");
+    connect(disconnect_, &QPushButton::clicked, this, [this] { stopConnection(); });
+    layout->addWidget(disconnect_);
 
-    auto *lens_group = new QGroupBox("Lens selection", this);
-    auto *lens_layout = new QVBoxLayout(lens_group);
-    lens_layout->setContentsMargins(8, 8, 8, 8);
-    lens_layout->setSpacing(5);
-    lens_scroll_ = new QScrollArea(this);
-    lens_scroll_->setObjectName("openstreamLensOptions");
-    lens_scroll_->setWidgetResizable(true);
-    lens_scroll_->setFrameShape(QFrame::NoFrame);
-    lens_scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    lens_scroll_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    lens_scroll_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    lens_scroll_->setFixedHeight(44);
-    lens_buttons_widget_ = new QWidget(lens_scroll_);
+    // Live camera page: the everyday controls up front, pro controls folded.
+    camera_page_ = new QWidget(content);
+    auto *camera_layout = new QVBoxLayout(camera_page_);
+    camera_layout->setContentsMargins(0, 0, 0, 0);
+    camera_layout->setSpacing(14);
+    QWidget *lens_group = buildLensGroup(camera_page_);
+    Section *controls_group = buildProControls(camera_page_);
+    camera_layout->addWidget(lens_group);
+    camera_layout->addWidget(controls_group);
+    layout->addWidget(camera_page_);
+
+    buildSettings(content, layout);
+
+    layout->addStretch();
+
+    feedback_timer_ = new QTimer(this);
+    feedback_timer_->setSingleShot(true);
+    feedback_timer_->setInterval(kFeedbackHoldMs);
+    connect(feedback_timer_, &QTimer::timeout, this, [this] { feedback_->hide(); });
+
+    refresh_ = new QTimer(this);
+    refresh_->setInterval(kSourceRefreshMs);
+    connect(refresh_, &QTimer::timeout, this, [this] { refreshSources(); });
+    refresh_->start();
+    refreshSources();
+  }
+
+  ~OpenStreamDock() override { releaseSources(); }
+
+ private:
+  // ---------------------------------------------------------------- layout
+
+  void buildHeader(QWidget *parent, QVBoxLayout *layout) {
+    auto *header = new QHBoxLayout();
+    header->setSpacing(8);
+    status_dot_ = new QLabel(parent);
+    status_dot_->setFixedSize(10, 10);
+    auto *text = new QVBoxLayout();
+    text->setSpacing(3);
+    status_title_ = new QLabel(parent);
+    status_title_->setTextFormat(Qt::PlainText);
+    status_title_->setObjectName("openstreamStatus");
+    status_title_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    status_title_->setWordWrap(true);
+    makeBold(status_title_);
+    status_detail_ = new QLabel(parent);
+    status_detail_->setTextFormat(Qt::PlainText);
+    status_detail_->setObjectName("openstreamStatusDetail");
+    status_detail_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    status_detail_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    makeSecondary(status_detail_);
+    text->addWidget(status_title_);
+    text->addWidget(status_detail_);
+    header->addWidget(status_dot_, 0, Qt::AlignVCenter);
+    header->addLayout(text, 1);
+    layout->addLayout(header);
+
+    feedback_ = new QLabel(parent);
+    feedback_->setTextFormat(Qt::PlainText);
+    feedback_->setObjectName("openstreamFeedback");
+    makeSecondary(feedback_);
+    feedback_->hide();
+    layout->addWidget(feedback_);
+  }
+
+  void buildSourcePicker(QWidget *parent, QVBoxLayout *layout) {
+    source_picker_ = new QWidget(parent);
+    source_picker_->setObjectName("openstreamDeviceSelector");
+    auto *picker_layout = new QVBoxLayout(source_picker_);
+    picker_layout->setContentsMargins(0, 0, 0, 0);
+    picker_layout->setSpacing(6);
+    auto *title = new QLabel("OBS source", source_picker_);
+    makeSecondary(title);
+    picker_layout->addWidget(title);
+    source_options_ = new QVBoxLayout();
+    source_options_->setSpacing(4);
+    picker_layout->addLayout(source_options_);
+    source_group_ = new QButtonGroup(source_picker_);
+    connect(source_group_, &QButtonGroup::idClicked, this, [this](int index) {
+      source_index_ = index;
+      updateSelectedSource(true);
+    });
+    layout->addWidget(source_picker_);
+  }
+
+  void buildEmptyPage(QWidget *parent, QVBoxLayout *layout) {
+    empty_page_ = new QLabel(
+        "Add an <b>OpenStream</b> source to a scene (Sources &rsaquo; + &rsaquo; OpenStream) "
+        "and it will show up here.",
+        parent);
+    empty_page_->setWordWrap(true);
+    empty_page_->setTextFormat(Qt::RichText);
+    layout->addWidget(empty_page_);
+  }
+
+  QWidget *buildTransportRow(QWidget *parent) {
+    auto *row = new QWidget(parent);
+    auto *box = new QHBoxLayout(row);
+    box->setContentsMargins(0, 0, 0, 0);
+    box->setSpacing(5);
+    auto *group = new QButtonGroup(row);
+    group->setExclusive(true);
+    for (const TransportChoice &choice : kTransports) {
+      auto *button = new QToolButton(row);
+      button->setText(choice.label);
+      button->setToolTip(choice.tooltip);
+      button->setAccessibleName(QStringLiteral("Connect over ") + choice.label);
+      button->setCheckable(true);
+      button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+      button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+      button->setMinimumWidth(button->fontMetrics().horizontalAdvance(button->text()) + 8);
+      button->setMinimumHeight(30);
+      button->setProperty("transport", QString::fromLatin1(choice.value));
+      group->addButton(button);
+      box->addWidget(button, 1);
+      connect(button, &QToolButton::clicked, this,
+              [this, value = QByteArray(choice.value)] { setTransport(value); });
+    }
+    transport_group_ = group;
+    return row;
+  }
+
+  void buildConnectPage(QWidget *parent, QVBoxLayout *layout) {
+    connect_page_ = new QWidget(parent);
+    auto *body = new QVBoxLayout(connect_page_);
+    body->setContentsMargins(0, 0, 0, 0);
+    manual_connect_ = new QPushButton("Connect", connect_page_);
+    manual_connect_->setToolTip("Start the manual SRT listener");
+    connect(manual_connect_, &QPushButton::clicked, this, [this] {
+      if (auto *source = currentSource()) startConnection(source);
+    });
+    body->addWidget(manual_connect_);
+
+    discovery_controls_ = new QWidget(connect_page_);
+    body->addWidget(discovery_controls_);
+    auto *page = new QVBoxLayout(discovery_controls_);
+    page->setContentsMargins(0, 0, 0, 0);
+    page->setSpacing(6);
+
+    phones_box_ = new QWidget(discovery_controls_);
+    phones_box_->setObjectName("openstreamPhoneList");
+    phones_layout_ = new QVBoxLayout(phones_box_);
+    phones_layout_->setContentsMargins(0, 0, 0, 0);
+    phones_layout_->setSpacing(8);
+    page->addWidget(phones_box_);
+
+    phones_hint_ = new QLabel(discovery_controls_);
+    phones_hint_->setTextFormat(Qt::RichText);
+    makeSecondary(phones_hint_);
+    page->addWidget(phones_hint_);
+    layout->addWidget(connect_page_);
+  }
+
+  void buildConnectingPage(QWidget *parent, QVBoxLayout *layout) {
+    connecting_page_ = new QWidget(parent);
+    auto *page = new QVBoxLayout(connecting_page_);
+    page->setContentsMargins(0, 0, 0, 0);
+    page->setSpacing(6);
+    connecting_text_ = new QLabel(connecting_page_);
+    connecting_text_->setTextFormat(Qt::PlainText);
+    connecting_text_->setWordWrap(true);
+    connecting_hint_ = new QLabel(connecting_page_);
+    makeSecondary(connecting_hint_);
+    auto *cancel = new QPushButton("Cancel", connecting_page_);
+    cancel->setObjectName("openstreamCancelConnect");
+    cancel->setToolTip("Stop trying to connect and release the phone");
+    connect(cancel, &QPushButton::clicked, this, [this] { stopConnection(); });
+    page->addWidget(connecting_text_);
+    page->addWidget(connecting_hint_);
+    page->addWidget(cancel);
+    layout->addWidget(connecting_page_);
+  }
+
+  QWidget *buildLensGroup(QWidget *parent) {
+    auto *lens_group = new QWidget(parent);
+    auto *grid = new QGridLayout(lens_group);
+    grid->setContentsMargins(0, 0, 0, 0);
+    grid->setHorizontalSpacing(8);
+    grid->setVerticalSpacing(10);
+    grid->setColumnStretch(1, 1);
+
+    lens_buttons_widget_ = new QWidget(lens_group);
+    lens_buttons_widget_->setObjectName("openstreamLensOptions");
     lens_buttons_layout_ = new QHBoxLayout(lens_buttons_widget_);
     lens_buttons_layout_->setContentsMargins(0, 0, 0, 0);
     lens_buttons_layout_->setSpacing(4);
-    lens_scroll_->setWidget(lens_buttons_widget_);
-    lens_layout->addWidget(lens_scroll_);
-
-    // These calls only publish into the source's bounded, coalescing slots.
-    // Network work and worker joins stay outside the OBS UI thread.
-    connect(test_connect_, &QPushButton::clicked, this, [this] {
-      obs_source_t *source = currentSource();
-      if (!source) {
-        showNoSource();
-        return;
-      }
-      const bool queued = openstream_start_camera_source(source);
-      status_->setText(queued ? "Connection test queued in background..."
-                              : "Could not queue the connection test.");
-    });
-    connect(disconnect_, &QPushButton::clicked, this, [this] {
-      obs_source_t *source = currentSource();
-      if (!source) {
-        showNoSource();
-        return;
-      }
-      const bool queued = openstream_stop_camera_source(source);
-      status_->setText(queued ? "Disconnect queued; phone release is in progress..."
-                              : "Could not queue the disconnect.");
-    });
+    auto *lens_label = new QLabel("Lens", lens_group);
+    makeSecondary(lens_label);
+    grid->addWidget(lens_label, 0, 0, 1, 2);
+    grid->addWidget(lens_buttons_widget_, 1, 0, 1, 2);
 
     auto *zoom_row = new QHBoxLayout();
-    zoom_value_ = new QLabel("1.0×", this);
-    zoom_value_->setObjectName("openstreamZoomValue");
-    zoom_ = new QSlider(Qt::Horizontal, this);
+    zoom_row->setSpacing(6);
+    zoom_ = new QSlider(Qt::Horizontal, lens_group);
     zoom_->setObjectName("openstreamZoom");
     zoom_->setAccessibleName("Camera zoom");
     zoom_->setRange(10, 100);
     zoom_->setSingleStep(1);
     zoom_->setPageStep(5);
     zoom_->setTracking(true);
-    zoom_send_timer_ = new QTimer(this);
-    zoom_send_timer_->setInterval(75);
-    zoom_row->addWidget(new QLabel("Zoom", lens_group));
+    zoom_value_ = new QLabel("1.0x", lens_group);
+    zoom_value_->setObjectName("openstreamZoomValue");
+    zoom_value_->setMinimumWidth(zoom_value_->fontMetrics().horizontalAdvance("10.0x"));
+    zoom_value_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     zoom_row->addWidget(zoom_, 1);
     zoom_row->addWidget(zoom_value_);
-    lens_layout->addLayout(zoom_row);
+    grid->addWidget(new QLabel("Zoom", lens_group), 2, 0);
+    grid->addLayout(zoom_row, 2, 1);
+
+    zoom_send_timer_ = new QTimer(this);
+    zoom_send_timer_->setInterval(75);
     connect(zoom_, &QSlider::valueChanged, this, [this](int value) {
       zoom_value_->setText(QString::number(value / 10.0, 'f', 1) + QChar(0x00d7));
       if (!zoom_send_timer_->isActive()) zoom_send_timer_->start();
@@ -186,134 +373,233 @@ class OpenStreamDock final : public QWidget {
       sendCurrentZoom();
     });
 
-    layout->addWidget(lens_group);
-
-    auto *controls_group = new QGroupBox("Camera controls", this);
-    auto *controls_layout = new QVBoxLayout(controls_group);
-    controls_layout->setContentsMargins(8, 8, 8, 8);
-    controls_layout->setSpacing(5);
-
-    auto *torch_row = new QHBoxLayout();
-    torch_on_ = new QPushButton("Torch on", this);
-    torch_on_->setObjectName("openstreamTorchOn");
-    torch_off_ = new QPushButton("Torch off", this);
-    torch_off_->setObjectName("openstreamTorchOff");
-    identify_ = new QPushButton("Identify", this);
+    auto *actions = new QHBoxLayout();
+    actions->setSpacing(8);
+    torch_ = new QPushButton("Torch", lens_group);
+    torch_->setObjectName("openstreamTorch");
+    torch_->setCheckable(true);
+    identify_ = new QPushButton("Identify", lens_group);
     identify_->setObjectName("openstreamIdentify");
-    torch_status_ = new QLabel("Torch status unavailable", this);
-    torch_status_->setObjectName("openstreamTorchStatus");
-    torch_row->addWidget(torch_on_);
-    torch_row->addWidget(torch_off_);
+    identify_->setToolTip("Flash OBS on the phone's screen so you know which one this is");
+    for (auto *button : {torch_, identify_}) {
+      button->setMinimumSize(button->fontMetrics().horizontalAdvance(button->text()) + 8, 30);
+    }
+    actions->addWidget(torch_, 1);
+    actions->addWidget(identify_, 1);
+    grid->addLayout(actions, 3, 0, 1, 2);
 
-    controls_layout->addLayout(torch_row);
-    torch_status_->setWordWrap(true);
-    controls_layout->addWidget(torch_status_);
-    torch_row->addWidget(identify_);
-    identify_->setToolTip("Show OBS on the selected phone to identify it");
-    connect(torch_on_, &QPushButton::clicked, this, [this] {
-      send("/torch", R"({"enabled":true})");
-    });
-    connect(torch_off_, &QPushButton::clicked, this, [this] {
-      send("/torch", R"({"enabled":false})");
+    // These calls only publish into the source's bounded, coalescing slots.
+    // Network work and worker joins stay outside the OBS UI thread.
+    connect(torch_, &QPushButton::clicked, this, [this](bool checked) {
+      send("/torch", checked ? R"({"enabled":true})" : R"({"enabled":false})");
     });
     connect(identify_, &QPushButton::clicked, this, [this] {
       send("/identify", R"({"label":"OBS"})");
     });
+    return lens_group;
+  }
 
-    auto *pro = new QFormLayout();
-    exposure_ = new QSpinBox(this);
+  Section *buildProControls(QWidget *parent) {
+    auto *controls_group = new Section("Pro controls", parent);
+    auto *form = new QFormLayout(controls_group->body());
+    form->setContentsMargins(4, 0, 0, 0);
+    form->setVerticalSpacing(6);
+    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    exposure_ = new QSpinBox(controls_group);
     exposure_->setAccessibleName("Exposure compensation steps");
-    pro->addRow("Exposure steps", exposure_);
+    ae_lock_ = new QCheckBox("Lock", controls_group);
+    ae_lock_->setToolTip("Lock auto exposure");
+    auto *exposure_compensation = new QHBoxLayout();
+    exposure_compensation->addWidget(exposure_, 1);
+    exposure_compensation->addWidget(ae_lock_);
+    form->addRow("Exposure", exposure_compensation);
     connect(exposure_, &QSpinBox::valueChanged, this, [this](int value) {
       sendPro({{"command", "exposure"}, {"value", value}});
     });
-    ae_lock_ = new QCheckBox("Lock exposure", this);
-    awb_lock_ = new QCheckBox("Lock white balance", this);
-    focus_lock_ = new QCheckBox("Lock focus", this);
-    for (auto pair : {std::make_pair(ae_lock_, "aeLock"), std::make_pair(awb_lock_, "awbLock"), std::make_pair(focus_lock_, "focusLock")}) {
-      pro->addRow(pair.first);
-      connect(pair.first, &QCheckBox::toggled, this, [this, command = pair.second](bool enabled) {
-        sendPro({{"command", command}, {"enabled", enabled}});
-      });
-    }
-    white_balance_ = new QComboBox(this);
-    white_balance_->setAccessibleName("White balance preset");
-    pro->addRow("White balance", white_balance_);
-    connect(white_balance_, &QComboBox::activated, this, [this](int index) {
-      sendPro({{"command", "whiteBalance"}, {"mode", white_balance_->itemData(index).toInt()}});
+
+    auto *white_balance = new QWidget(controls_group->body());
+    white_balance_options_ = new QVBoxLayout(white_balance);
+    white_balance_options_->setContentsMargins(0, 0, 0, 0);
+    white_balance_options_->setSpacing(4);
+    white_balance_group_ = new QButtonGroup(white_balance);
+    awb_lock_ = new QCheckBox("Lock WB", controls_group);
+    awb_lock_->setAccessibleName("Lock white balance");
+    awb_lock_->setToolTip("Lock auto white balance");
+    form->addRow("White balance", white_balance);
+    form->addRow(awb_lock_);
+    connect(white_balance_group_, &QButtonGroup::idClicked, this, [this](int mode) {
+      sendPro({{"command", "whiteBalance"}, {"mode", mode}});
     });
-    focus_x_ = new QDoubleSpinBox(this);
-    focus_y_ = new QDoubleSpinBox(this);
-    for (auto *coordinate : {focus_x_, focus_y_}) { coordinate->setRange(0, 1); coordinate->setSingleStep(.05); coordinate->setValue(.5); }
-    focus_x_->setAccessibleName("Focus sensor horizontal coordinate");
-    focus_y_->setAccessibleName("Focus sensor vertical coordinate");
-    pro->addRow("Focus sensor X", focus_x_);
-    pro->addRow("Focus sensor Y", focus_y_);
-    focus_at_ = new QPushButton("Focus at point", this);
-    pro->addRow(focus_at_);
-    connect(focus_at_, &QPushButton::clicked, this, [this] {
-      sendPro({{"command", "focus"}, {"x", focus_x_->value()}, {"y", focus_y_->value()}});
-    });
-    manual_focus_ = new QDoubleSpinBox(this);
+
+    manual_focus_ = new QDoubleSpinBox(controls_group);
     manual_focus_->setAccessibleName("Manual focus diopters");
     manual_focus_->setDecimals(2);
-    pro->addRow("Focus diopters", manual_focus_);
-    manual_focus_apply_ = new QPushButton("Apply manual focus", this);
-    pro->addRow(manual_focus_apply_);
+    manual_focus_->setSuffix(" D");
+    manual_focus_apply_ = new QPushButton("Set", controls_group);
+    manual_focus_apply_->setToolTip("Apply manual focus distance");
+    focus_lock_ = new QCheckBox("Lock focus", controls_group);
+    focus_lock_->setToolTip("Lock auto focus");
+    form->addRow("Focus distance", manual_focus_);
+    form->addRow(manual_focus_apply_);
+    form->addRow(focus_lock_);
     connect(manual_focus_apply_, &QPushButton::clicked, this, [this] {
       sendPro({{"command", "manualFocus"}, {"diopters", manual_focus_->value()}});
     });
-    shutter_ = new QDoubleSpinBox(this);
+
+    focus_x_ = new QDoubleSpinBox(controls_group);
+    focus_y_ = new QDoubleSpinBox(controls_group);
+    for (auto *coordinate : {focus_x_, focus_y_}) {
+      coordinate->setRange(0, 1);
+      coordinate->setSingleStep(.05);
+      coordinate->setValue(.5);
+    }
+    focus_x_->setAccessibleName("Focus sensor horizontal coordinate");
+    focus_y_->setAccessibleName("Focus sensor vertical coordinate");
+    focus_at_ = new QPushButton("Focus", controls_group);
+    focus_at_->setToolTip("Focus on this point (0-1 across the sensor)");
+    form->addRow("Focus point X", focus_x_);
+    form->addRow("Focus point Y", focus_y_);
+    form->addRow(focus_at_);
+    connect(focus_at_, &QPushButton::clicked, this, [this] {
+      sendPro({{"command", "focus"}, {"x", focus_x_->value()}, {"y", focus_y_->value()}});
+    });
+
+    shutter_ = new QDoubleSpinBox(controls_group);
     shutter_->setAccessibleName("Manual shutter milliseconds");
     shutter_->setDecimals(3);
-    iso_ = new QSpinBox(this);
+    shutter_->setSuffix(" ms");
+    iso_ = new QSpinBox(controls_group);
     iso_->setAccessibleName("Manual ISO");
-    pro->addRow("Shutter ms", shutter_);
-    pro->addRow("ISO", iso_);
-    manual_exposure_apply_ = new QPushButton("Apply manual exposure", this);
-    pro->addRow(manual_exposure_apply_);
+    manual_exposure_apply_ = new QPushButton("Set", controls_group);
+    manual_exposure_apply_->setToolTip("Apply manual shutter and ISO");
+    form->addRow("Shutter", shutter_);
+    form->addRow("ISO", iso_);
+    form->addRow(manual_exposure_apply_);
     connect(manual_exposure_apply_, &QPushButton::clicked, this, [this] {
-      sendPro({{"command", "manualExposure"}, {"exposureTimeNs", std::round(shutter_->value() * 1000000)}, {"sensitivityIso", iso_->value()}});
+      sendPro({{"command", "manualExposure"},
+               {"exposureTimeNs", std::round(shutter_->value() * 1000000)},
+               {"sensitivityIso", iso_->value()}});
     });
-    auto *reset = new QPushButton("Restore automatic camera", this);
-    pro->addRow(reset);
+
+    auto *reset = new QPushButton("Reset to auto", controls_group);
+    reset->setToolTip("Restore automatic camera settings");
+    form->addRow(reset);
     connect(reset, &QPushButton::clicked, this, [this] { sendPro({{"command", "reset"}}); });
-    controls_layout->addLayout(pro);
 
-    layout->addWidget(controls_group);
-
-    layout->addStretch();
-    layout->addWidget(version);
-
-    connect(source_selector_, &QComboBox::currentIndexChanged, this,
-            [this](int) { updateSelectedSource(true); });
-    connect(phone_selector_, &QComboBox::currentIndexChanged, this,
-            [this](int index) {
-              obs_source_t *source = currentSource();
-              if (!source || index < 0) return;
-              const QByteArray id = phone_selector_->itemData(index).toString().toUtf8();
-              if (openstream_select_camera_phone(source, id.constData())) {
-                status_->setText("Phone selected; press Connect to bind it.");
-              }
-            });
-    refresh_ = new QTimer(this);
-    refresh_->setInterval(kSourceRefreshMs);
-    connect(refresh_, &QTimer::timeout, this,
-            [this] { refreshSources(); });
-    refresh_->start();
-    refreshSources();
+    for (auto pair : {std::make_pair(ae_lock_, "aeLock"), std::make_pair(awb_lock_, "awbLock"),
+                      std::make_pair(focus_lock_, "focusLock")}) {
+      connect(pair.first, &QCheckBox::toggled, this,
+              [this, command = pair.second](bool enabled) {
+                sendPro({{"command", command}, {"enabled", enabled}});
+              });
+    }
+    pro_body_ = controls_group->body();
+    return controls_group;
   }
 
-  ~OpenStreamDock() override { releaseSources(); }
+  void buildSettings(QWidget *parent, QVBoxLayout *layout) {
+    settings_ = new QWidget(parent);
+    auto *form = new QVBoxLayout(settings_);
+    form->setContentsMargins(0, 0, 0, 0);
+    form->setSpacing(6);
+    auto *label = new QLabel("Source name", settings_);
+    makeSecondary(label);
+    form->addWidget(label);
 
- private:
-  void showNoSource() {
-    status_->setText("Add an OpenStream source in OBS first.");
+    name_ = new QLineEdit(settings_);
+    name_->setObjectName("openstreamSourceName");
+    name_->setAccessibleName("OpenStream source name");
+    name_->setMaxLength(128);
+    name_->setPlaceholderText("Name shown on your phone");
+    label->setBuddy(name_);
+    form->addWidget(name_);
+    connect(name_, &QLineEdit::editingFinished, this, [this] { renameSelectedSource(); });
+
+    auto *advanced = new QPushButton("Properties", settings_);
+    advanced->setToolTip("Open this source's OBS properties (ports, latency, manual pairing)");
+    connect(advanced, &QPushButton::clicked, this, [this] {
+      if (obs_source_t *source = currentSource()) obs_frontend_open_source_properties(source);
+    });
+    form->addWidget(advanced);
+
+    auto *version = new QLabel(QStringLiteral("OpenStream OBS v") +
+                                   QStringLiteral(OPENSTREAM_VERSION),
+                               settings_);
+    version->setObjectName("openstreamPluginVersion");
+    version->setAlignment(Qt::AlignRight);
+    makeSecondary(version);
+    form->addWidget(version);
+    layout->addWidget(settings_);
+  }
+
+  // --------------------------------------------------------------- actions
+
+  void flash(const QString &message) {
+    feedback_->setText(message);
+    feedback_->show();
+    feedback_timer_->start();
+  }
+
+  void showNoSource() { flash("Add an OpenStream source in OBS first."); }
+
+  void connectPhone(const QString &id, const QString &name) {
+    obs_source_t *source = currentSource();
+    if (!source) {
+      showNoSource();
+      return;
+    }
+    const QByteArray utf8_id = id.toUtf8();
+    if (!openstream_select_camera_phone(source, utf8_id.constData())) {
+      flash(name + " is no longer available. Refreshing...");
+      updateSelectedSource(false);
+      return;
+    }
+    startConnection(source, name);
+  }
+
+  void startConnection(obs_source_t *source, const QString &phone = {}) {
+    if (!openstream_start_camera_source(source)) {
+      flash("Could not start the connection.");
+      return;
+    }
+    pending_phone_ = phone;
+    feedback_->hide();
+    updateSelectedSource(false);
+  }
+
+  void stopConnection() {
+    obs_source_t *source = currentSource();
+    if (!source) {
+      showNoSource();
+      return;
+    }
+    const bool queued = openstream_stop_camera_source(source);
+    if (queued) {
+      pending_phone_.clear();
+      feedback_->hide();
+      updateSelectedSource(false);
+    } else {
+      flash("Could not queue the disconnect.");
+    }
+  }
+
+  void setTransport(const QByteArray &value) {
+    obs_source_t *source = currentSource();
+    if (!source) {
+      showNoSource();
+      return;
+    }
+    if (!openstream_set_camera_transport(source, value.constData())) {
+      flash("Could not change the connection type.");
+    }
+    updateSelectedSource(false);
   }
 
   void sendCurrentZoom() {
     const QByteArray body = QByteArray("{\"value\":") +
-    QByteArray::number(zoom_->value() / 10.0, 'f', 1) + "}";
+                            QByteArray::number(zoom_->value() / 10.0, 'f', 1) + "}";
     send("/zoom", body.constData());
     if (!zoom_->isSliderDown()) {
       if (obs_source_t *source = currentSource()) {
@@ -328,25 +614,22 @@ class OpenStreamDock final : public QWidget {
       showNoSource();
       return;
     }
-
     const QString name = name_->text().trimmed();
     if (name.isEmpty()) {
       name_->setText(QString::fromUtf8(obs_source_get_name(source)));
-      status_->setText("Source name cannot be empty.");
+      flash("Source name cannot be empty.");
       return;
     }
+    if (name == QString::fromUtf8(obs_source_get_name(source))) return;
 
     const QByteArray utf8_name = name.toUtf8();
     obs_source_set_name(source, utf8_name.constData());
     openstream_set_camera_label(source, utf8_name.constData());
-    const int index = source_selector_->currentIndex();
-    if (index >= 0) {
-      QSignalBlocker blocker(source_selector_);
-      source_selector_->setItemText(index, name);
-    }
-    status_->setText("Source name saved.");
+    refreshSources();
+    flash("Source renamed.");
   }
 
+  // Successful sends stay silent: the controls themselves show the result.
   void send(const char *path, const char *body) {
     obs_source_t *source = currentSource();
     if (!source) {
@@ -354,13 +637,22 @@ class OpenStreamDock final : public QWidget {
       return;
     }
     const bool queued = openstream_post_camera_command(source, path, body);
-    if (queued) openstream_request_camera_status(source);
-    status_->setText(queued ? "Command queued in background."
-                            : "Camera is not connected.");
+    if (queued) {
+      openstream_request_camera_status(source);
+    } else {
+      flash("Camera is not connected.");
+    }
   }
 
+  void sendPro(const QJsonObject &body) {
+    const auto json = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    send("/camera", json.constData());
+  }
+
+  // ---------------------------------------------------------------- state
+
   obs_source_t *currentSource() const {
-    const int index = source_selector_->currentIndex();
+    const int index = source_index_;
     if (index < 0 || index >= static_cast<int>(sources_.size())) return nullptr;
     return sources_[static_cast<size_t>(index)];
   }
@@ -370,51 +662,225 @@ class OpenStreamDock final : public QWidget {
     sources_.clear();
   }
 
+  void setDot(const char *color, const QString &tooltip) {
+    if (dot_color_ != color) {
+      dot_color_ = color;
+      status_dot_->setStyleSheet(
+          QStringLiteral("background-color:%1;border-radius:5px;").arg(QString::fromLatin1(color)));
+    }
+    status_dot_->setToolTip(tooltip);
+  }
+
+  void showPage(QWidget *page) {
+    for (QWidget *candidate : {static_cast<QWidget *>(empty_page_), connect_page_,
+                               connecting_page_, camera_page_}) {
+      candidate->setVisible(candidate == page);
+    }
+  }
+
+  void syncTransportButtons(const QString &transport) {
+    for (QAbstractButton *button : transport_group_->buttons()) {
+      if (button->property("transport").toString() == transport) {
+        button->setChecked(true);
+        break;
+      }
+    }
+  }
+
   void updateSelectedSource(bool replace_name) {
     obs_source_t *source = currentSource();
-    const bool available = source != nullptr;
-    source_selector_->setEnabled(!sources_.empty());
-    name_->setEnabled(available);
-    test_connect_->setEnabled(available);
-    disconnect_->setEnabled(available);
-    zoom_->setEnabled(available);
-    zoom_value_->setEnabled(available);
-    torch_on_->setEnabled(available);
-    torch_off_->setEnabled(available);
-    identify_->setEnabled(available);
-    lens_scroll_->setEnabled(false);
+    const QString source_uuid = source ? QString::fromUtf8(obs_source_get_uuid(source)) : QString();
+    if (source_uuid != displayed_source_uuid_) {
+      displayed_source_uuid_ = source_uuid;
+      pending_phone_.clear();
+      zoom_send_timer_->stop();
+      feedback_->hide();
+      replace_name = true;
+    }
+    source_picker_->setVisible(sources_.size() > 1);
+    settings_->setVisible(source != nullptr);
 
     if (!source) {
-      phone_selector_->clear();
-      phone_selector_->setEnabled(false);
-      refreshTorchState(nullptr);
-      refreshLensSelector(nullptr);
+      disconnect_->hide();
+      transport_panel_->hide();
+      setDot("#6e7681", "No source");
+      status_title_->setText(sources_.empty() ? "OpenStream" : "Select a source");
+      status_detail_->setText(sources_.empty() ? "No OpenStream source yet"
+                                               : "Choose which source to control");
+      showPage(empty_page_);
       if (!name_->hasFocus()) name_->clear();
-      if (sources_.size() > 1) {
-        status_->setText("Select an OpenStream source.");
-      } else {
-        showNoSource();
-      }
       return;
     }
-
-    refreshPhones(source);
-    openstream_request_camera_status(source);
-    refreshLensSelector(source);
-    refreshTorchState(source);
 
     if (replace_name || !name_->hasFocus()) {
       QSignalBlocker blocker(name_);
       name_->setText(QString::fromUtf8(obs_source_get_name(source)));
     }
-    status_->setText(QString::fromUtf8(openstream_source_status(source)));
+    const auto status = openstream_camera_connection_status(source);
+    const QString transport = QString::fromStdString(status.transport);
+    syncTransportButtons(transport);
+    transport_panel_->setVisible(!status.manual);
+    manual_connect_->setVisible(status.manual);
+    discovery_controls_->setVisible(!status.manual);
+    status_title_->setText(QString::fromUtf8(obs_source_get_name(source)));
+
+    if (status.receiving) {
+      pending_phone_.clear();
+      setDot("#3fb950", "Receiving video");
+      QStringList detail;
+      detail << QStringLiteral("Live");
+      if (!status.phone.empty()) detail << QString::fromStdString(status.phone);
+      if (!status.phone_transport.empty()) {
+        detail << (status.phone_transport == "usb" ? QStringLiteral("USB")
+                                                   : QStringLiteral("Wi-Fi"));
+      } else if (status.manual) {
+        detail << QStringLiteral("Manual SRT");
+      }
+      const double temperature = openstream_camera_temperature(source);
+      if (std::isfinite(temperature)) {
+        detail << QString::number(temperature, 'f', 0) + QChar(0x00b0) + "C";
+      }
+      status_detail_->setText(detail.join(QStringLiteral(" \u00b7 ")));
+      disconnect_->show();
+      showPage(status.manual ? nullptr : camera_page_);
+      if (!status.manual) {
+        openstream_request_camera_status(source);
+        refreshLensSelector(source);
+        refreshTorchState(source);
+        refreshProState(source);
+      }
+      return;
+    }
+
+    zoom_send_timer_->stop();
+    disconnect_->hide();
+    if (status.enabled) {
+      setDot("#d29922", QString::fromStdString(status.message));
+      const QString phone = !status.phone.empty() ? QString::fromStdString(status.phone)
+                                                   : pending_phone_;
+      if (phone.isEmpty() && !status.manual) {
+        // Enabled but no phone chosen yet: keep the picker on screen so one
+        // click still connects, and let the user stop waiting.
+        status_detail_->setText(QStringLiteral("Waiting for a phone"));
+        disconnect_->show();
+        showPage(connect_page_);
+        refreshPhoneList(source, transport);
+        return;
+      }
+      const bool reconnecting = status.message == "Reconnecting";
+      status_detail_->setText(status.manual ? "Manual SRT" : reconnecting ? "Reconnecting" : "Connecting");
+      connecting_text_->setText(status.manual ? QStringLiteral("Waiting for an SRT stream")
+                               : reconnecting ? QStringLiteral("Reconnecting to %1…").arg(phone)
+                                              : QStringLiteral("Connecting to %1…").arg(phone));
+      connecting_hint_->setText(
+          status.manual ? "Start the stream from OpenStream on your phone."
+          : transport == QStringLiteral("usb")
+              ? "Keep the cable plugged in and USB tethering turned on."
+              : "Keep OpenStream open on the phone.");
+      showPage(connecting_page_);
+      return;
+    }
+
+    pending_phone_.clear();
+    setDot("#8b949e", "Not connected");
+    status_detail_->setText("Not connected");
+    showPage(connect_page_);
+    if (!status.manual) refreshPhoneList(source, transport);
+  }
+
+  void refreshPhoneList(obs_source_t *source, const QString &transport) {
+    // Rebuild only on change so hover and focus survive the refresh tick.
+    const QByteArray snapshot = openstream_camera_phones_json(source);
+    const QJsonArray phones = QJsonDocument::fromJson(snapshot).array();
+    bool matching_phone = false;
+    for (const QJsonValue &value : phones) {
+      matching_phone |= value.toObject().value("match").toBool();
+    }
+
+    if (snapshot != phone_snapshot_ || transport != phone_list_transport_) {
+      phone_snapshot_ = snapshot;
+      phone_list_transport_ = transport;
+      while (QLayoutItem *item = phones_layout_->takeAt(0)) {
+        // Deferred: a row's own Connect button may be mid-signal.
+        if (QWidget *widget = item->widget()) {
+          widget->hide();
+          widget->deleteLater();
+        }
+        delete item;
+      }
+      for (const QJsonValue &value : phones) {
+        addPhoneRow(value.toObject(), transport);
+      }
+    }
+    phones_box_->setVisible(!phones.isEmpty());
+
+    QString hint;
+    if (phones.isEmpty()) {
+      hint = transport == QStringLiteral("usb")
+                 ? "<b>Looking for USB phones...</b><br>Plug the phone in with a data cable, "
+                   "turn on <b>USB tethering</b> in Android Settings, then open OpenStream."
+                 : "<b>Looking for phones...</b><br>Open the OpenStream app on your phone. "
+                   "It appears here within a few seconds.";
+    } else if (!matching_phone && transport == QStringLiteral("usb")) {
+      hint = "No phone is on USB yet. Turn on <b>USB tethering</b>, or switch to Auto.";
+    } else if (!matching_phone && transport == QStringLiteral("wifi")) {
+      hint = "No phone is reachable over Wi-Fi. Join the same network, or switch to Auto.";
+    }
+    phones_hint_->setText(hint);
+    phones_hint_->setVisible(!hint.isEmpty());
+  }
+
+  void addPhoneRow(const QJsonObject &phone, const QString &transport) {
+    const QString id = phone.value("id").toString();
+    const QString name = phone.value("name").toString();
+    const bool usb = phone.value("usb").toBool();
+    const bool busy = phone.value("busy").toBool();
+    const bool match = phone.value("match").toBool();
+
+    auto *row = new QFrame(phones_box_);
+    row->setFrameShape(QFrame::StyledPanel);
+    auto *box = new QHBoxLayout(row);
+    box->setContentsMargins(10, 8, 10, 8);
+    box->setSpacing(10);
+    auto *text = new QVBoxLayout();
+    text->setSpacing(3);
+    auto *title = new QLabel(name, row);
+    title->setTextFormat(Qt::PlainText);
+    title->setWordWrap(true);
+    title->setToolTip(name.toHtmlEscaped());
+    title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    title->setMinimumWidth(40);
+    makeBold(title);
+    QString route = usb ? QStringLiteral("USB") : QStringLiteral("Wi-Fi");
+    if (usb && phone.value("wifi").toBool()) route += QStringLiteral(" + Wi-Fi");
+    if (busy) route += QStringLiteral(" \u00b7 In use by another source");
+    auto *subtitle = new QLabel(route, row);
+    subtitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    makeSecondary(subtitle);
+    text->addWidget(title);
+    text->addWidget(subtitle);
+
+    auto *connect_button = new QPushButton("Connect", row);
+    connect_button->setMinimumHeight(30);
+    connect_button->setAccessibleName("Connect " + name);
+    connect_button->setEnabled(match && !busy);
+    connect_button->setToolTip(
+        busy     ? QStringLiteral("Disconnect it from the other source first")
+        : !match ? (transport == QStringLiteral("usb")
+                        ? QStringLiteral("Not on USB. Turn on USB tethering or switch to Auto.")
+                        : QStringLiteral("Not on Wi-Fi. Switch to Auto or USB."))
+                 : QString("Connect " + name + " to this source"));
+    connect(connect_button, &QPushButton::clicked, this,
+            [this, id, name] { connectPhone(id, name); });
+    box->addLayout(text, 1);
+    box->addWidget(connect_button, 0, Qt::AlignVCenter);
+    phones_layout_->addWidget(row);
   }
 
   void refreshLensSelector(obs_source_t *source) {
     const size_t count = source ? openstream_camera_lens_count(source) : 0;
-    const QString selected = source
-                                 ? QString::fromUtf8(openstream_camera_current_lens(source))
-                                 : QString();
+    const QString selected =
+        source ? QString::fromUtf8(openstream_camera_current_lens(source)) : QString();
     double zoom = 1.0;
     double zoom_min = 1.0;
     double zoom_max = 10.0;
@@ -425,7 +891,7 @@ class OpenStreamDock final : public QWidget {
       labels.append(QString::fromUtf8(openstream_camera_lens_label(source, index)));
     }
 
-    if (labels != lens_labels_) {
+    if (!lens_button_group_ || labels != lens_labels_) {
       lens_labels_ = labels;
       while (QLayoutItem *item = lens_buttons_layout_->takeAt(0)) {
         delete item->widget();
@@ -440,6 +906,7 @@ class OpenStreamDock final : public QWidget {
         button->setCheckable(true);
         button->setToolButtonStyle(Qt::ToolButtonTextOnly);
         button->setAccessibleName("Select lens " + label);
+        button->setMinimumWidth(36);
         lens_button_group_->addButton(button);
         lens_buttons_layout_->addWidget(button);
         connect(button, &QToolButton::clicked, this, [this, label] {
@@ -453,7 +920,8 @@ class OpenStreamDock final : public QWidget {
         });
       }
       if (lens_labels_.isEmpty()) {
-        auto *waiting = new QLabel("Waiting for connected phone", lens_buttons_widget_);
+        auto *waiting = new QLabel("Loading lenses...", lens_buttons_widget_);
+        makeSecondary(waiting);
         lens_buttons_layout_->addWidget(waiting);
       }
       lens_buttons_layout_->addStretch();
@@ -464,7 +932,6 @@ class OpenStreamDock final : public QWidget {
         button->setChecked(button->text() == selected);
       }
     }
-    lens_scroll_->setEnabled(!lens_labels_.isEmpty());
 
     const int min_value = std::max(1, static_cast<int>(std::lround(zoom_min * 10.0)));
     const int max_value = std::max(min_value, static_cast<int>(std::lround(zoom_max * 10.0)));
@@ -474,27 +941,24 @@ class OpenStreamDock final : public QWidget {
     zoom_->setSingleStep(step);
     zoom_->setPageStep(step * 5);
     if (!zoom_->isSliderDown() && !zoom_send_timer_->isActive()) {
-      zoom_->setValue(std::clamp(static_cast<int>(std::lround(zoom * 10.0)),
-                                 min_value,
-                                 max_value));
+      zoom_->setValue(
+          std::clamp(static_cast<int>(std::lround(zoom * 10.0)), min_value, max_value));
       zoom_value_->setText(QString::number(zoom, 'f', 1) + QChar(0x00d7));
     }
   }
 
-  void sendPro(const QJsonObject &body) {
-    const auto json = QJsonDocument(body).toJson(QJsonDocument::Compact);
-    send("/camera", json.constData());
-  }
-
   void refreshProState(obs_source_t *source) {
     const auto state = QJsonDocument::fromJson(openstream_camera_pro_state(source)).object();
-    const bool available = !state.isEmpty();
+    pro_body_->setEnabled(!state.isEmpty());
     {
       QSignalBlocker block(exposure_);
       exposure_->setRange(state.value("exposureMin").toInt(), state.value("exposureMax").toInt());
-      exposure_->setEnabled(available && exposure_->minimum() < exposure_->maximum());
-      if (!exposure_->hasFocus()) exposure_->setValue(state.value("exposureCompensation").toInt());
-      exposure_->setToolTip("One step = " + QString::number(state.value("exposureStep").toDouble()) + " EV");
+      exposure_->setEnabled(exposure_->minimum() < exposure_->maximum());
+      if (!exposure_->hasFocus()) {
+        exposure_->setValue(state.value("exposureCompensation").toInt());
+      }
+      exposure_->setToolTip("One step = " +
+                            QString::number(state.value("exposureStep").toDouble()) + " EV");
     }
     const char *capabilities[] = {"aeLock", "awbLock", "focusLock"};
     const char *values[] = {"aeLocked", "awbLocked", "focusLocked"};
@@ -505,15 +969,32 @@ class OpenStreamDock final : public QWidget {
       locks[i]->setChecked(state.value(values[i]).toBool());
     }
     {
-      QSignalBlocker block(white_balance_);
-      white_balance_->clear();
-      const QStringList names = {"Off", "Auto", "Incandescent", "Fluorescent", "Warm fluorescent", "Daylight", "Cloudy", "Twilight", "Shade"};
-      for (const auto mode : state.value("whiteBalanceModes").toArray()) {
-        const int value = mode.toInt();
-        white_balance_->addItem(value >= 0 && value < names.size() ? names[value] : QString::number(value), value);
+      // Keep the existing buttons and keyboard focus while capabilities are unchanged.
+      QList<int> modes;
+      for (const auto mode : state.value("whiteBalanceModes").toArray()) modes << mode.toInt();
+      if (modes != white_balance_modes_) {
+        white_balance_modes_ = modes;
+        while (auto *item = white_balance_options_->takeAt(0)) {
+          delete item->widget();
+          delete item;
+        }
+        const QStringList names = {"Off",      "Auto",   "Incandescent", "Fluorescent",
+                                   "Warm white", "Daylight", "Cloudy",
+                                   "Twilight", "Shade"};
+        for (const int value : modes) {
+          auto *choice = new QRadioButton(
+              value >= 0 && value < names.size() ? names[value] : QString::number(value));
+          if (value == 4) choice->setToolTip("Warm fluorescent");
+          white_balance_group_->addButton(choice, value);
+          white_balance_options_->addWidget(choice);
+        }
       }
-      white_balance_->setCurrentIndex(white_balance_->findData(state.value("whiteBalanceMode").toInt()));
-      white_balance_->setEnabled(white_balance_->count() > 0);
+      const int selected = state.value("whiteBalanceMode").toInt(-1);
+      white_balance_group_->setExclusive(false);
+      for (auto *button : white_balance_group_->buttons()) {
+        button->setChecked(white_balance_group_->id(button) == selected);
+      }
+      white_balance_group_->setExclusive(true);
     }
     focus_at_->setEnabled(state.value("tapFocus").toBool());
     focus_x_->setEnabled(focus_at_->isEnabled());
@@ -532,102 +1013,120 @@ class OpenStreamDock final : public QWidget {
   }
 
   void refreshTorchState(obs_source_t *source) {
-    refreshProState(source);
-    const double temperature = openstream_camera_temperature(source);
-    temperature_->setText(std::isfinite(temperature)
-        ? "Battery temperature: " + QString::number(temperature, 'f', 1) + " °C"
-        : "Battery temperature: unavailable");
     bool available = false;
     bool enabled = false;
     if (source) openstream_camera_torch_state(source, &available, &enabled);
-    const bool has_source = source != nullptr;
-    torch_on_->setEnabled(has_source && available);
-    torch_off_->setEnabled(has_source);
-    torch_status_->setText(!has_source ? "No source"
-                            : !available ? "Unavailable for this lens"
-                            : enabled ? "On" : "Off");
+    QSignalBlocker blocker(torch_);
+    torch_->setChecked(enabled);
+    torch_->setEnabled(available || enabled);
+    torch_->setToolTip(!available ? "This lens has no torch"
+                       : enabled  ? "Turn the torch off"
+                                  : "Turn the torch on");
   }
 
   void refreshSources() {
-    QString selected_uuid;
-    if (source_selector_->currentIndex() >= 0) {
-      selected_uuid = source_selector_->currentData().toString();
-    }
+    const QString selected_uuid = displayed_source_uuid_;
 
     releaseSources();
-    {
-      QSignalBlocker blocker(source_selector_);
-      source_selector_->clear();
-      obs_enum_sources(
-          [](void *opaque, obs_source_t *source) {
-            auto *self = static_cast<OpenStreamDock *>(opaque);
-            if (!openstream_is_camera_source(source)) return true;
-            self->sources_.push_back(obs_source_get_ref(source));
-            return true;
-          },
-          this);
+    obs_enum_sources(
+        [](void *opaque, obs_source_t *source) {
+          auto *self = static_cast<OpenStreamDock *>(opaque);
+          if (!openstream_is_camera_source(source)) return true;
+          self->sources_.push_back(obs_source_get_ref(source));
+          return true;
+        },
+        this);
 
-      for (obs_source_t *source : sources_) {
-        const char *raw_name = obs_source_get_name(source);
-        const char *raw_uuid = obs_source_get_uuid(source);
-        const QString name = raw_name && raw_name[0]
-                                 ? QString::fromUtf8(raw_name)
-                                 : QStringLiteral("OpenStream source");
-        const QString uuid = raw_uuid ? QString::fromUtf8(raw_uuid) : QString();
-        source_selector_->addItem(name, uuid);
-      }
+    QStringList entries;
+    for (obs_source_t *source : sources_) {
+      const char *raw_name = obs_source_get_name(source);
+      const char *raw_uuid = obs_source_get_uuid(source);
+      entries << (raw_uuid ? QString::fromUtf8(raw_uuid) : QString()) + '\n' +
+                     (raw_name && raw_name[0] ? QString::fromUtf8(raw_name)
+                                              : QStringLiteral("OpenStream source"));
+    }
 
-      int selected_index = source_selector_->findData(selected_uuid);
-      if (selected_index < 0 && source_selector_->count() > 0) {
-        selected_index = 0;
+    // Keep source choices stable across refreshes so keyboard focus survives.
+    if (entries != source_entries_) {
+      source_entries_ = entries;
+      while (auto *item = source_options_->takeAt(0)) {
+        delete item->widget();
+        delete item;
       }
-      source_selector_->setCurrentIndex(selected_index);
+      source_index_ = entries.isEmpty() ? -1 : 0;
+      int index = 0;
+      for (const QString &entry : entries) {
+        const qsizetype split = entry.indexOf('\n');
+        const QString name = entry.mid(split + 1);
+        QString label = name;
+        label.replace('&', "&&");
+        auto *choice = new QRadioButton(label, source_picker_);
+        choice->setMinimumWidth(1);
+        choice->setToolTip(name.toHtmlEscaped());
+        source_group_->addButton(choice, index);
+        source_options_->addWidget(choice);
+        if (entry.left(split) == selected_uuid) source_index_ = index;
+        ++index;
+      }
+      if (auto *choice = source_group_->button(source_index_)) choice->setChecked(true);
     }
     updateSelectedSource(false);
   }
 
-  void refreshPhones(obs_source_t *source) {
-    if (!source) {
-      phone_selector_->clear();
-      phone_selector_->setEnabled(false);
-      return;
-    }
-    const QString selected = phone_selector_->currentData().toString();
-    QSignalBlocker blocker(phone_selector_);
-    phone_selector_->clear();
-    phone_selector_->addItem("Choose a discovered phone", QString());
-    const size_t count = openstream_camera_phone_count(source);
-    for (size_t index = 0; index < count; ++index) {
-      const QString id = QString::fromUtf8(openstream_camera_phone_id(source, index));
-      const QString label = QString::fromUtf8(openstream_camera_phone_name(source, index));
-      phone_selector_->addItem(label, id);
-    }
-    int selected_index = phone_selector_->findData(selected);
-    if (selected_index < 0) selected_index = 0;
-    phone_selector_->setCurrentIndex(selected_index);
-    phone_selector_->setEnabled(phone_selector_->count() > 0);
-  }
-
-  QComboBox *source_selector_ = nullptr;
-  QComboBox *phone_selector_ = nullptr;
-  QLabel *status_ = nullptr;
-  QLabel *temperature_ = nullptr;
-  QLineEdit *name_ = nullptr;
-  QPushButton *test_connect_ = nullptr;
+  // Header
+  QLabel *status_dot_ = nullptr;
+  QLabel *status_title_ = nullptr;
+  QLabel *status_detail_ = nullptr;
   QPushButton *disconnect_ = nullptr;
+  QWidget *source_picker_ = nullptr;
+  QVBoxLayout *source_options_ = nullptr;
+  QButtonGroup *source_group_ = nullptr;
+  int source_index_ = -1;
+  QLabel *feedback_ = nullptr;
+  QTimer *feedback_timer_ = nullptr;
+  QString dot_color_;
+
+  // Pages
+  QLabel *empty_page_ = nullptr;
+  QWidget *connect_page_ = nullptr;
+  QWidget *connecting_page_ = nullptr;
+  QWidget *camera_page_ = nullptr;
+
+  // Connect page
+  QWidget *transport_panel_ = nullptr;
+  QButtonGroup *transport_group_ = nullptr;
+  QWidget *phones_box_ = nullptr;
+  QVBoxLayout *phones_layout_ = nullptr;
+  QLabel *phones_hint_ = nullptr;
+  QByteArray phone_snapshot_;
+  QString phone_list_transport_;
+  QLabel *connecting_text_ = nullptr;
+  QLabel *connecting_hint_ = nullptr;
+  QString pending_phone_;
+  QString displayed_source_uuid_;
+  QWidget *discovery_controls_ = nullptr;
+  QPushButton *manual_connect_ = nullptr;
+
+  // Camera page
   QSlider *zoom_ = nullptr;
   QLabel *zoom_value_ = nullptr;
   QTimer *zoom_send_timer_ = nullptr;
-  QScrollArea *lens_scroll_ = nullptr;
   QWidget *lens_buttons_widget_ = nullptr;
   QHBoxLayout *lens_buttons_layout_ = nullptr;
   QButtonGroup *lens_button_group_ = nullptr;
   QStringList lens_labels_ = {QStringLiteral("__loading__")};
+  QPushButton *torch_ = nullptr;
+  QPushButton *identify_ = nullptr;
+
+  // Pro controls
+  QWidget *pro_body_ = nullptr;
   QSpinBox *exposure_ = nullptr;
   QCheckBox *ae_lock_ = nullptr;
   QCheckBox *awb_lock_ = nullptr;
   QCheckBox *focus_lock_ = nullptr;
-  QComboBox *white_balance_ = nullptr;
+  QVBoxLayout *white_balance_options_ = nullptr;
+  QButtonGroup *white_balance_group_ = nullptr;
+  QList<int> white_balance_modes_;
   QDoubleSpinBox *focus_x_ = nullptr;
   QDoubleSpinBox *focus_y_ = nullptr;
   QPushButton *focus_at_ = nullptr;
@@ -636,11 +1135,13 @@ class OpenStreamDock final : public QWidget {
   QDoubleSpinBox *shutter_ = nullptr;
   QSpinBox *iso_ = nullptr;
   QPushButton *manual_exposure_apply_ = nullptr;
-  QPushButton *torch_on_ = nullptr;
-  QPushButton *torch_off_ = nullptr;
-  QLabel *torch_status_ = nullptr;
-  QPushButton *identify_ = nullptr;
+
+  // Settings
+  QWidget *settings_ = nullptr;
+  QLineEdit *name_ = nullptr;
+
   QTimer *refresh_ = nullptr;
+  QStringList source_entries_;
   std::vector<obs_source_t *> sources_;
 };
 

@@ -186,7 +186,8 @@ void test_worker_releases_reservation_on_exit() {
   phone.reservation_token = "source-a-token";
   set_active_phone(&context, phone);
 
-  openstream_worker(&context, "shin:auto", PhoneDiscoveryReceiver::kAutoPhoneId);
+  openstream_worker(&context, "shin:auto", PhoneDiscoveryReceiver::kAutoPhoneId,
+                    kTransportAuto);
 
   const auto wait_result = request.wait_for(std::chrono::seconds(3));
   const std::string captured = wait_result == std::future_status::ready ? request.get() : "";
@@ -253,6 +254,23 @@ void test_usb_route_preference_and_labeling() {
           "Wi-Fi beacon should keep USB primary while retaining Wi-Fi fallback");
   require(usb_phone.fallback_host == "192.168.1.50",
           "USB phone should retain the fresh Wi-Fi fallback host");
+
+  PhoneDevice preferred = usb_phone;
+  require(apply_transport_preference(preferred, kTransportAuto, wifi_phone.last_seen) &&
+              preferred.host == usb_phone.host && is_usb_phone(preferred),
+          "Automatic should use USB when both routes are present");
+  require(apply_transport_preference(preferred, kTransportWifi, wifi_phone.last_seen) &&
+              preferred.host == wifi_phone.host && !is_usb_phone(preferred),
+          "Wi-Fi only should select a fresh Wi-Fi route even when USB is available");
+  require(!apply_transport_preference(preferred, kTransportUsb, wifi_phone.last_seen),
+          "USB only should reject a Wi-Fi route");
+  auto usb_only = usb_phone;
+  require(apply_transport_preference(usb_only, kTransportUsb, wifi_phone.last_seen) &&
+              usb_only.host == usb_phone.host && is_usb_phone(usb_only),
+          "USB only should keep the USB route when a Wi-Fi route is available");
+  require(!apply_transport_preference(
+              usb_only, kTransportWifi, wifi_phone.last_seen + kFallbackRouteTtl),
+          "Wi-Fi only should wait when the retained Wi-Fi route has expired");
 
   PhoneDevice failover_phone = usb_phone;
   require(apply_fallback_route(failover_phone, wifi_phone.last_seen),
