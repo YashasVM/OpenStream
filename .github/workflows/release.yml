@@ -196,11 +196,14 @@ jobs:
         uses: ./.github/actions/obs-windows-setup
 
       - name: Build plugin package
-        shell: cmd
+        shell: powershell
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          set OPENSTREAM_SKIP_INSTALL=1
-          set OPENSTREAM_PLUGIN_PACKAGE_DIR=%CD%\artifacts
-          call build_plugin.bat
+          $env:OPENSTREAM_VERSION = $env:RELEASE_TAG -replace '^v', ''
+          $env:OPENSTREAM_SKIP_INSTALL = '1'
+          $env:OPENSTREAM_PLUGIN_PACKAGE_DIR = "$PWD\artifacts"
+          & .\build_plugin.bat
 
       - name: Run C++ contract tests (ctest)
         shell: powershell

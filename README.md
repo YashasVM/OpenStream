@@ -1,170 +1,212 @@
+<div align="center">
+
 # OpenStream
 
-OpenStream is a multi-platform streaming plugin that provides robust, low-latency streaming capabilities for desktop applications and mobile platforms.
+Multi-cam Android streaming for OBS Studio on Windows and Linux.
+Native OBS plugin, Qt6 control dock, SRT 1.5.7, and up to 4K30 camera streaming over USB tethering only. MIT licensed.
 
-**Key Features:**
-- 🔴 **Live Streaming**: Stream directly from your application
-- 🎯 **Multi-Platform**: Desktop (Windows, macOS, Linux) and mobile support
-- ⚡ **Low Latency**: Optimized for real-time streaming
-- 🔧 **Plugin Architecture**: Easy integration with existing applications
-- 📱 **Mobile Support**: Full Android support
+[![Website](https://img.shields.io/badge/Website-os.yash0.in-0A66C2)](https://os.yash0.in)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license)
+[![Android 10+](https://img.shields.io/badge/Android-10%2B-3DDC84?logo=android&logoColor=white)](#requirements)
+[![OBS: Windows & Linux](https://img.shields.io/badge/OBS-Windows%20%26%20Linux-302E31?logo=obsstudio&logoColor=white)](#building-from-source)
+[![SRT 1.5.7](https://img.shields.io/badge/Transport-SRT%201.5.7-444444)](#architecture)
+[![Latest Release](https://img.shields.io/github/v/release/YashasVM/OpenStream?label=Release)](https://github.com/YashasVM/OpenStream/releases/latest)
+
+[os.yash0.in](https://os.yash0.in) · [Downloads](https://github.com/YashasVM/OpenStream/releases/latest) · [Comparison](#comparison) · [Quick Start](#quick-start) · [Features & Roadmap](#features--roadmap) · [Building](#building-from-source)
+
+</div>
+
+---
+
+## What OpenStream Is
+
+Most Android phone-camera tools cap free users at 480p, charge $40/year for manual exposure, or pipe video through a virtual webcam driver. OpenStream is an open-source multi-cam stack built directly for **OBS Studio** on **Windows** and **Linux**:
+
+- **No virtual webcam middleman.** Android encodes hardware H.264/HEVC + AAC into MPEG-TS over SRT 1.5.7, and the native OBS plugin decodes it directly with FFmpeg.
+- **Multi-cam first.** Add multiple OpenStream sources in OBS, bind discovered phones, and control lenses, zoom, torch, ISO, shutter, focus, and white balance from a native Qt6 dock.
+- **Local only.** Runs over your LAN or verified USB tethering. No accounts, no cloud relays, no watermarks.
+
+---
+
+## Comparison
+
+| Capability | **OpenStream** | DroidCam OBS | Reincubate Camo | Iriun Webcam | NDI HX Camera | scrcpy (Camera) | VDO.Ninja |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **License & Pricing** | ✅ **MIT (Free)** | ❌ 480p / Paid Pro | ❌ ~$40/yr Pro | ❌ Paid Pro | ❌ ~$20 | ✅ Apache 2.0 | ✅ Free OSS |
+| **OBS Integration** | ✅ **Native plugin + dock** | ✅ Native plugin + dock | ❌ Virtual webcam | ❌ Virtual webcam | ⚠️ Extra plugin | ❌ Window / V4L2 | ❌ Browser source |
+| **Multi-Cam Assignment** | ✅ **Native multi-source** | ✅ Native multi-source | ⚠️ Pro tier | ⚠️ Limited | ✅ Native NDI | ⚠️ Manual CLI | ✅ Rooms |
+| **1080p60 & 4K Support** | ✅ **Free / 4K over USB only** | ❌ Paid Pro | ⚠️ Paid Pro | ✅ Free | ❌ Paid | ✅ Free | ✅ Free |
+| **10-Bit HLG10 HDR → OBS** | ✅ **USB Main10 (`I010`/`P010`)** | ❌ SDR only | ❌ SDR only | ❌ SDR only | ❌ SDR only | ❌ SDR only | ❌ SDR only |
+| **Manual Camera2 Controls** | ✅ **ISO, Shutter, EV, WB, Focus** | ⚠️ Paid Pro | ✅ Paid Pro | ⚠️ Paid Pro | ⚠️ Basic | ❌ None | ⚠️ Limited |
+| **Transport & Bitrate** | ✅ **SRT 1.5.7 + Live ABR** | ❌ Proprietary | ⚠️ USB / Wi-Fi | ❌ Proprietary | ⚠️ NDI HX | ❌ Raw ADB | ✅ WebRTC |
+| **USB Route Enforcement** | ✅ **Verified + `IP_UNICAST_IF`** | ✅ USB | ✅ USB | ✅ USB | ❌ LAN only | ✅ ADB USB | ❌ Web only |
+| **OBS Audio Integration** | ✅ **Dedicated AAC channel** | ✅ Dedicated channel | ⚠️ Virtual audio | ⚠️ Virtual audio | ✅ Dedicated channel | ⚠️ Desktop audio | ⚠️ Browser audio |
+| **Screen Dim Mode** | ✅ **Built-in** | ✅ Built-in | ⚠️ Limited | ✅ Built-in | ❌ No | ✅ Screen off | ❌ No |
+| **Consented Screen Share** | ✅ **Built-in (MediaProjection)** | ❌ No | ❌ No | ❌ No | ❌ No | ✅ Built-in | ✅ Built-in |
+| **Direct IRL Streaming** | ✅ **Built-in (RTMP/S, SRT)** | ❌ No | ❌ No | ❌ No | ❌ No | ❌ No | ❌ No |
+
+---
+
+## Architecture
+
+```text
++-------------------------------+      SRT 1.5.7 (MPEG-TS)       +-------------------------------+
+|   Android Phone (10+)         | ---- H.264 / HEVC Main10 ----> |   OBS Studio (Win / Linux)    |
+|                               |          + AAC Audio           |                               |
+|  - Camera2 / MediaProjection  |                                |  - Native FFmpeg Decode       |
+|  - Hardware MediaCodec        | <-- Authenticated HTTP API --> |  - I010/P010 HDR & SDR Output |
+|  - Pro Controls & ABR         |    (Lens, Zoom, ISO, WB, EV)   |  - Native Qt6 Control Dock    |
+|  - USB IP_UNICAST_IF / Wi-Fi  | <---- LAN UDP Discovery -----> |  - Dedicated OBS Audio Mixer  |
++-------------------------------+                                +-------------------------------+
+```
+
+---
 
 ## Quick Start
 
-### Prerequisites
+### Requirements
+- **Phone:** Android 10+ with Camera2 and hardware MediaCodec (Android 13 / API 33+, 10-bit Camera2, and hardware HEVC Main10 for HLG10 HDR)
+- **Host:** Windows x64 or Linux with OBS Studio
+- **Network:** Same LAN (5 GHz / Wi-Fi 6 recommended) or USB tethering
 
-- CMake 3.15+
-- C++17 compatible compiler
-- For Android: Android NDK
-- For Desktop: Qt 6.0+ (optional)
+### 1. Install
+- **Windows & Android:** Download the signed APK and Windows OBS installer from [GitHub Releases](https://github.com/YashasVM/OpenStream/releases/latest).
+- **Linux:** Build and install the plugin for your user:
+  ```bash
+  ./build_plugin_linux.sh --install-user
+  ```
 
-### Building
+### 2. Connect
+1. Open **OpenStream** on each Android phone and grant camera access. Grant microphone access if you want audio.
+2. In **OBS Studio**, add an **OpenStream Camera** source per phone and open **Docks → OpenStream Camera Control**.
+3. Click **Connect** beside your phone. Lens, zoom, and torch controls appear once video is live. Exposure and other advanced camera controls are under **Pro controls**.
 
-#### Linux/macOS
+For a wired connection, use a USB data cable, turn on **USB tethering** in Android Settings, and select **USB** under **Connect over** in the dock. **Auto** uses USB when available and can fall back to Wi-Fi.
+
+---
+
+## Features & Roadmap
+
+### Shipped
+
+**OBS Plugin & Multi-Cam**
+- [x] Native C++/Qt6 OBS source plugin and Control Dock for Windows x64 and Linux
+- [x] LAN UDP multicast discovery (`239.255.43.99`) with manual receive fallback
+- [x] Multi-source phone assignment, source renaming, and connect/disconnect reservation release
+- [x] Continuous live zoom slider in OBS without queued stale commands
+- [x] Remote lens switching (ultrawide, wide, telephoto, front), torch toggle, and phone identify
+- [x] Live battery temperature and connection status in the OBS dock
+- [x] Native FFmpeg decode directly in OBS (no virtual webcam)
+- [x] Live OBS timestamp re-anchoring (`MediaClock::reanchor`) to avoid stale-frame freezes after reconnects
+
+**Android App & Camera2 Pro Controls**
+- [x] Manual EV compensation, ISO, shutter speed, and focus distance
+- [x] AE, AWB, and AF locks, white balance presets, and one-tap reset
+- [x] Preview tap-to-focus with orientation, mirror, and crop coordinate mapping
+- [x] Synced capability and state reporting between the phone UI and the authenticated OBS HTTP control API
+- [x] Screen dim mode to cut battery drain and heat on long shoots
+- [x] Dedicated AAC audio stream arriving in its own OBS Audio Mixer channel
+- [x] 16 KB ELF / ZIP page-aligned builds across all four ABIs (`arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`)
+
+**Transport, ABR & Reconnects**
+- [x] Native SRT 1.5.7 carrying hardware `MediaCodec` H.264/HEVC + AAC in MPEG-TS
+- [x] Cumulative SRT RTT, packet loss, retransmit, and send-buffer telemetry with transport generation checks
+- [x] Live adaptive bitrate (ABR) that backs off under congestion and recovers without recreating the encoder surface or breaking timestamps
+- [x] ABR opt-out setting and live bitrate/RTT/queue readout on Android
+- [x] Bounded queues and reservation-aware fast reconnect across short Wi-Fi drops
+
+**USB 4K SDR & 10-Bit HLG10 HDR**
+4K30 camera streaming requires USB tethering, a compatible phone, and the updated OpenStream OBS plugin. Verified 3840×2160 SDR and 10-bit HLG reception in OBS over USB on a Galaxy S24 Ultra.
+- [x] 4K30 SDR, 1080p30 HLG10 HDR, and 4K30 HLG10 HDR profiles with per-device capability checks
+- [x] Versioned `receiverCapabilities` handshake between OBS and Android before starting high modes
+- [x] Verified USB tethering checks (Android USB transport, sysfs ancestry, active RNDIS/NCM tether evidence)
+- [x] Interface-pinned SRT UDP sockets via `IP_UNICAST_IF` (`srt_bind_acquire`) so USB high modes never silently fall back to Wi-Fi
+- [x] Continuous route checks that tear down high mode if the USB route drops
+- [x] Direct Camera2 HLG10 → hardware HEVC Main10 → MPEG-TS (`0x24` + VPS/SPS/PPS) → OBS `I010`/`P010` with BT.2020/HLG metadata and strict 8-bit downgrade rejection
+
+**Screen Share & IRL**
+- [x] In-app Android screen share via `MediaProjection` with explicit consent, foreground service, and revocation teardown
+- [x] Standalone `scrcpy` screen-share launcher (`screen-share/`) with per-app virtual display mode
+- [x] Built-in IRL Live (Beta) for direct RTMP(S)/SRT streaming to Twitch, YouTube, Kick, Facebook, or custom servers with locked-screen capture, ABR, auto-reconnect, and network handover *(single-destination H.264; unencrypted custom SRT; no OAuth, chat, or SRTLA)*
+- [x] Companion self-hosted [OpenStream-IRL](openstream-irl/README.md) Android + Tailscale HLS relay with on-device MPEG-TS buffering for OBS Browser Source
+
+**Build & Tests**
+- [x] Windows (`build_plugin.bat`) and Linux (`build_plugin_linux.sh`) build, test, and install scripts
+- [x] Automated test suite: OBS CTest, Android JVM unit tests, and 120+ Python native/pipeline contract tests
+
+### In Progress
+- [ ] **Multi-cam dock overview & batch controls:** All-camera telemetry view (state, transport, bitrate, RTT/loss, battery %, temp), Connect/Disconnect All, and batch WB/exposure matching
+- [ ] **Cross-camera sync alignment:** Shared latency alignment across mixed USB and Wi-Fi phones so angle cuts stay lip-synced
+- [ ] **Multi-cam Wi-Fi bandwidth budget:** Coordinated per-camera bitrate caps on shared Wi-Fi APs while keeping verified USB cameras exempt
+- [ ] **SRT encryption & multi-USB hardening:** End-to-end AES passphrase support (`SRTO_PASSPHRASE`) across OBS, Android, and IRL SRT, plus multi-USB tethering isolation
+
+### Planned
+- [ ] **Physical hardware validation:** Long-session thermal, battery, and sensor verification for multi-USB 4K SDR and 10-bit HLG10 HDR
+- [ ] **Linux & Android packaging:** Prebuilt `.deb`, `.rpm`, and OBS Flatpak packages plus Play Store / F-Droid releases
+- [ ] **Website update:** Bring [os.yash0.in](https://os.yash0.in) up to date with multi-cam, Linux, USB 4K/HDR, ABR, screen dim, and screen share
+
+---
+
+## Building from Source
+
+### OBS Plugin (Linux)
+Dependencies: `cmake`, `g++`, `pkg-config`, `libobs-dev`, `libavformat-dev`, `libavcodec-dev`, `libavutil-dev`, `libswscale-dev`, `qt6-base-dev`.
 
 ```bash
-./build_plugin_linux.sh
+./build_plugin_linux.sh                # Configure, build, and run CTest
+./build_plugin_linux.sh --install-user # Install to ~/.config/obs-studio/plugins
 ```
 
-#### Windows
-
-```bash
+### OBS Plugin (Windows)
+```bat
 build_plugin.bat
 ```
 
-#### Android
+### Android App
+Requires Android SDK and NDK (configured in `android/`):
 
 ```bash
 cd android
-./gradlew build
+./gradlew assembleDebug
+# Output: android/app/build/outputs/apk/debug/
 ```
 
-## Project Structure
+### Tests
+```bash
+# Repository & native contract tests
+python -m pytest -q
 
+# Android JVM unit tests
+cd android && ./gradlew testDebugUnitTest
+
+# OBS plugin CTest
+ctest --test-dir obs-plugin/build --output-on-failure
 ```
+
+---
+
+## Repository Layout
+
+```text
 OpenStream/
-├── obs-plugin/          # OBS Studio plugin implementation
-├── android/             # Android application and libraries
-├── website/             # Documentation website
-├── tools/               # Build and utility tools
-├── tests/               # Test suites
-└── README.md
+├── android/          # Android sender (Camera2, MediaCodec, SRT 1.5.7 JNI, Pro UI, IRL)
+├── obs-plugin/       # Native C++/Qt6 OBS plugin & Control Dock (Windows/Linux)
+├── openstream-irl/   # Self-hosted Tailscale HLS relay & companion IRL app
+├── screen-share/     # Standalone scrcpy screen-share helper
+├── website/          # Landing page (os.yash0.in)
+├── docs/             # Architecture & release status notes
+├── tests/            # Python contract & native pipeline tests
+└── tools/            # Build, verification, and alignment scripts
 ```
 
-## API Documentation
-
-OpenStream provides a clean C++ API for integration:
-
-```cpp
-#include "openstream/openstream.h"
-
-// Initialize streaming
-OpenStream::StreamConfig config;
-config.bitrate = 5000;  // 5 Mbps
-config.fps = 60;
-config.resolution = {1920, 1080};
-
-auto stream = OpenStream::CreateStream(config);
-stream->Start();
-```
-
-## OBS Integration
-
-OpenStream provides a comprehensive OBS Studio plugin for streaming integration. Install the plugin to enable streaming features within OBS.
-
-### Plugin Installation
-
-1. Build the plugin using the scripts above
-2. Copy the plugin to your OBS plugins directory
-3. Restart OBS to load the plugin
-
-## Android Application
-
-The Android version provides native streaming capabilities with minimal latency.
-
-### IRL Live (Beta)
-
-Go live directly from your phone to Twitch, YouTube, Kick, Facebook, custom RTMP(S), or custom SRT. No PC is required. OBS mode remains the default.
-
-1. Open the app and select **IRL Live (Beta)**.
-2. Pick a platform, paste your stream key and any required server URL, and choose a quality. For custom SRT, enter the full SRT URL instead of a stream key.
-3. Tap **Go Live**. Streaming continues with the screen locked.
-4. Tap **Stop** in the app or the streaming notification to end the stream.
-
-The default is 720p at 30 fps with about 3.5 Mbps video, 2-second keyframes, and AAC audio at 128 kbps. Auto-reconnect, adaptive bitrate, and network handover help keep the stream running as mobile connectivity changes.
-
-This mode is beta. It supports one destination at a time and H.264 video only. Chat, OAuth sign-in, and SRTLA bonding are not supported. Custom SRT is unencrypted: this beta's SRT library has no encryption, so URLs with `passphrase=` are rejected; use a stream ID and a trusted network or ingest. YouTube and Kick may require setup in their streaming dashboards before you can go live.
-
-### Building Android
-
-```bash
-cd android
-./gradlew build
-# Output: android/app/build/outputs/apk/
-```
+---
 
 ## Contributing
 
-We welcome contributions! Please:
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
-## Development Setup
-
-### Setting Up Your Environment
-
-```bash
-# Clone the repository
-git clone https://github.com/YashasVM/OpenStream.git
-cd OpenStream
-
-# Install dependencies
-./build_plugin_linux.sh
-```
-
-### Running Tests
-
-```bash
-cd tests
-./run_tests.sh
-```
-
-## Troubleshooting
-
-### Common Issues
-
-**Build fails with CMake error:**
-- Ensure CMake 3.15+ is installed
-- Clear build directory and retry: `rm -rf build && ./build_plugin_linux.sh`
-
-**OBS plugin not detected:**
-- Check plugin installation path
-- Verify file permissions on plugin files
-- Restart OBS completely
-
-## Performance Metrics
-
-OpenStream is optimized for:
-- Minimal CPU usage (<10% on modern hardware)
-- Sub-100ms latency for reliable streaming
-- Support for 1080p @ 60fps streaming
-- Concurrent stream handling with multiple outputs
+1. Fork the repo and create a branch (`git checkout -b feat/your-feature`).
+2. Run the relevant OBS, Android, and Python tests.
+3. Open a pull request describing what changed and what OS/hardware you tested on.
 
 ## License
 
-MIT License - See LICENSE file for details
-
-## Support & Feedback
-
-For issues, feature requests, or questions:
-- Open an issue on GitHub
-- Check existing documentation in `/website`
-- Review the contributing guidelines
-- Join our community discussions
-
-## Acknowledgments
-
-OpenStream is built with community support and contributions from developers worldwide.
+MIT.
