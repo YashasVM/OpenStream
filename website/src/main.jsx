@@ -141,6 +141,7 @@ function Hero() {
         <p>Stream multiple Android phones into OBS over Wi-Fi or USB tethering. Get up to 4K30 and ten-bit HLG HDR over USB on compatible phones.</p>
         <div className="hero-btns">
           <a href="#install" className="btn-o">Download <span>↓</span></a>
+          <a href={links.repo} className="btn-k">View on GitHub</a>
           <a href={links.license} className="btn-k">MIT License</a>
         </div>
       </motion.div>
