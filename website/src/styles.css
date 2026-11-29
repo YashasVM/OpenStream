@@ -44,14 +44,14 @@ main > section, .footer { padding-left: var(--pad); padding-right: var(--pad); }
 .btn-o.big { height: 76px; padding: 0 44px; font-size: 20px; }
 
 /* ── Hero ── */
-.hero { position: relative; min-height: 100svh; display: flex; flex-direction: column; padding-top: 28px; overflow: hidden; }
+.hero { position: relative; display: flex; flex-direction: column; padding-top: 28px; overflow: hidden; }
 .hero-top { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 var(--pad); font-size: 14px; }
 .logo { display: inline-flex; align-items: center; gap: 10px; font: 700 16px var(--display); letter-spacing: -0.02em; }
 .logo img { border-radius: 50%; }
 .hero-tag { color: var(--dim); }
 .hero-gh { justify-self: end; font-weight: 500; transition: color 0.3s; }
 .hero-gh:hover { color: var(--o); }
-.hero-title { display: grid; margin: auto 0 clamp(20px, 5svh, 48px); padding: 5svh var(--pad) 0; font: 800 clamp(40px, 9.4vw, 168px)/0.88 var(--display); letter-spacing: -0.055em; }
+.hero-title { display: grid; margin: 0; padding: clamp(42px, 6svh, 80px) var(--pad) 0; font: 800 clamp(40px, 9.4vw, 168px)/0.88 var(--display); letter-spacing: -0.055em; }
 .hl { display: flex; align-items: center; gap: 0.15em; }
 .hl-2 { padding-left: 8vw; }
 .hl-3 { justify-content: flex-end; }
@@ -229,7 +229,6 @@ main > section, .footer { padding-left: var(--pad); padding-right: var(--pad); }
   .hero-top { grid-template-columns: 1fr auto; }
   .hero-tag { display: none; }
   .hl-2 { padding-left: 0; }
-  .hero-title { padding-top: 9svh; }
   .numbers { grid-template-columns: 1fr; }
   .moves { grid-template-columns: 1fr; }
   .install { border-radius: 28px 28px 0 0; }
