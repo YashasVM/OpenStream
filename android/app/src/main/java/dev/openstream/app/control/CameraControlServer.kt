@@ -66,10 +66,26 @@ class CameraControlServer(
     private val onReservationCommitted: () -> Unit = {},
     private val sessionProvider: () -> JSONObject = { JSONObject() },
     private val batteryTemperatureProvider: () -> Double? = { null },
+    private val streamHealthProvider: () -> JSONObject? = { null },
+    private val onBitrateCap: (Int?) -> BitrateCapResult = { cap ->
+        BitrateCapResult(
+            accepted = true,
+            appliedBitrateBps = cap ?: StreamConfig.Default1080p30.bitrate,
+            capBitrateBps = cap,
+            adaptiveEnabled = true,
+        )
+    },
     private val onRelease: (String) -> Boolean,
     private val onIdentify: (String, String) -> Unit,
     private val onError: ((String) -> Unit)? = null,
 ) {
+    data class BitrateCapResult(
+        val accepted: Boolean,
+        val appliedBitrateBps: Int,
+        val capBitrateBps: Int?,
+        val adaptiveEnabled: Boolean,
+        val reason: String? = null,
+    )
     private val running = AtomicBoolean(false)
     private val pendingRestart = AtomicBoolean(false)
     private val lifecycleLock = Any()
@@ -227,7 +243,7 @@ class CameraControlServer(
             }
 
             val requiresJson = method == "POST" && when (path) {
-                "/zoom", "/torch", "/lens", "/reserve", "/release", "/identify", "/camera" -> true
+                "/zoom", "/torch", "/lens", "/reserve", "/release", "/identify", "/camera", "/bitrate" -> true
                 else -> false
             }
             val mediaType = contentType?.substringBefore(';')?.trim()
@@ -270,6 +286,7 @@ class CameraControlServer(
                 method == "POST" && path == "/reserve" -> handleReserve(body, controllerAddress, localAddress)
                 method == "POST" && path == "/release" -> handleRelease(body, controllerAddress)
                 method == "POST" && path == "/identify" -> handleIdentify(body, controllerAddress)
+                method == "POST" && path == "/bitrate" -> handleBitrate(body, controllerAddress)
                 else -> {
                     sendResponse(writer, 404, """{"ok":false,"error":"not found"}""")
                     return
@@ -334,6 +351,9 @@ class CameraControlServer(
             .put("cameraControls", cameraControlsJson(camera))
         batteryTemperatureProvider()?.takeIf { it.isFinite() }?.let {
             json.put("batteryTemperatureC", it)
+        }
+        streamHealthProvider()?.let {
+            json.put("streamHealth", it)
         }
         return json.toString()
     }
@@ -404,6 +424,13 @@ class CameraControlServer(
         controllerAddress: String,
         localAddress: String = "",
     ): Pair<Int, String> = handleReserve(body, controllerAddress, localAddress)
+
+    internal fun handleBitrateRequest(
+        body: String,
+        controllerAddress: String,
+    ): Pair<Int, String> = handleBitrate(body, controllerAddress)
+
+    internal fun handleStatusResponse(): String = handleStatus()
 
     private fun hasValidRebindProof(
         activeToken: String?,
@@ -652,6 +679,57 @@ class CameraControlServer(
         return 200 to """{"ok":true}"""
     }
 
+    private fun handleBitrate(body: String, controllerAddress: String): Pair<Int, String> {
+        if (!isAuthorizedController(controllerAddress)) return 401 to unauthorizedControlResponse()
+        val json = parseJson(body) ?: return malformedResponse("bitrate")
+        val capBps: Int? = try {
+            when {
+                json.has("clear") -> {
+                    if (!strictBoolean(json, "clear")) return malformedResponse("bitrate")
+                    null
+                }
+                json.has("capBps") -> {
+                    if (json.isNull("capBps")) {
+                        null
+                    } else {
+                        val bps = strictInt(json, "capBps")
+                        if (bps !in MIN_LIVE_CAP_BPS..(StreamConfig.MAX_BITRATE_MBPS * 1_000_000)) {
+                            return 400 to """{"ok":false,"error":"capBps out of range"}"""
+                        }
+                        bps
+                    }
+                }
+                json.has("capMbps") -> {
+                    if (json.isNull("capMbps")) {
+                        null
+                    } else {
+                        val mbps = strictInt(json, "capMbps")
+                        if (mbps !in 1..StreamConfig.MAX_BITRATE_MBPS) {
+                            return 400 to """{"ok":false,"error":"capMbps out of range"}"""
+                        }
+                        mbps * 1_000_000
+                    }
+                }
+                else -> return malformedResponse("bitrate")
+            }
+        } catch (_: IllegalArgumentException) {
+            return malformedResponse("bitrate")
+        } catch (_: JSONException) {
+            return malformedResponse("bitrate")
+        }
+
+        val result = onBitrateCap(capBps)
+        val payload = JSONObject()
+            .put("ok", result.accepted)
+            .put("appliedBitrateBps", result.appliedBitrateBps)
+            .put("capBitrateBps", result.capBitrateBps ?: JSONObject.NULL)
+            .put("adaptiveEnabled", result.adaptiveEnabled)
+        if (!result.accepted) {
+            payload.put("error", result.reason ?: "bitrate cap rejected")
+        }
+        return (if (result.accepted) 200 else 409) to payload.toString()
+    }
+
     companion object {
         private const val TAG = "shinControl"
         const val CONTROL_PORT = 9101
@@ -662,6 +740,7 @@ class CameraControlServer(
         private const val MIN_REBIND_TOKEN_CHARS = 32
         private const val MAX_RESERVATION_TOKEN_CHARS = 256
         private const val STOP_TIMEOUT_MS = 1_000L
+        private const val MIN_LIVE_CAP_BPS = 250_000
 
         internal fun computeRebindProof(
             activeToken: String,

@@ -282,6 +282,56 @@ class OpenStreamDock final : public QWidget {
 
     layout->addWidget(controls_group);
 
+    auto *budget_group = new QGroupBox("Wi-Fi Bandwidth Budget", this);
+    budget_group->setObjectName("openstreamWifiBudgetGroup");
+    auto *budget_form = new QFormLayout(budget_group);
+    budget_form->setContentsMargins(8, 8, 8, 8);
+    budget_form->setVerticalSpacing(4);
+    budget_form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    budget_form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    wifi_budget_enabled_ = new QCheckBox("Auto-balance multi-cam Wi-Fi", this);
+    wifi_budget_enabled_->setObjectName("openstreamWifiBudgetEnabled");
+    wifi_budget_enabled_->setToolTip(
+        "Coordinates per-camera Wi-Fi bitrate caps when 2+ wireless cameras stream simultaneously. "
+        "Verified USB-tethered cameras remain exempt.");
+    wifi_budget_enabled_->setChecked(openstream_wifi_budget_enabled());
+    budget_form->addRow(wifi_budget_enabled_);
+
+    wifi_budget_total_mbps_ = new QSpinBox(this);
+    wifi_budget_total_mbps_->setObjectName("openstreamWifiBudgetTotalMbps");
+    wifi_budget_total_mbps_->setAccessibleName("Total Wi-Fi bandwidth budget in Mbps");
+    wifi_budget_total_mbps_->setRange(0, 100);
+    wifi_budget_total_mbps_->setSpecialValueText("Auto (24/30/32 Mbps)");
+    wifi_budget_total_mbps_->setSuffix(" Mbps");
+    wifi_budget_total_mbps_->setValue(openstream_wifi_budget_total_mbps());
+    wifi_budget_total_mbps_->setToolTip(
+        "Total shared Wi-Fi bitrate budget. Set to Auto for 24 Mbps (2 cams), 30 Mbps (3 cams), "
+        "or 32 Mbps (4+ cams). Manual values below 8 Mbps clamp to 8 Mbps.");
+    budget_form->addRow("Total Wi-Fi cap", wifi_budget_total_mbps_);
+
+    wifi_budget_summary_ = new QLabel("No active Wi-Fi cameras", this);
+    wifi_budget_summary_->setObjectName("openstreamWifiBudgetSummary");
+    wifi_budget_summary_->setWordWrap(true);
+    wifi_budget_summary_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    wifi_budget_summary_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    wifi_budget_summary_->setMinimumWidth(100);
+    budget_form->addRow(wifi_budget_summary_);
+
+    connect(wifi_budget_enabled_, &QCheckBox::toggled, this, [this](bool enabled) {
+      openstream_set_wifi_budget_enabled(enabled);
+      refreshWifiBudget();
+    });
+    connect(wifi_budget_total_mbps_, &QSpinBox::valueChanged, this, [this](int value) {
+      if (value > 0 && value < 8) {
+        QSignalBlocker blocker(wifi_budget_total_mbps_);
+        wifi_budget_total_mbps_->setValue(8);
+        value = 8;
+      }
+      openstream_set_wifi_budget_total_mbps(value);
+      refreshWifiBudget();
+    });
+    layout->addWidget(budget_group);
+
     layout->addStretch();
     layout->addWidget(version);
 
@@ -584,6 +634,75 @@ class OpenStreamDock final : public QWidget {
       source_selector_->setCurrentIndex(selected_index);
     }
     updateSelectedSource(false);
+    // Keep SRT congestion and ABR telemetry fresh across all active cameras so
+    // the shared Wi-Fi bandwidth coordinator can rebalance non-selected cams.
+    obs_source_t *selected = currentSource();
+    for (obs_source_t *source : sources_) {
+      if (source && source != selected) {
+        openstream_request_camera_status(source);
+      }
+    }
+    refreshWifiBudget();
+  }
+
+  void refreshWifiBudget() {
+    {
+      QSignalBlocker enabled_block(wifi_budget_enabled_);
+      wifi_budget_enabled_->setChecked(openstream_wifi_budget_enabled());
+    }
+    {
+      QSignalBlocker total_block(wifi_budget_total_mbps_);
+      if (!wifi_budget_total_mbps_->hasFocus()) {
+        wifi_budget_total_mbps_->setValue(openstream_wifi_budget_total_mbps());
+      }
+    }
+    const QJsonObject snap =
+        QJsonDocument::fromJson(openstream_wifi_budget_summary_json()).object();
+    const bool enabled = snap.value("enabled").toBool(true);
+    const bool active = snap.value("active").toBool(false);
+    const int active_wifi = snap.value("activeWifiCount").toInt(0);
+    const int active_usb = snap.value("activeUsbCount").toInt(0);
+    const int total_kbps = snap.value("effectiveTotalKbps").toInt(0);
+    const QJsonArray allocations = snap.value("allocations").toArray();
+
+    QStringList lines;
+    if (!enabled) {
+      lines << "Wi-Fi budget disabled";
+    } else if (active) {
+      lines << QString("Active: %1 Wi-Fi cam(s) sharing %2 Mbps%3")
+                   .arg(active_wifi)
+                   .arg(total_kbps / 1000.0, 0, 'f', 1)
+                   .arg(active_usb > 0 ? QString(" · %1 USB exempt").arg(active_usb) : QString());
+    } else if (active_wifi == 1) {
+      lines << QString("Standby: 1 Wi-Fi cam (uncapped)%1")
+                   .arg(active_usb > 0 ? QString(" · %1 USB exempt").arg(active_usb) : QString());
+    } else if (active_usb > 0) {
+      lines << QString("Standby: %1 USB cam(s) exempt").arg(active_usb);
+    } else {
+      lines << "Standby: no streaming Wi-Fi cameras";
+    }
+
+    for (const QJsonValue &entry : allocations) {
+      const QJsonObject item = entry.toObject();
+      if (!item.value("streaming").toBool(false)) continue;
+      const QString label = item.value("label").toString("Camera");
+      const bool usb = item.value("usbVerified").toBool(false);
+      const bool exempt = item.value("exempt").toBool(false);
+      const bool congested = item.value("congested").toBool(false);
+      const int alloc_kbps = item.value("allocatedKbps").toInt(0);
+      if (usb) {
+        lines << QString("• %1: Exempt [USB]").arg(label);
+      } else if (exempt) {
+        const QString reason = item.value("exemptReason").toString("Uncapped");
+        lines << QString("• %1: Uncapped (%2)").arg(label, reason);
+      } else {
+        lines << QString("• %1: %2 Mbps%3")
+                     .arg(label)
+                     .arg(alloc_kbps / 1000.0, 0, 'f', 1)
+                     .arg(congested ? " [Congested]" : "");
+      }
+    }
+    wifi_budget_summary_->setText(lines.join('\n'));
   }
 
   void refreshPhones(obs_source_t *source) {
@@ -640,6 +759,9 @@ class OpenStreamDock final : public QWidget {
   QPushButton *torch_off_ = nullptr;
   QLabel *torch_status_ = nullptr;
   QPushButton *identify_ = nullptr;
+  QCheckBox *wifi_budget_enabled_ = nullptr;
+  QSpinBox *wifi_budget_total_mbps_ = nullptr;
+  QLabel *wifi_budget_summary_ = nullptr;
   QTimer *refresh_ = nullptr;
   std::vector<obs_source_t *> sources_;
 };

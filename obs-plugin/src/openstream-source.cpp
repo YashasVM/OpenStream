@@ -24,6 +24,7 @@
 #include "openstream-control-api.hpp"
 #include "media-clock.hpp"
 #include "control-json.hpp"
+#include "wifi-bandwidth-budget.hpp"
 #include <QJsonArray>
 #include "socket-send.hpp"
 #include <util/platform.h>
@@ -1165,6 +1166,14 @@ struct OpenStreamSource {
   bool camera_torch_available = false;
   bool camera_torch_enabled = false;
   bool camera_status_fetch_pending = false;
+  bool stream_abr_enabled = true;
+  bool stream_congested = false;
+  double stream_packet_loss_ratio = 0.0;
+  double stream_rtt_ms = 0.0;
+  double stream_send_buffer_ms = 0.0;
+  int stream_min_bitrate_kbps = 0;
+  int stream_max_bitrate_kbps = 0;
+  std::optional<bool> stream_usb_verified;
   std::string reservation_token;
   std::string reservation_token_phone_id;
   std::string reservation_token_host;
@@ -1182,6 +1191,9 @@ struct OpenStreamSource {
 // The map holds shared ownership so a lookup can keep the source alive across
 // the lock boundary.
 std::map<obs_source_t *, std::shared_ptr<OpenStreamSource>> g_source_contexts;
+openstream::WifiBandwidthBudgetCoordinator g_wifi_budget;
+
+void reconcile_wifi_bandwidth_budget();
 
 // Locked lookup returning shared ownership. Callers hold the returned
 // shared_ptr for the duration of start/stop/post work, then re-validate
@@ -1454,6 +1466,14 @@ void set_active_phone(OpenStreamSource *ctx, std::optional<PhoneDevice> phone) {
     ctx->camera_pro_state = "{}";
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
+    ctx->stream_abr_enabled = true;
+    ctx->stream_congested = false;
+    ctx->stream_packet_loss_ratio = 0.0;
+    ctx->stream_rtt_ms = 0.0;
+    ctx->stream_send_buffer_ms = 0.0;
+    ctx->stream_min_bitrate_kbps = 0;
+    ctx->stream_max_bitrate_kbps = 0;
+    ctx->stream_usb_verified.reset();
   }
   ctx->slot_busy = phone.has_value();
   ctx->active_phone = std::move(phone);
@@ -1555,8 +1575,47 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
         ctx->camera_zoom_max = zoom_max;
         ctx->camera_zoom = std::clamp(zoom, zoom_min, zoom_max);
       }
+      const auto health_value = control_json_value(response, "streamHealth");
+      if (received && health_value.isObject()) {
+        const QJsonObject health = health_value.toObject();
+        if (health.value("adaptiveEnabled").isBool()) {
+          ctx->stream_abr_enabled = health.value("adaptiveEnabled").toBool();
+        }
+        if (health.value("congested").isBool()) {
+          ctx->stream_congested = health.value("congested").toBool();
+        }
+        if (health.value("lossRatio").isDouble()) {
+          const double loss = health.value("lossRatio").toDouble();
+          if (std::isfinite(loss) && loss >= 0.0) ctx->stream_packet_loss_ratio = loss;
+        }
+        if (health.value("rttMs").isDouble()) {
+          const double rtt = health.value("rttMs").toDouble();
+          if (std::isfinite(rtt) && rtt >= 0.0) ctx->stream_rtt_ms = rtt;
+        }
+        if (health.value("sendBufferMs").isDouble()) {
+          const double buf = health.value("sendBufferMs").toDouble();
+          if (std::isfinite(buf) && buf >= 0.0) ctx->stream_send_buffer_ms = buf;
+        }
+        if (health.value("minBitrateBps").isDouble()) {
+          const double min_bps = health.value("minBitrateBps").toDouble();
+          if (std::isfinite(min_bps) && min_bps >= 250000.0) {
+            ctx->stream_min_bitrate_kbps = static_cast<int>(min_bps / 1000.0);
+          }
+        }
+        if (health.value("maxBitrateBps").isDouble()) {
+          const double max_bps = health.value("maxBitrateBps").toDouble();
+          if (std::isfinite(max_bps) && max_bps >= 250000.0) {
+            ctx->stream_max_bitrate_kbps = static_cast<int>(max_bps / 1000.0);
+          }
+        }
+        if (health.value("usbVerified").isBool()) {
+          ctx->stream_usb_verified = health.value("usbVerified").toBool();
+        }
+      }
     }
-    if (!received) {
+    if (received) {
+      reconcile_wifi_bandwidth_budget();
+    } else {
       blog(LOG_WARNING, "[OpenStream] Could not fetch camera lens status from active phone");
     }
   });
@@ -1784,6 +1843,67 @@ const char *openstream_get_name(void *) {
   return kOpenStreamSourceName;
 }
 
+void reconcile_wifi_bandwidth_budget() {
+  std::vector<std::shared_ptr<OpenStreamSource>> sources;
+  {
+    std::lock_guard<std::mutex> lock(g_slot_registry_mutex);
+    sources.reserve(g_source_contexts.size());
+    for (const auto &entry : g_source_contexts) {
+      if (entry.second && !entry.second->destroying.load()) {
+        sources.push_back(entry.second);
+      }
+    }
+  }
+
+  std::vector<openstream::WifiBudgetCameraInput> inputs;
+  inputs.reserve(sources.size());
+  std::map<std::string, std::shared_ptr<OpenStreamSource>> by_id;
+  for (const auto &ctx : sources) {
+    openstream::WifiBudgetCameraInput input;
+    {
+      std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+      input.source_id = ctx->instance_id;
+      input.label = ctx->slot_label.empty() ? ctx->device_name : ctx->slot_label;
+      if (input.label.empty()) input.label = "OpenStream Camera";
+      const bool connected = ctx->phone_connected.load() && ctx->active_phone.has_value();
+      input.streaming = connected;
+      if (connected) {
+        const bool advertised_usb = is_usb_phone(*ctx->active_phone);
+        // Trust Android's verified USB evidence when reported; fall back to
+        // USB transport advertisement for older Android builds.
+        input.usb_verified = ctx->stream_usb_verified.has_value()
+                                 ? *ctx->stream_usb_verified
+                                 : advertised_usb;
+      }
+      input.abr_enabled = ctx->stream_abr_enabled;
+      const int configured_kbps = ctx->bitrate_mbps * 1000;
+      input.requested_kbps = configured_kbps;
+      input.max_kbps =
+          ctx->stream_max_bitrate_kbps > 0 ? ctx->stream_max_bitrate_kbps : configured_kbps;
+      input.min_kbps = ctx->stream_min_bitrate_kbps > 0
+                           ? ctx->stream_min_bitrate_kbps
+                           : std::max(openstream::WifiBandwidthBudgetCoordinator::kHardFloorKbps,
+                                      input.max_kbps / 4);
+      input.congested = ctx->stream_congested;
+      input.packet_loss_ratio = ctx->stream_packet_loss_ratio;
+      input.rtt_ms = ctx->stream_rtt_ms;
+      input.send_buffer_ms = ctx->stream_send_buffer_ms;
+    }
+    by_id[input.source_id] = ctx;
+    inputs.push_back(std::move(input));
+  }
+
+  const auto updates = g_wifi_budget.recompute(inputs);
+  for (const auto &update : updates) {
+    const auto found = by_id.find(update.source_id);
+    if (found == by_id.end() || !found->second) continue;
+    const std::string body = update.cap_bps.has_value()
+                                 ? ("{\"capBps\":" + std::to_string(*update.cap_bps) + "}")
+                                 : std::string("{\"clear\":true}");
+    queue_control_command(found->second.get(), "/bitrate", body);
+  }
+}
+
 void openstream_stop_worker(OpenStreamSource *ctx) {
   if (!ctx) return;
   // Serialize start/stop (AGENTS.md: no UI network work, no torn worker
@@ -1814,6 +1934,7 @@ void openstream_stop_worker(OpenStreamSource *ctx) {
   }
   set_active_phone(ctx, std::nullopt);
   set_slot_status(ctx, "Offline");
+  reconcile_wifi_bandwidth_budget();
 }
 
 bool open_video_decoder(AVFormatContext *format_ctx,
@@ -2506,6 +2627,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     raw_format_ctx = nullptr;
     ctx->phone_connected = true;
     set_slot_status(ctx, "Receiving video");
+    reconcile_wifi_bandwidth_budget();
     ctx->stale_video_frames = 0;
     ctx->stale_audio_frames = 0;
 
@@ -2513,6 +2635,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     CodecContextPtr video_decoder_ctx;
     if (!open_video_decoder(format_ctx.get(), &video_stream_index, &video_decoder_ctx)) {
       ctx->phone_connected = false;
+      reconcile_wifi_bandwidth_budget();
       {
         std::lock_guard<std::mutex> lock(ctx->settings_mutex);
         ctx->reservation_token_expires_at =
@@ -2549,6 +2672,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
         decode_packets(ctx, format_ctx.get(), video_stream_index, video_decoder_ctx.get(),
                        audio_stream_index, audio_decoder_ctx.get());
     ctx->phone_connected = false;
+    reconcile_wifi_bandwidth_budget();
     {
       std::lock_guard<std::mutex> lock(ctx->settings_mutex);
       ctx->reservation_token_expires_at =
@@ -2762,6 +2886,7 @@ void openstream_update(void *data, obs_data_t *settings) {
   } else {
     queue_lifecycle_request(lookup_source_context_by_raw(ctx), false);
   }
+  reconcile_wifi_bandwidth_budget();
 }
 
 void *openstream_create(obs_data_t *settings, obs_source_t *source) {
@@ -2820,6 +2945,8 @@ void openstream_destroy(void *data) {
   ctx->lifecycle_wake.notify_one();
   if (ctx->lifecycle_worker.joinable()) ctx->lifecycle_worker.join();
   openstream_stop_worker(ctx);
+  g_wifi_budget.forget_source(ctx->instance_id);
+  reconcile_wifi_bandwidth_budget();
   ctx->phone_discovery.stop();
   ctx->camera_controls->stop();
   // owned releases here; object is deleted once concurrent lookups release.
@@ -3243,6 +3370,7 @@ bool openstream_set_camera_label(obs_source_t *source, const char *label) {
         obs_data_release(settings);
       }
     }
+    reconcile_wifi_bandwidth_budget();
     return true;
   });
 }
@@ -3311,4 +3439,29 @@ const char *openstream_camera_pro_state(obs_source_t *source) {
     state = owned->camera_pro_state;
   });
   return state.c_str();
+}
+
+bool openstream_wifi_budget_enabled() {
+  return g_wifi_budget.enabled();
+}
+
+void openstream_set_wifi_budget_enabled(bool enabled) {
+  g_wifi_budget.set_enabled(enabled);
+  reconcile_wifi_bandwidth_budget();
+}
+
+int openstream_wifi_budget_total_mbps() {
+  return g_wifi_budget.total_budget_mbps();
+}
+
+void openstream_set_wifi_budget_total_mbps(int total_mbps) {
+  g_wifi_budget.set_total_budget_mbps(total_mbps);
+  reconcile_wifi_bandwidth_budget();
+}
+
+const char *openstream_wifi_budget_summary_json() {
+  thread_local std::string summary;
+  summary = openstream::WifiBandwidthBudgetCoordinator::snapshot_to_json(
+      g_wifi_budget.last_snapshot());
+  return summary.c_str();
 }

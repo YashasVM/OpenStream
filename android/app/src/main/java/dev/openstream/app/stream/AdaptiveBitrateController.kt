@@ -18,7 +18,23 @@ class AdaptiveBitrateController(
     private val minBitrate: Int = maxOf(250_000, maxBitrate / 4),
 ) {
     init { require(minBitrate > 0 && maxBitrate >= minBitrate) }
+    val maxBitrateBps: Int get() = maxBitrate
+    val minBitrateBps: Int get() = minBitrate
+    var externalCapBitrate: Int? = null
+        private set
+    val effectiveMaxBitrate: Int
+        get() = externalCapBitrate?.coerceIn(minBitrate, maxBitrate) ?: maxBitrate
     var currentBitrate: Int = maxBitrate
+        private set
+    var lastCongested: Boolean = false
+        private set
+    var lastLossRatio: Double = 0.0
+        private set
+    var lastRetransmitRatio: Double = 0.0
+        private set
+    var lastRttMs: Double = 0.0
+        private set
+    var lastSendBufferMs: Double = 0.0
         private set
     private var previous: SrtTelemetry? = null
     private var lastSampleMs = Long.MIN_VALUE
@@ -26,6 +42,27 @@ class AdaptiveBitrateController(
     private var badSamples = 0
     private var goodSamples = 0
     private var baselineRtt = Double.POSITIVE_INFINITY
+
+    /**
+     * Applies or clears a live external bitrate cap (for example from the OBS
+     * multi-cam Wi-Fi bandwidth budget coordinator) while honoring [minBitrate]
+     * and [maxBitrate]. Returns the new target bitrate when the encoder should
+     * step down immediately; clearing a cap lets normal ABR recovery ramp up.
+     */
+    fun setExternalCap(capBps: Int?): Int? {
+        if (capBps == null) {
+            externalCapBitrate = null
+            return null
+        }
+        val clampedCap = capBps.coerceIn(minBitrate, maxBitrate)
+        externalCapBitrate = clampedCap
+        if (currentBitrate > clampedCap) {
+            currentBitrate = clampedCap
+            goodSamples = 0
+            return currentBitrate
+        }
+        return null
+    }
 
     fun update(sample: SrtTelemetry, nowMs: Long): Int? {
         if (!sample.rttMs.isFinite() || sample.rttMs < 0 ||
@@ -42,6 +79,11 @@ class AdaptiveBitrateController(
             lastSampleMs = nowMs
             badSamples = 0
             goodSamples = 0
+            lastCongested = false
+            lastLossRatio = 0.0
+            lastRetransmitRatio = 0.0
+            lastRttMs = sample.rttMs
+            lastSendBufferMs = sample.sendBufferMs
             baselineRtt = sample.rttMs.takeIf { it > 0 } ?: Double.POSITIVE_INFINITY
             return null
         }
@@ -58,12 +100,24 @@ class AdaptiveBitrateController(
         val healthy = sent > 0 && loss < 0.005 && retransmits < 0.01 && sample.sendBufferMs < 60 &&
             sample.queuedBytes < currentBitrate / 8 / 10 &&
             sample.rttMs <= maxOf(80.0, baselineRtt * 1.5)
+        lastCongested = congested
+        lastLossRatio = loss
+        lastRetransmitRatio = retransmits
+        lastRttMs = sample.rttMs
+        lastSendBufferMs = sample.sendBufferMs
         badSamples = if (congested) badSamples + 1 else 0
         goodSamples = if (healthy) goodSamples + 1 else 0
+        val ceiling = effectiveMaxBitrate
+        if (currentBitrate > ceiling) {
+            currentBitrate = ceiling
+            lastChangeMs = nowMs
+            goodSamples = 0
+            return currentBitrate
+        }
         if (lastChangeMs != Long.MIN_VALUE && nowMs - lastChangeMs < 3000) return null
         val next = when {
             badSamples >= 2 -> maxOf(minBitrate, (currentBitrate.toLong() * 3 / 4).toInt())
-            goodSamples >= 8 -> minOf(maxBitrate.toLong(), currentBitrate.toLong() + maxOf(100_000, currentBitrate / 12)).toInt()
+            goodSamples >= 8 -> minOf(ceiling.toLong(), currentBitrate.toLong() + maxOf(100_000, currentBitrate / 12)).toInt()
             else -> currentBitrate
         }
         if (next == currentBitrate) return null

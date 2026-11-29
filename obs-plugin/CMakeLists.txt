@@ -40,6 +40,12 @@ if (BUILD_TESTING)
     )
     target_include_directories(openstream-obs-sigpipe-tests PRIVATE src)
     add_test(NAME openstream-obs-sigpipe-tests COMMAND openstream-obs-sigpipe-tests)
+
+    add_executable(openstream-wifi-budget-tests
+        tests/test_wifi_budget.cpp
+    )
+    target_include_directories(openstream-wifi-budget-tests PRIVATE src)
+    add_test(NAME openstream-wifi-budget-tests COMMAND openstream-wifi-budget-tests)
 endif()
 
 find_package(Qt6 6.2 COMPONENTS Core REQUIRED)

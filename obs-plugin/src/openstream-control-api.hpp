@@ -31,3 +31,9 @@ void openstream_unregister_dock();
 const char *openstream_camera_pro_state(obs_source_t *source);
 
 double openstream_camera_temperature(obs_source_t *source);
+
+bool openstream_wifi_budget_enabled();
+void openstream_set_wifi_budget_enabled(bool enabled);
+int openstream_wifi_budget_total_mbps();
+void openstream_set_wifi_budget_total_mbps(int total_mbps);
+const char *openstream_wifi_budget_summary_json();
