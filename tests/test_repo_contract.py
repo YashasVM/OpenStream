@@ -211,7 +211,7 @@ def test_android_control_server_supports_source_reservations() -> None:
     assert "advertisedReservationId" in app
     assert "private var activeStreamBitrate" in app
     assert "useStreamBitrate(bitrateMbps)" in app
-    assert "selectForSource(device.sourceInstanceId, device.displayLabel, device.bitrateMbps)" in app
+    assert "selectForSource(device.sourceInstanceId, device.displayLabel, device.bitrateMbps, device.host)" in app
     assert "val bitrateMbps = if (json.has(\"bitrateMbps\"))" in control
 
 
@@ -313,7 +313,7 @@ def test_legacy_android_and_restored_obs_metadata_are_explicit() -> None:
     installer = read("tools/installer/openstream-obs-plugin.iss")
 
     gradle_properties = read("android/gradle.properties")
-    assert "openstream.versionName=1.1.0-beta.1" in gradle_properties
+    assert re.search(r"^openstream\.versionName=\d+\.\d+\.\d+(?:-(?:beta|rc)\.[1-9]\d*)?$", gradle_properties, re.MULTILINE)
     assert 'versionName = openStreamVersionName' in app_gradle
     assert 'versionNameSuffix = "-dev"' in app_gradle
     assert "project(openstream_obs_plugin VERSION 1.0.2" in cmake

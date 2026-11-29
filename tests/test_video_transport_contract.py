@@ -15,7 +15,7 @@ MAIN_ACTIVITY = Path("android/app/src/main/java/dev/openstream/app/MainActivity.
 def test_video_callbacks_are_generation_bound_across_restart():
     source = VIDEO_ENCODER.read_text(encoding="utf-8")
 
-    start = source[source.index("fun start()") : source.index("fun stop()")]
+    start = source[source.index("fun start(repeatPreviousFrameAfterUs: Long? = null)") : source.index("fun stop()")]
     stop = source[source.index("fun stop()") : source.index("private fun stopCallbackThread")]
     delivery = source[
         source.index("private fun deliverIfCurrent") : source.index("private fun chooseEncoder")
@@ -24,7 +24,7 @@ def test_video_callbacks_are_generation_bound_across_restart():
     assert "private val lifecycleLock = Any()" in source
     assert "private val deliveryLock = Any()" in source
     assert "private val callbackLock = Any()" in source
-    assert "fun start() = synchronized(lifecycleLock)" in start
+    assert "fun start(repeatPreviousFrameAfterUs: Long? = null) = synchronized(lifecycleLock)" in start
     assert "fun stop() = synchronized(lifecycleLock)" in stop
 
     start_delivery = block_after(start, "synchronized(deliveryLock)")
@@ -58,7 +58,7 @@ def test_video_callbacks_are_generation_bound_across_restart():
 
 def test_video_encoder_callback_thread_is_reaped_on_stop_and_failed_start():
     source = VIDEO_ENCODER.read_text(encoding="utf-8")
-    start = source[source.index("fun start()") : source.index("fun stop()")]
+    start = source[source.index("fun start(repeatPreviousFrameAfterUs: Long? = null)") : source.index("fun stop()")]
     stop = source[source.index("fun stop()") : source.index("private fun stopCallbackThread")]
     cleanup = source[
         source.index("private fun stopCallbackThread") : source.index("private fun deliverIfCurrent")
@@ -112,7 +112,7 @@ def test_video_encoder_error_forces_generation_bound_session_recovery():
 def test_optional_video_tuning_has_core_profile_fallback():
     configure = block_after(VIDEO_ENCODER_SOURCE, "private fun createConfiguredEncoder")
     assert "for (applyOptionalTuning in listOf(true, false))" in configure
-    assert "createVideoFormat(applyOptionalTuning)" in configure
+    assert "createVideoFormat(applyOptionalTuning, bitrateMode, repeatPreviousFrameAfterUs)" in configure
     assert "runCatching { encoder.release() }" in configure
     assert "if (!applyOptionalTuning)" in configure
     assert "throw error" in configure
@@ -140,7 +140,7 @@ def test_optional_video_tuning_has_core_profile_fallback():
 
 def test_failed_video_callback_setup_rolls_back_partial_resources():
     source = VIDEO_ENCODER.read_text(encoding="utf-8")
-    start = source[source.index("fun start()") : source.index("fun stop()")]
+    start = source[source.index("fun start(repeatPreviousFrameAfterUs: Long? = null)") : source.index("fun stop()")]
 
     callback_setup = start[start.index("val generation") :]
     try_body = block_after(callback_setup, "try")

@@ -33,7 +33,7 @@ data class StreamConfig(
             height = 1080,
             fps = 30,
             bitrate = 12_000_000,
-            keyframeIntervalSeconds = 1,
+            keyframeIntervalSeconds = 2,
             latencyMs = 120,
             codecPreference = CodecPreference.ForceAvc,
             audioSampleRate = 48_000,
@@ -47,7 +47,7 @@ data class StreamConfig(
             VideoQuality.Usb4k -> Default1080p30.copy(width = 3840, height = 2160, bitrate = 35_000_000)
             VideoQuality.UsbHdr -> Default1080p30.copy(codecPreference = CodecPreference.HevcMain10, bitrate = 20_000_000)
             VideoQuality.Usb4kHdr -> Default1080p30.copy(width = 3840, height = 2160, codecPreference = CodecPreference.HevcMain10, bitrate = 40_000_000)
-            VideoQuality.High -> Default1080p30.copy(fps = 60, bitrate = 50_000_000, audioBitrate = 192_000)
+            VideoQuality.High -> Default1080p30.copy(fps = 60, bitrate = 25_000_000, audioBitrate = 192_000)
         }
     }
 }
@@ -61,6 +61,6 @@ enum class VideoQuality {
     Usb4kHdr;
 
     companion object {
-        fun fromPreference(value: String?): VideoQuality = entries.firstOrNull { it.name == value } ?: High
+        fun fromPreference(value: String?): VideoQuality = entries.firstOrNull { it.name == value } ?: Balanced
     }
 }

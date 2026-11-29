@@ -15,6 +15,7 @@ import android.os.Binder
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import android.view.Surface
 import dev.openstream.app.MainActivity
 
@@ -34,11 +35,12 @@ class ScreenCaptureService : Service() {
                 capture.registerCallback(object : MediaProjection.Callback() {
                     override fun onStop() { finishCapture("Screen sharing permission ended") }
                 }, Handler(Looper.getMainLooper()))
-                display = capture.createVirtualDisplay(
+                display = checkNotNull(capture.createVirtualDisplay(
                     "OpenStream screen", width, height, densityDpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null,
-                )
+                )) { "Could not create virtual display" }
             } catch (error: Exception) {
+                Log.e("shinScreen", "Screen capture start failed", error)
                 finishCapture("Screen sharing failed: ${error.message}")
             }
         }
@@ -51,8 +53,16 @@ class ScreenCaptureService : Service() {
 
     override fun onBind(intent: Intent): IBinder = LocalBinder()
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) finishCapture("Screen sharing stopped")
-        else promote(intent?.getBooleanExtra("microphone", false) == true)
+        if (intent?.action == ACTION_STOP) {
+            finishCapture("Screen sharing stopped")
+        } else {
+            try {
+                promote(intent?.getBooleanExtra("microphone", false) == true)
+            } catch (error: Exception) {
+                Log.e("shinScreen", "Screen capture foreground promotion failed", error)
+                finishCapture("Screen sharing failed: ${error.message}")
+            }
+        }
         return START_NOT_STICKY
     }
 
@@ -70,9 +80,21 @@ class ScreenCaptureService : Service() {
             .setContentText(if (microphone) "Screen and microphone are live" else "Screen is live, audio is off")
             .setContentIntent(open).setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Stop sharing", stop).build()).build()
-        val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+        val baseType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        val types = baseType or
             if (microphone && android.os.Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
-        startForeground(101, notification, types)
+        try {
+            startForeground(101, notification, types)
+        } catch (error: SecurityException) {
+            // Android 14+ may reject microphone FGS promotion while switching to a single captured app;
+            // keep mediaProjection alive rather than crashing the service.
+            if (types != baseType) {
+                Log.w("shinScreen", "Microphone foreground type rejected; falling back to mediaProjection only", error)
+                startForeground(101, notification, baseType)
+            } else {
+                throw error
+            }
+        }
     }
 
     private fun finishCapture(reason: String?) {

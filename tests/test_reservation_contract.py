@@ -98,9 +98,9 @@ def test_android_disconnect_clears_selection_without_restarting_listener() -> No
 
 def test_android_reservation_timeouts_update_the_visible_state() -> None:
     source = read("android/app/src/main/java/dev/openstream/app/MainActivity.kt")
-    assert 'statusText.text = "Connection timed out"' in source
-    assert 'statusDetail.text = "Choose an OBS slot to try again"' in source
-    assert 'statusText.text = "Disconnected"' in source
+    assert 'statusText.text = "OBS didn\u2019t respond"' in source
+    assert 'statusText.text = "OBS video connection timed out"' in source
+    assert 'statusDetail.text = obsStartupError' in source
 
 
 def test_reservation_captures_controller_peer():
@@ -289,7 +289,7 @@ def test_obs_slot_render_cache_renders_initial_empty_state_and_tracks_bitrate():
 
     assert "private var lastObsSlotRenderKeys: List<String>? = null" in source
     assert (
-        '"${device.sourceInstanceId}|${device.displayLabel}|${device.isUsb}|${device.busy}|'
-        '${device.bitrateMbps}|${advertisedReservationId == device.sourceInstanceId}|$phoneConnected"'
+        '"${device.sourceInstanceId}|${device.displayLabel}|${device.isUsb}|'
+        '${device.bitrateMbps}|${slotAvailabilityLabel(device, advertisedReservationId == device.sourceInstanceId)}"'
         in source
     )

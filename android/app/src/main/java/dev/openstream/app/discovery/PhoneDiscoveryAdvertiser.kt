@@ -25,6 +25,7 @@ class PhoneDiscoveryAdvertiser(
     private val busyProvider: () -> Boolean,
     private val reservedByProvider: () -> String? = { null },
     private val selectedObsHostProvider: () -> String? = { null },
+    private val controlReadyProvider: () -> Boolean,
 ) {
     private val running = AtomicBoolean(false)
     @Volatile private var pendingRestart = false
@@ -80,6 +81,10 @@ class PhoneDiscoveryAdvertiser(
         }
         try {
             while (running.get()) {
+                if (!controlReadyProvider()) {
+                    Thread.sleep(1_000)
+                    continue
+                }
                 val endpoints = UsbNetworkSupport.collectIpv4Endpoints()
                 val selectedHost = selectedObsHostProvider()?.trim()?.takeIf { it.isNotEmpty() }
                 var sentSelectedHost = false
@@ -176,12 +181,10 @@ class PhoneDiscoveryAdvertiser(
                         }
                     }
                 }
-                try {
-                    Thread.sleep(1_000)
-                } catch (_: InterruptedException) {
-                    break
-                }
+                Thread.sleep(1_000)
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         } finally {
             socket.close()
             finishWorkerAndRestart()

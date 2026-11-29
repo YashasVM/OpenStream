@@ -351,7 +351,7 @@ class IrlActivity : Activity() {
             return
         }
         dialog?.dismiss()
-        dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+        dialog = AlertDialog.Builder(this)
             .setTitle(getString(R.string.irl_confirm_go_live_title, settings.platform.label))
             .setMessage(IrlUi.confirmMessage(settings, publishUrl, granted(Manifest.permission.RECORD_AUDIO)))
             .setPositiveButton(R.string.irl_confirm_go_live) { _, _ -> startLive(settings) }
@@ -370,7 +370,7 @@ class IrlActivity : Activity() {
 
     private fun confirmStop() {
         dialog?.dismiss()
-        dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+        dialog = AlertDialog.Builder(this)
             .setTitle(R.string.irl_confirm_stop_title)
             .setMessage(R.string.irl_confirm_stop_message)
             .setPositiveButton(R.string.irl_confirm_stop) { _, _ -> api?.stopLive() }
