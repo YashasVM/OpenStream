@@ -40,6 +40,12 @@ if (BUILD_TESTING)
     )
     target_include_directories(openstream-obs-sigpipe-tests PRIVATE src)
     add_test(NAME openstream-obs-sigpipe-tests COMMAND openstream-obs-sigpipe-tests)
+
+    add_executable(openstream-wifi-budget-tests
+        tests/test_wifi_budget.cpp
+    )
+    target_include_directories(openstream-wifi-budget-tests PRIVATE src)
+    add_test(NAME openstream-wifi-budget-tests COMMAND openstream-wifi-budget-tests)
 endif()
 
 find_package(Qt6 6.2 COMPONENTS Core REQUIRED)
@@ -49,8 +55,16 @@ if (BUILD_TESTING)
     target_include_directories(openstream-control-json-tests PRIVATE src)
     target_link_libraries(openstream-control-json-tests PRIVATE Qt6::Core)
     add_test(NAME openstream-control-json-tests COMMAND openstream-control-json-tests)
+
+    add_executable(openstream-multicam-batch-tests tests/test_multicam_batch.cpp)
+    target_include_directories(openstream-multicam-batch-tests PRIVATE src)
+    target_link_libraries(openstream-multicam-batch-tests PRIVATE Qt6::Core)
+    if (MSVC)
+        target_compile_options(openstream-multicam-batch-tests PRIVATE /utf-8)
+    endif()
+    add_test(NAME openstream-multicam-batch-tests COMMAND openstream-multicam-batch-tests)
     if (WIN32)
-        set_tests_properties(openstream-control-json-tests PROPERTIES
+        set_tests_properties(openstream-control-json-tests openstream-multicam-batch-tests PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     endif()
 endif()

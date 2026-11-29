@@ -522,7 +522,17 @@ int main() {
   auto *properties = openstream_properties(context.get());
   require(obs_properties_get(properties, "manual_receive") != nullptr,
           "manual receive has no user-facing control");
+  require(obs_properties_get(properties, "sync_auto_align") != nullptr,
+          "multi-cam auto-align toggle missing from properties");
+  require(obs_properties_get(properties, "sync_manual_offset_ms") != nullptr,
+          "manual sync offset slider missing from properties");
   obs_properties_destroy(properties);
+
+  obs_data_set_int(settings, "sync_manual_offset_ms", 35);
+  openstream_update(context.get(), settings);
+  require(context->sync_manual_offset_ms == 35,
+          "manual sync offset was not applied from settings");
+  MultiCamSyncCoordinator::shared().unregister_source(context->instance_id);
   obs_data_release(settings);
   std::cout << "Production source settings tests passed\n";
 }
