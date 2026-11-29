@@ -110,9 +110,9 @@ def test_expired_reconnect_phone_is_deprioritized_but_remains_fallback() -> None
     selector = source[selector_start:selector_end]
     assert 'const std::string &deprioritized_id = ""' in selector
 
-    remember = selector.index("deprioritized = entry.second;")
+    remember = selector.index("deprioritized = std::move(phone);")
     skip_old = selector.index("continue;", remember)
-    choose_alternate = selector.index("return entry.second;", skip_old)
+    choose_alternate = selector.index("return phone;", skip_old)
     fallback_old = selector.index("return deprioritized;", choose_alternate)
     assert remember < skip_old < choose_alternate < fallback_old
 

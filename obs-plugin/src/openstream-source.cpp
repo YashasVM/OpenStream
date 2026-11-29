@@ -487,6 +487,41 @@ bool apply_fallback_route(PhoneDevice &phone,
   return true;
 }
 
+// Per-source connection preference. "auto" keeps USB primary with Wi-Fi
+// failover, "usb" never leaves the cable, and "wifi" never uses it.
+constexpr const char *kTransportAuto = "auto";
+constexpr const char *kTransportUsb = "usb";
+constexpr const char *kTransportWifi = "wifi";
+
+std::string normalize_transport(const char *value) {
+  if (value && std::strcmp(value, kTransportUsb) == 0) return kTransportUsb;
+  if (value && std::strcmp(value, kTransportWifi) == 0) return kTransportWifi;
+  return kTransportAuto;
+}
+
+bool phone_has_wifi_route(const PhoneDevice &phone,
+                          std::chrono::steady_clock::time_point now) {
+  return !is_usb_phone(phone) || has_fresh_fallback_host(phone, now);
+}
+
+bool phone_matches_transport(const PhoneDevice &phone, const std::string &transport,
+                             std::chrono::steady_clock::time_point now) {
+  if (transport == kTransportUsb) return is_usb_phone(phone);
+  if (transport == kTransportWifi) return phone_has_wifi_route(phone, now);
+  return true;
+}
+
+// Points the phone at the route for the chosen transport. Returns false when
+// the phone cannot be reached that way, so the caller keeps waiting.
+bool apply_transport_preference(PhoneDevice &phone, const std::string &transport,
+                                std::chrono::steady_clock::time_point now) {
+  if (!phone_matches_transport(phone, transport, now)) return false;
+  if (transport == kTransportWifi && is_usb_phone(phone)) {
+    apply_fallback_route(phone, now);
+  }
+  return true;
+}
+
 bool should_accept_phone_beacon(const PhoneDevice *existing,
                                 const PhoneDevice &incoming,
                                 std::chrono::steady_clock::time_point now) {
@@ -701,10 +736,16 @@ class PhoneDiscoveryReceiver {
 
   std::optional<PhoneDevice> select(const std::string &selected_id,
                                     const std::string &source_instance_id,
+                                    const std::string &transport,
                                     const std::string &deprioritized_id = "") {
     Core &core = shared_core();
     std::lock_guard<std::mutex> lock(core.mutex);
     pruneExpiredLocked(core);
+    const auto now = std::chrono::steady_clock::now();
+    const auto route = [&](PhoneDevice phone) -> std::optional<PhoneDevice> {
+      if (!apply_transport_preference(phone, transport, now)) return std::nullopt;
+      return phone;
+    };
     if (selected_id.empty() || selected_id == kAutoPhoneId) {
       std::optional<PhoneDevice> deprioritized;
       for (const auto &entry : core.devices_) {
@@ -715,11 +756,13 @@ class PhoneDiscoveryReceiver {
         if (entry.second.reserved_by != source_instance_id) {
           continue;
         }
-        if (!deprioritized_id.empty() && entry.second.instance_id == deprioritized_id) {
-          deprioritized = entry.second;
+        auto phone = route(entry.second);
+        if (!phone.has_value()) continue;
+        if (entry.second.instance_id == deprioritized_id) {
+          deprioritized = std::move(phone);
           continue;
         }
-        return entry.second;
+        return phone;
       }
       return deprioritized;
     }
@@ -729,7 +772,7 @@ class PhoneDiscoveryReceiver {
         (found->second.busy && found->second.reserved_by != source_instance_id)) {
       return std::nullopt;
     }
-    return found->second;
+    return route(found->second);
   }
 
  private:
@@ -1119,6 +1162,7 @@ struct OpenStreamSource {
   std::string slot_label = "Phone Camera";
   std::string slot_status = "Waiting for phone";
   std::string selected_phone_id = PhoneDiscoveryReceiver::kAutoPhoneId;
+  std::string connection_transport = kTransportAuto;
   int listener_port = 0;
   int latency_ms = 120;
   int bitrate_mbps = kDefaultBitrateMbps;
@@ -1154,6 +1198,7 @@ struct OpenStreamSource {
   std::string active_slot_id;
   std::string active_slot_label;
   std::string active_selected_phone_id = PhoneDiscoveryReceiver::kAutoPhoneId;
+  std::string active_connection_transport = kTransportAuto;
   std::optional<PhoneDevice> active_phone;
   std::vector<std::string> available_camera_lenses;
   std::string current_camera_lens;
@@ -1466,8 +1511,10 @@ std::optional<PhoneDevice> control_phone(OpenStreamSource *ctx) {
       return ctx->active_phone;
     }
     if (!ctx->selected_phone_id.empty() &&
-        ctx->selected_phone_id != PhoneDiscoveryReceiver::kAutoPhoneId) {
-      return ctx->phone_discovery.select(ctx->selected_phone_id, ctx->instance_id);
+        ctx->selected_phone_id != PhoneDiscoveryReceiver::kAutoPhoneId &&
+        ctx->srt_url == "shin:auto") {
+      return ctx->phone_discovery.select(ctx->selected_phone_id, ctx->instance_id,
+                                         ctx->connection_transport);
     }
   }
   return std::nullopt;
@@ -2409,7 +2456,8 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   return video_frames_output;
 }
 
-void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::string selected_phone_id) {
+void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::string selected_phone_id,
+                       std::string connection_transport) {
   avformat_network_init();
 
   const bool auto_phone_selection =
@@ -2443,7 +2491,9 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     if (srt_url == "shin:auto") {
       std::optional<PhoneDevice> phone;
       bool reservation_acquired = false;
-      set_slot_status(ctx, "Waiting");
+      set_slot_status(ctx, connection_transport == kTransportUsb    ? "Waiting for USB phone"
+                           : connection_transport == kTransportWifi ? "Waiting for Wi-Fi phone"
+                                                                    : "Waiting");
       while (!ctx->stop_requested.load()) {
         std::string effective_phone_id = selected_phone_id;
         if (auto_phone_selection && !reconnect_phone_id.empty()) {
@@ -2463,10 +2513,13 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
                 ? expired_reconnect_phone_id
                 : std::string{};
         phone = ctx->phone_discovery.select(
-            effective_phone_id, ctx->instance_id, deprioritized_phone_id);
+            effective_phone_id, ctx->instance_id, connection_transport, deprioritized_phone_id);
         const auto attempt_now = std::chrono::steady_clock::now();
         if (phone.has_value() && fallback_for_phone_id == phone->instance_id) {
-          apply_fallback_route(*phone, attempt_now);
+          // USB-only sources never fail over to the phone's Wi-Fi route.
+          if (connection_transport == kTransportAuto) {
+            apply_fallback_route(*phone, attempt_now);
+          }
           fallback_for_phone_id.clear();
         }
         if (phone.has_value() && reserve_phone(ctx, *phone)) {
@@ -2670,9 +2723,11 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   std::string slot_label;
   std::string pairing_url;
   std::string selected_phone_id;
+  std::string connection_transport;
   {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
     srt_url = ctx->srt_url;
+    connection_transport = ctx->connection_transport;
     listener_port = ctx->listener_port;
     latency_ms = ctx->latency_ms;
     bitrate_mbps = ctx->bitrate_mbps;
@@ -2695,7 +2750,8 @@ void openstream_start_worker(OpenStreamSource *ctx) {
       ctx->active_device_name == source_name &&
       ctx->active_slot_id == slot_id &&
       ctx->active_slot_label == slot_label &&
-      ctx->active_selected_phone_id == selected_phone_id;
+      ctx->active_selected_phone_id == selected_phone_id &&
+      ctx->active_connection_transport == connection_transport;
   if (same_active_config && ctx->listener_running.load() && ctx->worker.joinable() &&
       !ctx->stop_requested.load()) {
     return;
@@ -2711,6 +2767,7 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   ctx->active_slot_id = slot_id;
   ctx->active_slot_label = slot_label;
   ctx->active_selected_phone_id = selected_phone_id;
+  ctx->active_connection_transport = connection_transport;
   ctx->active_phone.reset();
   ctx->stop_requested = false;
   ctx->listener_running = true;
@@ -2726,7 +2783,8 @@ void openstream_start_worker(OpenStreamSource *ctx) {
                        pairing_url,
                          &ctx->slot_busy);
   }
-  ctx->worker = std::thread(openstream_worker, ctx, srt_url, selected_phone_id);
+  ctx->worker = std::thread(openstream_worker, ctx, srt_url, selected_phone_id,
+                            connection_transport);
 }
 
 void openstream_update(void *data, obs_data_t *settings) {
@@ -2775,6 +2833,8 @@ void openstream_update(void *data, obs_data_t *settings) {
     const char *selected_phone = obs_data_get_string(settings, "selected_phone_id");
     ctx->selected_phone_id =
         (selected_phone && selected_phone[0] != '\0') ? selected_phone : PhoneDiscoveryReceiver::kAutoPhoneId;
+    ctx->connection_transport =
+        normalize_transport(obs_data_get_string(settings, "connection_transport"));
     // Legacy phone manual-connect is an SRT caller. It needs an actual OBS
     // listener; automatic pairing instead calls the phone's SRT listener.
     ctx->srt_url = obs_data_get_bool(settings, "manual_receive")
@@ -2898,6 +2958,7 @@ void openstream_defaults(obs_data_t *settings) {
   obs_data_set_default_string(settings, "slot_status", "Waiting for phone");
   obs_data_set_default_string(settings, "srt_url", "shin:auto");
   obs_data_set_default_string(settings, "selected_phone_id", PhoneDiscoveryReceiver::kAutoPhoneId);
+  obs_data_set_default_string(settings, "connection_transport", kTransportAuto);
   obs_data_set_default_string(settings, "phone_target_hint", "Open OpenStream on your phone to pair");
   obs_data_set_default_string(settings, "pairing_hint", "Open OpenStream on your phone and choose this OBS computer over Wi-Fi or USB tethering.");
   obs_data_set_default_string(settings, "pairing_url", "shin://connect");
@@ -2963,6 +3024,16 @@ obs_properties_t *openstream_properties(void *data) {
       "Phone setup",
       OBS_TEXT_INFO);
   obs_property_text_set_info_word_wrap(pairing_hint, true);
+
+  obs_property_t *transport_list = obs_properties_add_list(
+      slot_group, "connection_transport", "Connect over", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+  obs_property_list_add_string(transport_list, "Automatic (USB first, Wi-Fi backup)", kTransportAuto);
+  obs_property_list_add_string(transport_list, "USB cable only", kTransportUsb);
+  obs_property_list_add_string(transport_list, "Wi-Fi only", kTransportWifi);
+  obs_property_set_long_description(
+      transport_list,
+      "USB needs a USB data cable and USB tethering turned on in Android Settings. "
+      "Automatic uses USB when the phone is plugged in and falls back to Wi-Fi.");
 
   obs_property_t *phone_list = obs_properties_add_list(
       slot_group, "selected_phone_id", "Discovered phones", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
@@ -3265,19 +3336,73 @@ bool openstream_select_camera_phone(obs_source_t *source, const char *phone_id) 
   if (!phone_id || !phone_id[0]) return false;
   return forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) {
     if (!owned) return false;
-    const auto phones = owned->phone_discovery.devices();
-    const auto found = std::find_if(phones.begin(), phones.end(), [&](const PhoneDevice &phone) {
-      return phone.instance_id == phone_id;
-    });
-    if (found == phones.end()) return false;
     {
       std::lock_guard<std::mutex> lock(owned->settings_mutex);
+      if (owned->srt_url != "shin:auto" || std::strcmp(phone_id, PhoneDiscoveryReceiver::kAutoPhoneId) == 0 ||
+          !owned->phone_discovery.select(phone_id, owned->instance_id,
+                                        owned->connection_transport)) {
+        return false;
+      }
       owned->selected_phone_id = phone_id;
     }
     if (!owned->source) return true;
     obs_data_t *settings = obs_source_get_settings(owned->source);
     if (!settings) return true;
     obs_data_set_string(settings, "selected_phone_id", phone_id);
+    obs_source_update(owned->source, settings);
+    obs_data_release(settings);
+    return true;
+  });
+}
+
+const char *openstream_camera_phones_json(obs_source_t *source) {
+  thread_local std::string value;
+  value = "[]";
+  forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) {
+    if (!owned) return 0;
+    std::string transport;
+    std::string instance_id;
+    {
+      std::lock_guard<std::mutex> lock(owned->settings_mutex);
+      transport = owned->connection_transport;
+      instance_id = owned->instance_id;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    QJsonArray phones;
+    for (const PhoneDevice &phone : owned->phone_discovery.devices()) {
+      QJsonObject entry;
+      entry.insert("id", QString::fromUtf8(phone.instance_id.c_str()));
+      entry.insert("name", QString::fromUtf8(phone.name.c_str()));
+      entry.insert("usb", is_usb_phone(phone));
+      entry.insert("wifi", phone_has_wifi_route(phone, now));
+      entry.insert("busy", phone.busy && phone.reserved_by != instance_id);
+      entry.insert("match", phone_matches_transport(phone, transport, now));
+      phones.append(entry);
+    }
+    value = QJsonDocument(phones).toJson(QJsonDocument::Compact).toStdString();
+    return 0;
+  });
+  return value.c_str();
+}
+
+bool openstream_set_camera_transport(obs_source_t *source, const char *transport) {
+  if (!transport) return false;
+  const std::string normalized = normalize_transport(transport);
+  if (normalized != transport) return false;
+  return forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) {
+    if (!owned) return false;
+    {
+      std::lock_guard<std::mutex> lock(owned->settings_mutex);
+      if (owned->srt_url != "shin:auto") return false;
+      if (owned->connection_transport == normalized) return true;
+      owned->connection_transport = normalized;
+    }
+    if (!owned->source) return true;
+    obs_data_t *settings = obs_source_get_settings(owned->source);
+    if (!settings) return true;
+    obs_data_set_string(settings, "connection_transport", normalized.c_str());
+    // update() re-queues the lifecycle; a running worker restarts with the
+    // new transport because it is part of the active config snapshot.
     obs_source_update(owned->source, settings);
     obs_data_release(settings);
     return true;
@@ -3308,22 +3433,22 @@ bool openstream_set_camera_label(obs_source_t *source, const char *label) {
   });
 }
 
-const char *openstream_source_status(obs_source_t *source) {
-  thread_local std::string status;
-  return forward_to_camera(
-      source, [&](const std::shared_ptr<OpenStreamSource> &owned) -> const char * {
-        status = "Camera unavailable";
-        if (!owned) return status.c_str();
-        std::lock_guard<std::mutex> lock(owned->settings_mutex);
-        status = owned->slot_label + " — " + owned->slot_status;
-        if (owned->active_phone.has_value()) {
-          status += " — " + owned->active_phone->name;
-          if (is_usb_phone(*owned->active_phone)) {
-            status += " [USB]";
-          }
-        }
-        return status.c_str();
-      });
+OpenStreamConnectionStatus openstream_camera_connection_status(obs_source_t *source) {
+  return forward_to_camera(source, [](const std::shared_ptr<OpenStreamSource> &owned) {
+    OpenStreamConnectionStatus status;
+    if (!owned) return status;
+    std::lock_guard<std::mutex> lock(owned->settings_mutex);
+    status.enabled = owned->enabled;
+    status.receiving = status.enabled && owned->phone_connected.load();
+    status.manual = owned->srt_url != "shin:auto";
+    status.message = owned->slot_status;
+    status.transport = owned->connection_transport;
+    if (owned->active_phone) {
+      status.phone = owned->active_phone->name;
+      status.phone_transport = owned->active_phone->transport;
+    }
+    return status;
+  });
 }
 
 bool obs_module_load(void) {

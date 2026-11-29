@@ -54,8 +54,8 @@ class OpenStreamPluginContractTests(unittest.TestCase):
         self.assertNotIn("resetZoomAfterLensChange", DOCK)
         self.assertIn('lens_button_group_->buttons()', DOCK)
         self.assertIn('openstream_camera_zoom_state', DOCK)
-        self.assertLess(DOCK.index('layout->addWidget(lens_group)'),
-                        DOCK.index('layout->addWidget(controls_group)'))
+        self.assertLess(DOCK.index('camera_layout->addWidget(lens_group)'),
+                        DOCK.index('camera_layout->addWidget(controls_group)'))
         self.assertNotIn("obs_source_remove", DOCK)
 
     def test_video_decoder_has_one_coherent_definition(self) -> None:
