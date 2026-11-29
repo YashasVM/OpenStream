@@ -49,3 +49,21 @@ struct OpenStreamCameraTelemetry {
 
 bool openstream_camera_telemetry(obs_source_t *source,
                                  OpenStreamCameraTelemetry *out);
+
+struct OpenStreamSyncState {
+  bool active = false;
+  bool auto_align_enabled = true;
+  size_t active_source_count = 0;
+  double measured_latency_ms = 0.0;
+  double target_latency_ms = 0.0;
+  double auto_offset_ms = 0.0;
+  double manual_offset_ms = 0.0;
+  double applied_offset_ms = 0.0;
+};
+
+void openstream_camera_sync_state(obs_source_t *source,
+                                  OpenStreamSyncState *state_out);
+bool openstream_set_multicam_auto_align(bool enabled);
+bool openstream_get_multicam_auto_align();
+bool openstream_set_camera_sync_manual_offset(obs_source_t *source,
+                                              int offset_ms);

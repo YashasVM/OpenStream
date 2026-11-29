@@ -1169,6 +1169,12 @@ struct OpenStreamSource {
   bool camera_torch_available = false;
   bool camera_torch_enabled = false;
   bool camera_status_fetch_pending = false;
+  bool has_sync_telemetry = false;
+  double telemetry_srt_latency_ms = 0.0;
+  double telemetry_srt_rtt_ms = 0.0;
+  double telemetry_send_buffer_ms = 0.0;
+  double telemetry_capture_pipeline_ms = 0.0;
+  int sync_manual_offset_ms = 0;
   std::string reservation_token;
   std::string reservation_token_phone_id;
   std::string reservation_token_host;
@@ -1458,6 +1464,11 @@ void set_active_phone(OpenStreamSource *ctx, std::optional<PhoneDevice> phone) {
     ctx->camera_pro_state = "{}";
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
+    ctx->has_sync_telemetry = false;
+    ctx->telemetry_srt_latency_ms = 0.0;
+    ctx->telemetry_srt_rtt_ms = 0.0;
+    ctx->telemetry_send_buffer_ms = 0.0;
+    ctx->telemetry_capture_pipeline_ms = 0.0;
     ctx->battery_temperature = NAN;
     ctx->battery_percent = -1;
     ctx->srt_rtt_ms = NAN;
@@ -1570,6 +1581,27 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
                   loss_value.toDouble() >= 0.0 && loss_value.toDouble() <= 100.0
               ? loss_value.toDouble()
               : NAN;
+      const auto sync_telemetry = control_json_value(response, "syncTelemetry");
+      if (received && sync_telemetry.isObject()) {
+        const QJsonObject obj = sync_telemetry.toObject();
+        const auto read_nonneg = [&](const char *key, double fallback) -> double {
+          const QJsonValue v = obj.value(QString::fromLatin1(key));
+          if (!v.isDouble()) return fallback;
+          const double d = v.toDouble();
+          return (std::isfinite(d) && d >= 0.0) ? std::min(d, 2000.0) : fallback;
+        };
+        ctx->has_sync_telemetry = true;
+        ctx->telemetry_srt_latency_ms = read_nonneg("srtLatencyMs", static_cast<double>(ctx->latency_ms));
+        ctx->telemetry_srt_rtt_ms = read_nonneg("srtRttMs", 0.0);
+        ctx->telemetry_send_buffer_ms = read_nonneg("sendBufferMs", 0.0);
+        ctx->telemetry_capture_pipeline_ms = read_nonneg("capturePipelineMs", 0.0);
+      } else if (!received) {
+        ctx->has_sync_telemetry = false;
+        ctx->telemetry_srt_latency_ms = 0.0;
+        ctx->telemetry_srt_rtt_ms = 0.0;
+        ctx->telemetry_send_buffer_ms = 0.0;
+        ctx->telemetry_capture_pipeline_ms = 0.0;
+      }
       if (received && torch_available_value.isBool()) {
         ctx->camera_torch_available = torch_available_value.toBool();
       } else if (!received) {
@@ -1845,6 +1877,7 @@ void openstream_stop_worker(OpenStreamSource *ctx) {
     ctx->reservation_token_expires_at = std::chrono::steady_clock::time_point{};
   }
   set_active_phone(ctx, std::nullopt);
+  MultiCamSyncCoordinator::shared().mark_source_inactive(ctx->instance_id);
   set_slot_status(ctx, "Offline");
 }
 
@@ -2246,9 +2279,75 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   constexpr uint64_t kStaleVideoReanchorThreshold = 10;
   uint64_t bitrate_window_bytes = 0;
   auto bitrate_window_start = std::chrono::steady_clock::now();
+  constexpr uint64_t kSyncPublishIntervalNs = 250'000'000ULL;
+  uint64_t last_sync_publish_ns = 0;
+  double smoothed_decode_ms = 0.0;
+  bool has_decode_sample = false;
+
+  struct SyncActiveGuard {
+    std::string source_id;
+    ~SyncActiveGuard() {
+      if (!source_id.empty()) {
+        MultiCamSyncCoordinator::shared().mark_source_inactive(source_id);
+      }
+    }
+  } sync_active_guard{ctx->instance_id};
+
+  const auto refresh_sync_alignment = [&](uint64_t obs_now_ns,
+                                          double decode_sample_ms,
+                                          bool force_publish) {
+    if (decode_sample_ms >= 0.0 && std::isfinite(decode_sample_ms)) {
+      const double clamped_decode = std::min(decode_sample_ms, 500.0);
+      smoothed_decode_ms = has_decode_sample
+                               ? (smoothed_decode_ms * 0.75 + clamped_decode * 0.25)
+                               : clamped_decode;
+      has_decode_sample = true;
+    }
+    if (!force_publish && last_sync_publish_ns != 0 &&
+        obs_now_ns >= last_sync_publish_ns &&
+        obs_now_ns - last_sync_publish_ns < kSyncPublishIntervalNs) {
+      return;
+    }
+    last_sync_publish_ns = obs_now_ns;
+
+    MultiCamSyncCoordinator::SourceLatencyInput input;
+    {
+      std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+      input.label = ctx->slot_label;
+      input.active = true;
+      const bool usb = ctx->active_phone.has_value() && is_usb_phone(*ctx->active_phone);
+      input.transport = ctx->active_phone.has_value() ? (usb ? "usb" : "wifi") : "manual";
+      const int fps = (ctx->active_phone.has_value() && ctx->active_phone->fps > 0)
+                          ? ctx->active_phone->fps
+                          : 30;
+      const double default_srt_ms =
+          static_cast<double>(ctx->active_phone.has_value() ? ctx->active_phone->latency_ms
+                                                            : ctx->latency_ms);
+      if (ctx->has_sync_telemetry) {
+        input.srt_latency_ms =
+            ctx->telemetry_srt_latency_ms > 0.0 ? ctx->telemetry_srt_latency_ms : default_srt_ms;
+        input.srt_rtt_ms = ctx->telemetry_srt_rtt_ms;
+        input.pipeline_latency_ms =
+            ctx->telemetry_capture_pipeline_ms + ctx->telemetry_send_buffer_ms;
+      } else {
+        input.srt_latency_ms = default_srt_ms;
+        input.srt_rtt_ms = usb ? 2.0 : 12.0;
+        input.pipeline_latency_ms = 1000.0 / static_cast<double>(fps);
+      }
+      input.decode_offset_ms = smoothed_decode_ms;
+    }
+    MultiCamSyncCoordinator::shared().update_source(ctx->instance_id, input);
+    const auto snapshot = MultiCamSyncCoordinator::shared().snapshot_for(ctx->instance_id);
+    media_clock.set_target_sync_offset_ns(snapshot.applied_offset_ns());
+  };
+
+  // Seed initial sync offset before the first decoded frame so the first
+  // mapped timestamp starts aligned with any already-active cameras.
+  refresh_sync_alignment(os_gettime_ns(), 0.0, true);
 
   const auto drain_video = [&]() -> int {
     while (!ctx->stop_requested.load()) {
+      const uint64_t decode_start_ns = os_gettime_ns();
       const int result = avcodec_receive_frame(video_decoder_ctx, frame.get());
       if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
         return 0;
@@ -2259,7 +2358,51 @@ uint64_t decode_packets(OpenStreamSource *ctx,
              av_error(result).c_str());
         return result;
       }
-      const uint64_t out_timestamp_ns = os_gettime_ns();
+      const uint64_t obs_now_ns = os_gettime_ns();
+      const double decode_ms =
+          obs_now_ns >= decode_start_ns
+              ? static_cast<double>(obs_now_ns - decode_start_ns) / 1'000'000.0
+              : 0.0;
+      refresh_sync_alignment(obs_now_ns, decode_ms, video_frames_output == 0);
+
+      uint64_t out_timestamp_ns =
+          MediaClock::apply_offset(obs_now_ns, media_clock.current_sync_offset_ns())
+              .value_or(obs_now_ns);
+      const auto src_ts = source_timestamp_ns(frame.get(), video_stream);
+      if (src_ts.has_value()) {
+        bool discontinuity = false;
+        const auto mapped = media_clock.map(
+            *src_ts, obs_now_ns, &discontinuity, MediaClock::Stream::Video);
+        if (discontinuity) {
+          blog(LOG_WARNING,
+               "[OpenStream] Video clock discontinuity detected on %s (gaps=%" PRIu64 ")",
+               ctx->slot_label.c_str(),
+               media_clock.gap_count());
+        }
+        if (mapped.has_value()) {
+          if (media_clock.is_mapped_stale(*mapped, obs_now_ns, kMaximumMediaBacklogNs)) {
+            ++ctx->stale_video_frames;
+            ++consecutive_stale_video;
+            if (consecutive_stale_video >= kStaleVideoReanchorThreshold) {
+              out_timestamp_ns =
+                  media_clock.reanchor(*src_ts, obs_now_ns, MediaClock::Stream::Video);
+              consecutive_stale_video = 0;
+              blog(LOG_WARNING,
+                   "[OpenStream] Re-anchored video clock on %s after %" PRIu64
+                   " stale frames",
+                   ctx->slot_label.c_str(),
+                   kStaleVideoReanchorThreshold);
+            } else {
+              av_frame_unref(frame.get());
+              continue;
+            }
+          } else {
+            consecutive_stale_video = 0;
+            out_timestamp_ns = *mapped;
+          }
+        }
+      }
+
       if (output_decoded_frame(ctx,
                                video_decoder_ctx,
                                frame.get(),
@@ -2302,10 +2445,35 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         return AVERROR(EINVAL);
       }
 
+      const uint64_t obs_now_ns = os_gettime_ns();
+      uint64_t audio_timestamp_ns =
+          MediaClock::apply_offset(obs_now_ns, media_clock.current_sync_offset_ns())
+              .value_or(obs_now_ns);
+      const auto src_ts = source_timestamp_ns(audio_frame.get(), audio_stream);
+      if (src_ts.has_value()) {
+        bool discontinuity = false;
+        const auto mapped = media_clock.map(
+            *src_ts, obs_now_ns, &discontinuity, MediaClock::Stream::Audio);
+        if (discontinuity) {
+          blog(LOG_WARNING,
+               "[OpenStream] Audio clock discontinuity detected on %s (gaps=%" PRIu64 ")",
+               ctx->slot_label.c_str(),
+               media_clock.gap_count());
+        }
+        if (mapped.has_value()) {
+          if (media_clock.is_mapped_stale(*mapped, obs_now_ns, kMaximumMediaBacklogNs)) {
+            ++ctx->stale_audio_frames;
+            av_frame_unref(audio_frame.get());
+            continue;
+          }
+          audio_timestamp_ns = *mapped;
+        }
+      }
+
       struct obs_source_audio obs_audio = {};
       obs_audio.samples_per_sec = sample_rate;
       obs_audio.frames = static_cast<uint32_t>(audio_frame->nb_samples);
-      obs_audio.timestamp = os_gettime_ns();
+      obs_audio.timestamp = audio_timestamp_ns;
       obs_audio.format = obs_format;
       obs_audio.speakers = speakers;
       for (int i = 0; i < MAX_AV_PLANES && audio_frame->data[i]; i++) {
@@ -2750,6 +2918,33 @@ void openstream_update(void *data, obs_data_t *settings) {
         static_cast<int>(obs_data_get_int(settings, "bitrate_mbps")),
         kMinBitrateMbps,
         kMaxBitrateMbps);
+    ctx->sync_manual_offset_ms = std::clamp(
+        static_cast<int>(obs_data_get_int(settings, "sync_manual_offset_ms")),
+        static_cast<int>(MultiCamSyncCoordinator::kMinManualOffsetMs),
+        static_cast<int>(MultiCamSyncCoordinator::kMaxManualOffsetMs));
+    obs_data_set_int(settings, "sync_manual_offset_ms", ctx->sync_manual_offset_ms);
+    if (obs_data_has_user_value(settings, "sync_auto_align")) {
+      MultiCamSyncCoordinator::shared().set_auto_align_enabled(
+          obs_data_get_bool(settings, "sync_auto_align"));
+    }
+    MultiCamSyncCoordinator::shared().set_source_manual_offset_ms(
+        ctx->instance_id, static_cast<double>(ctx->sync_manual_offset_ms));
+    {
+      const auto snap = MultiCamSyncCoordinator::shared().snapshot_for(ctx->instance_id);
+      std::ostringstream sync_text;
+      if (snap.active) {
+        sync_text << "Measured: " << static_cast<int>(std::llround(snap.measured_latency_ms))
+                  << " ms | Target: " << static_cast<int>(std::llround(snap.target_latency_ms))
+                  << " ms | Applied offset: "
+                  << (snap.applied_offset_ms >= 0.0 ? "+" : "")
+                  << static_cast<int>(std::llround(snap.applied_offset_ms)) << " ms";
+      } else {
+        sync_text << "Waiting for active stream (manual offset "
+                  << (ctx->sync_manual_offset_ms >= 0 ? "+" : "")
+                  << ctx->sync_manual_offset_ms << " ms)";
+      }
+      obs_data_set_string(settings, "sync_status", sync_text.str().c_str());
+    }
     const char *slot_id = obs_data_get_string(settings, "slot_id");
     if (slot_id && slot_id[0] != '\0') {
       ctx->slot_id = slot_id;
@@ -2876,6 +3071,7 @@ void openstream_destroy(void *data) {
   ctx->lifecycle_wake.notify_one();
   if (ctx->lifecycle_worker.joinable()) ctx->lifecycle_worker.join();
   openstream_stop_worker(ctx);
+  MultiCamSyncCoordinator::shared().unregister_source(ctx->instance_id);
   ctx->phone_discovery.stop();
   ctx->camera_controls->stop();
   // owned releases here; object is deleted once concurrent lookups release.
@@ -2902,6 +3098,9 @@ void openstream_defaults(obs_data_t *settings) {
   obs_data_set_default_int(settings, "latency_ms", 120);
   obs_data_set_default_int(settings, "bitrate_mbps", kDefaultBitrateMbps);
   obs_data_set_default_double(settings, "cam_zoom", 1.0);
+  obs_data_set_default_bool(settings, "sync_auto_align", true);
+  obs_data_set_default_int(settings, "sync_manual_offset_ms", 0);
+  obs_data_set_default_string(settings, "sync_status", "Waiting for active stream");
 }
 
 obs_properties_t *openstream_properties(void *data) {
@@ -3063,6 +3262,21 @@ obs_properties_t *openstream_properties(void *data) {
                                     1);
   obs_property_int_set_suffix(bitrate, " Mbps");
   obs_property_set_long_description(bitrate, "Used in discovery so the phone can tune stream quality.");
+  obs_properties_add_bool(advanced_group, "sync_auto_align", "Auto-align multi-cam sync");
+  obs_property_t *sync_offset = obs_properties_add_int_slider(
+      advanced_group,
+      "sync_manual_offset_ms",
+      "Manual sync offset (ms)",
+      static_cast<int>(MultiCamSyncCoordinator::kMinManualOffsetMs),
+      static_cast<int>(MultiCamSyncCoordinator::kMaxManualOffsetMs),
+      5);
+  obs_property_int_set_suffix(sync_offset, " ms");
+  obs_property_set_long_description(
+      sync_offset,
+      "Fine-tune per-camera sync delay on top of multi-cam auto-alignment.");
+  obs_property_t *sync_status = obs_properties_add_text(
+      advanced_group, "sync_status", "Multi-cam sync telemetry", OBS_TEXT_INFO);
+  obs_property_text_set_info_word_wrap(sync_status, true);
   obs_properties_add_group(props, "show_advanced", "3. Network & Pairing (Advanced)", OBS_GROUP_CHECKABLE, advanced_group);
 
   obs_properties_t *camera_group = obs_properties_create();
@@ -3414,4 +3628,62 @@ const char *openstream_camera_pro_state(obs_source_t *source) {
     state = owned->camera_pro_state;
   });
   return state.c_str();
+}
+
+void openstream_camera_sync_state(obs_source_t *source,
+                                  OpenStreamSyncState *state_out) {
+  if (!state_out) return;
+  *state_out = OpenStreamSyncState{};
+  state_out->auto_align_enabled =
+      MultiCamSyncCoordinator::shared().auto_align_enabled();
+  state_out->active_source_count =
+      MultiCamSyncCoordinator::shared().active_source_count();
+  state_out->target_latency_ms =
+      MultiCamSyncCoordinator::shared().target_latency_ms();
+  forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) {
+    if (!owned) return;
+    const auto snap = MultiCamSyncCoordinator::shared().snapshot_for(owned->instance_id);
+    state_out->active = snap.active;
+    state_out->auto_align_enabled = snap.auto_align_enabled;
+    state_out->active_source_count = snap.active_source_count;
+    state_out->measured_latency_ms = snap.measured_latency_ms;
+    state_out->target_latency_ms = snap.target_latency_ms;
+    state_out->auto_offset_ms = snap.auto_offset_ms;
+    state_out->manual_offset_ms = snap.manual_offset_ms;
+    state_out->applied_offset_ms = snap.applied_offset_ms;
+  });
+}
+
+bool openstream_set_multicam_auto_align(bool enabled) {
+  MultiCamSyncCoordinator::shared().set_auto_align_enabled(enabled);
+  return true;
+}
+
+bool openstream_get_multicam_auto_align() {
+  return MultiCamSyncCoordinator::shared().auto_align_enabled();
+}
+
+bool openstream_set_camera_sync_manual_offset(obs_source_t *source,
+                                              int offset_ms) {
+  const int clamped = std::clamp(
+      offset_ms,
+      static_cast<int>(MultiCamSyncCoordinator::kMinManualOffsetMs),
+      static_cast<int>(MultiCamSyncCoordinator::kMaxManualOffsetMs));
+  return forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) {
+    if (!owned) return false;
+    {
+      std::lock_guard<std::mutex> lock(owned->settings_mutex);
+      owned->sync_manual_offset_ms = clamped;
+    }
+    MultiCamSyncCoordinator::shared().set_source_manual_offset_ms(
+        owned->instance_id, static_cast<double>(clamped));
+    if (owned->source) {
+      obs_data_t *settings = obs_source_get_settings(owned->source);
+      if (settings) {
+        obs_data_set_int(settings, "sync_manual_offset_ms", clamped);
+        obs_data_release(settings);
+      }
+    }
+    return true;
+  });
 }

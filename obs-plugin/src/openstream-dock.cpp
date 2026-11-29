@@ -336,6 +336,52 @@ class OpenStreamDock final : public QWidget {
 
     layout->addWidget(controls_group);
 
+    auto *sync_group = new QGroupBox("Multi-Cam Sync", this);
+    auto *sync_form = new QFormLayout(sync_group);
+    sync_form->setContentsMargins(8, 8, 8, 8);
+    sync_form->setVerticalSpacing(4);
+    sync_form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    sync_form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    auto_align_sync_ = new QCheckBox("Auto-align multi-cam sync", this);
+    auto_align_sync_->setObjectName("openstreamAutoAlignSync");
+    auto_align_sync_->setToolTip(
+        "Align active OpenStream cameras to a common bounded target latency.");
+    auto_align_sync_->setChecked(openstream_get_multicam_auto_align());
+    sync_form->addRow(auto_align_sync_);
+    connect(auto_align_sync_, &QCheckBox::toggled, this, [this](bool enabled) {
+      openstream_set_multicam_auto_align(enabled);
+      refreshSyncState(currentSource());
+    });
+
+    sync_manual_offset_ = new QSpinBox(this);
+    sync_manual_offset_->setObjectName("openstreamSyncManualOffset");
+    sync_manual_offset_->setAccessibleName("Manual sync offset milliseconds");
+    sync_manual_offset_->setRange(-250, 500);
+    sync_manual_offset_->setSingleStep(5);
+    sync_manual_offset_->setSuffix(" ms");
+    sync_manual_offset_->setToolTip(
+        "Fine-tune per-camera sync delay on top of multi-cam auto-alignment.");
+    sync_form->addRow("Manual offset", sync_manual_offset_);
+    connect(sync_manual_offset_, &QSpinBox::valueChanged, this, [this](int value) {
+      obs_source_t *source = currentSource();
+      if (!source) return;
+      openstream_set_camera_sync_manual_offset(source, value);
+      refreshSyncState(source);
+    });
+
+    sync_latency_ = new QLabel("Measured latency: waiting for stream", this);
+    sync_latency_->setObjectName("openstreamSyncLatency");
+    sync_latency_->setWordWrap(true);
+    sync_form->addRow(sync_latency_);
+
+    sync_offset_ = new QLabel("Applied offset: 0 ms", this);
+    sync_offset_->setObjectName("openstreamSyncOffset");
+    sync_offset_->setWordWrap(true);
+    sync_form->addRow(sync_offset_);
+
+    layout->addWidget(sync_group);
+
     layout->addStretch();
     layout->addWidget(version);
 
@@ -444,6 +490,7 @@ class OpenStreamDock final : public QWidget {
       phone_selector_->setEnabled(false);
       refreshTorchState(nullptr);
       refreshLensSelector(nullptr);
+      refreshSyncState(nullptr);
       if (!name_->hasFocus()) name_->clear();
       if (sources_.size() > 1) {
         status_->setText("Select an OpenStream source.");
@@ -457,6 +504,7 @@ class OpenStreamDock final : public QWidget {
     openstream_request_camera_status(source);
     refreshLensSelector(source);
     refreshTorchState(source);
+    refreshSyncState(source);
 
     if (replace_name || !name_->hasFocus()) {
       QSignalBlocker blocker(name_);
@@ -854,6 +902,49 @@ class OpenStreamDock final : public QWidget {
                             : enabled ? "On" : "Off");
   }
 
+  void refreshSyncState(obs_source_t *source) {
+    OpenStreamSyncState sync_state;
+    openstream_camera_sync_state(source, &sync_state);
+    {
+      QSignalBlocker blocker(auto_align_sync_);
+      auto_align_sync_->setChecked(sync_state.auto_align_enabled);
+    }
+    const bool has_source = source != nullptr;
+    sync_manual_offset_->setEnabled(has_source);
+    if (has_source && !sync_manual_offset_->hasFocus()) {
+      QSignalBlocker blocker(sync_manual_offset_);
+      sync_manual_offset_->setValue(static_cast<int>(std::lround(sync_state.manual_offset_ms)));
+    } else if (!has_source) {
+      QSignalBlocker blocker(sync_manual_offset_);
+      sync_manual_offset_->setValue(0);
+    }
+    if (!has_source) {
+      sync_latency_->setText("Measured latency: no source");
+      sync_offset_->setText("Applied offset: 0 ms");
+      return;
+    }
+    if (sync_state.active) {
+      const int measured = static_cast<int>(std::lround(sync_state.measured_latency_ms));
+      const int target = static_cast<int>(std::lround(sync_state.target_latency_ms));
+      sync_latency_->setText(QString("Measured: %1 ms · Target: %2 ms (%3 active)")
+                                 .arg(measured)
+                                 .arg(target)
+                                 .arg(static_cast<qulonglong>(sync_state.active_source_count)));
+    } else {
+      sync_latency_->setText("Measured latency: waiting for active stream");
+    }
+    const int applied = static_cast<int>(std::lround(sync_state.applied_offset_ms));
+    const int auto_ms = static_cast<int>(std::lround(sync_state.auto_offset_ms));
+    const int manual_ms = static_cast<int>(std::lround(sync_state.manual_offset_ms));
+    const auto signed_ms = [](int v) {
+      return (v >= 0 ? QStringLiteral("+") : QString()) + QString::number(v);
+    };
+    sync_offset_->setText(QString("Applied offset: %1 ms (auto %2, manual %3)")
+                              .arg(signed_ms(applied))
+                              .arg(signed_ms(auto_ms))
+                              .arg(signed_ms(manual_ms)));
+  }
+
   void refreshSources() {
     QString selected_uuid;
     if (source_selector_->currentIndex() >= 0) {
@@ -964,6 +1055,10 @@ class OpenStreamDock final : public QWidget {
   QPushButton *torch_off_ = nullptr;
   QLabel *torch_status_ = nullptr;
   QPushButton *identify_ = nullptr;
+  QCheckBox *auto_align_sync_ = nullptr;
+  QSpinBox *sync_manual_offset_ = nullptr;
+  QLabel *sync_latency_ = nullptr;
+  QLabel *sync_offset_ = nullptr;
   QTimer *refresh_ = nullptr;
   std::vector<obs_source_t *> sources_;
 };
