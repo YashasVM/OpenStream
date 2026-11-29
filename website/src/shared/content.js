@@ -11,6 +11,7 @@ export const links = {
   zip: `${assets}/openstream-obs-windows-x64.zip`,
   linux: `${assets}/openstream-obs-linux-x86_64.tar.gz`,
   linuxSha: `${assets}/openstream-obs-linux-x86_64.tar.gz.sha256`,
+  license: `${repo}/blob/main/LICENSE`,
   release,
   repo,
   issues: `${repo}/issues`,
@@ -118,5 +119,5 @@ export const faq = [
   { q: "The picture stutters or freezes.", a: "Try Balanced or Data saver, enable adaptive bitrate, or switch to a stronger Wi-Fi connection or USB tethering." },
   { q: "Can I stream over the internet?", a: "Phone-to-OBS runs over your local network or USB tethering. For direct internet streaming, use IRL Live (Beta) and configure your streaming destination in the Android app." },
   { q: "Is there an iPhone app or a macOS plugin?", a: "The phone app is for Android. The OBS plugin is available for Windows and Linux." },
-  { q: "What does it cost?", a: "OpenStream is free and open source." },
+  { q: "What does it cost?", a: "OpenStream is free and open source under the MIT License." },
 ];

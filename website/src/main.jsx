@@ -119,7 +119,7 @@ function Hero() {
       <div className="hero-top">
         <span className="logo"><img src="/logo.png" alt="" width="34" height="34" />OpenStream</span>
         <span className="hero-tag">Android → OBS Studio · {releaseVersion}</span>
-        <a className="hero-gh" href={links.repo} target="_blank" rel="noreferrer">GitHub ↗</a>
+        <a className="hero-gh" href={links.repo} target="_blank" rel="noreferrer">View source on GitHub</a>
       </div>
 
       <h1 className="hero-title" aria-label="Your phone is now an OBS camera.">
@@ -129,7 +129,7 @@ function Hero() {
           <motion.span className="badge" aria-hidden="true" style={{ rotate: rot }} initial={{ scale: 0 }} animate={{ scale: 1 }} transition={{ duration: 1, delay: 0.9, ease: soft }}>
             <svg viewBox="0 0 120 120" aria-hidden="true">
               <defs><path id="circ" d="M60 60 m-46 0 a46 46 0 1 1 92 0 a46 46 0 1 1 -92 0" /></defs>
-              <text><textPath href="#circ">FREE · OPEN SOURCE · ANDROID · </textPath></text>
+              <text><textPath href="#circ">FREE · OPEN SOURCE · MIT LICENSE · </textPath></text>
             </svg>
             <img src="/logo.png" alt="" width="54" height="54" />
           </motion.span>
@@ -141,7 +141,7 @@ function Hero() {
         <p>Stream multiple Android phones into OBS over Wi-Fi or USB tethering. Get up to 4K30 and ten-bit HLG HDR over USB on compatible phones.</p>
         <div className="hero-btns">
           <a href="#install" className="btn-o">Download <span>↓</span></a>
-          <a href="#how" className="btn-k">How it works</a>
+          <a href={links.license} className="btn-k">MIT License</a>
         </div>
       </motion.div>
 
@@ -357,7 +357,8 @@ function Footer() {
       <div className="foot-row">
         <span>© OpenStream — made by <a href={links.author} target="_blank" rel="noreferrer">yashas</a></span>
         <nav>
-          <a href={links.repo} target="_blank" rel="noreferrer">GitHub</a>
+          <a href={links.repo} target="_blank" rel="noreferrer">Source code</a>
+          <a href={links.license}>MIT License</a>
           <a href={links.release} target="_blank" rel="noreferrer">Releases</a>
           <a href={links.issues} target="_blank" rel="noreferrer">Issues</a>
         </nav>

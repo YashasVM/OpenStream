@@ -209,4 +209,4 @@ OpenStream/
 
 ## License
 
-MIT.
+[MIT License](LICENSE).
