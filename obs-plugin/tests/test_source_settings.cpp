@@ -186,7 +186,8 @@ void test_worker_releases_reservation_on_exit() {
   phone.reservation_token = "source-a-token";
   set_active_phone(&context, phone);
 
-  openstream_worker(&context, "shin:auto", PhoneDiscoveryReceiver::kAutoPhoneId);
+  openstream_worker(&context, "shin:auto", PhoneDiscoveryReceiver::kAutoPhoneId,
+                    kTransportAuto);
 
   const auto wait_result = request.wait_for(std::chrono::seconds(3));
   const std::string captured = wait_result == std::future_status::ready ? request.get() : "";
