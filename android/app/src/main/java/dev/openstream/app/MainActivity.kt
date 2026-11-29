@@ -123,9 +123,12 @@ class MainActivity : Activity() {
     private var screenConsentListenerGen = -1L
     private var screenConsentCallerGen = -1L
     private var screenConsentEncoder: MediaCodecVideoEncoder? = null
+    private val adaptiveLock = Any()
     private var adaptiveController: AdaptiveBitrateController? = null
     private var adaptiveSession = -1L
     private var adaptiveFailed = false
+    @Volatile private var liveBudgetCapBps: Int? = null
+    @Volatile private var verifiedUsbRoute = false
     @Volatile private var adaptationPending = false
     @Volatile private var adaptiveFeedback = ""
     private val adaptationWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -232,6 +235,8 @@ class MainActivity : Activity() {
                     isUsbTransport = highRoute != null || cfg.requiresUsb,
                 )
             },
+            streamHealthProvider = { buildStreamHealthJson() },
+            onBitrateCap = { capBps -> applyLiveBitrateCap(capBps) },
             onReserve = { sourceInstanceId, slotLabel, bitrateMbps ->
                 reserveForSource(sourceInstanceId, slotLabel, bitrateMbps).also { accepted ->
                     if (accepted) {
@@ -811,7 +816,7 @@ class MainActivity : Activity() {
                     val result = runCatching {
                         // Single-flight with caller/listener paths via callerLifecycleLock.
                         synchronized(callerLifecycleLock) {
-                            adaptiveSession = -1L
+                            resetAdaptiveSession()
                             encoder.start()
                             camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
                         }
@@ -1060,7 +1065,7 @@ class MainActivity : Activity() {
                 )
                 synchronized(callerLifecycleLock) {
                     check(callerGeneration == generation) { "SRT caller connection was cancelled" }
-                    adaptiveSession = -1L
+                    resetAdaptiveSession()
                     encoder.start()
                     startAudioIfAllowed()
                     camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
@@ -1118,6 +1123,8 @@ class MainActivity : Activity() {
             streamClient.requiredLocalAddress = null
             streamClient.requiredInterfaceName = null
             streamClient.requiredPeerAddress = null
+            verifiedUsbRoute = peer.isNotBlank() &&
+                UsbStreamRoute(this).verify(peer, currentPort, localAddress).route != null
             return true
         }
         fun reject(reason: String): Boolean {
@@ -1137,6 +1144,7 @@ class MainActivity : Activity() {
         val route = result.route ?: return reject(result.reason)
         if (phoneConnected && highRoute != route) return reject("Stop the current session before changing USB peer")
         pendingHighRoute = route
+        verifiedUsbRoute = true
         highModeError = null
         return true
     }
@@ -1235,7 +1243,7 @@ class MainActivity : Activity() {
                         }
                         synchronized(callerLifecycleLock) {
                             check(isListenerActive(generation) && phoneConnected) { "Session startup cancelled" }
-                            adaptiveSession = -1L
+                            resetAdaptiveSession()
                             encoder.start()
                             startAudioIfAllowed()
                             camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
@@ -1466,6 +1474,11 @@ class MainActivity : Activity() {
         if (streamConfig.requiresUsb) streamClient.disconnect()
         highRoute = null
         pendingHighRoute = null
+        verifiedUsbRoute = false
+        synchronized(adaptiveLock) {
+            liveBudgetCapBps = null
+            adaptiveController?.setExternalCap(null)
+        }
         selectedObsHost = null
         renderDisconnectVisibility()
     }
@@ -1591,6 +1604,114 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun buildStreamHealthJson(): JSONObject {
+        val enabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
+        val configuredMax = activeStreamBitrate
+        val defaultMin = maxOf(250_000, configuredMax / 4)
+        return synchronized(adaptiveLock) {
+            val controller = adaptiveController
+            JSONObject()
+                .put("bitrateBps", controller?.currentBitrate ?: configuredMax)
+                .put("maxBitrateBps", controller?.maxBitrateBps ?: configuredMax)
+                .put("minBitrateBps", controller?.minBitrateBps ?: defaultMin)
+                .put("budgetCapBps", controller?.externalCapBitrate ?: liveBudgetCapBps ?: JSONObject.NULL)
+                .put("adaptiveEnabled", enabled && !adaptiveFailed)
+                .put("congested", controller?.lastCongested ?: false)
+                .put("lossRatio", controller?.lastLossRatio ?: 0.0)
+                .put("retransmitRatio", controller?.lastRetransmitRatio ?: 0.0)
+                .put("rttMs", controller?.lastRttMs ?: 0.0)
+                .put("sendBufferMs", controller?.lastSendBufferMs ?: 0.0)
+                .put("usbVerified", verifiedUsbRoute || highRoute != null)
+        }
+    }
+
+    private fun resetAdaptiveSession() {
+        synchronized(adaptiveLock) {
+            adaptiveSession = -1L
+            adaptiveController = null
+            adaptiveFailed = false
+        }
+    }
+
+    private fun applyLiveBitrateCap(capBps: Int?): CameraControlServer.BitrateCapResult {
+        val enabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
+        if (capBps == null) {
+            val currentBitrate = synchronized(adaptiveLock) {
+                liveBudgetCapBps = null
+                adaptiveController?.setExternalCap(null)
+                adaptiveController?.currentBitrate ?: activeStreamBitrate
+            }
+            return CameraControlServer.BitrateCapResult(
+                accepted = true,
+                appliedBitrateBps = currentBitrate,
+                capBitrateBps = null,
+                adaptiveEnabled = enabled && !adaptiveFailed,
+            )
+        }
+        if (!enabled) {
+            return CameraControlServer.BitrateCapResult(
+                accepted = false,
+                appliedBitrateBps = activeStreamBitrate,
+                capBitrateBps = null,
+                adaptiveEnabled = false,
+                reason = "adaptive bitrate is disabled on this phone",
+            )
+        }
+        val (alreadyFailed, nextBitrate, appliedBitrate, effectiveCap) = synchronized(adaptiveLock) {
+            if (adaptiveFailed) {
+                return@synchronized Quad(true, null, activeStreamBitrate, null)
+            }
+            liveBudgetCapBps = capBps
+            val controller = adaptiveController
+            if (controller != null) {
+                val stepped = controller.setExternalCap(capBps)
+                Quad(false, stepped, controller.currentBitrate, controller.externalCapBitrate)
+            } else {
+                val floor = maxOf(250_000, activeStreamBitrate / 4)
+                val clamped = capBps?.coerceIn(floor, activeStreamBitrate)
+                Quad(false, clamped, clamped ?: activeStreamBitrate, clamped)
+            }
+        }
+        if (alreadyFailed) {
+            return CameraControlServer.BitrateCapResult(
+                accepted = false,
+                appliedBitrateBps = appliedBitrate,
+                capBitrateBps = null,
+                adaptiveEnabled = false,
+                reason = "encoder rejected runtime bitrate updates",
+            )
+        }
+        if (nextBitrate != null) {
+            val encoderAccepted = synchronized(callerLifecycleLock) {
+                if (activeTargetName != null || phoneConnected) {
+                    encoder.setBitrate(nextBitrate)
+                } else {
+                    true
+                }
+            }
+            if (!encoderAccepted) {
+                synchronized(adaptiveLock) { adaptiveFailed = true }
+                return CameraControlServer.BitrateCapResult(
+                    accepted = false,
+                    appliedBitrateBps = activeStreamBitrate,
+                    capBitrateBps = null,
+                    adaptiveEnabled = false,
+                    reason = "encoder rejected runtime bitrate update",
+                )
+            }
+        }
+        return CameraControlServer.BitrateCapResult(
+            accepted = true,
+            appliedBitrateBps = appliedBitrate,
+            capBitrateBps = effectiveCap,
+            adaptiveEnabled = true,
+        )
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
     private fun updateAdaptiveBitrate() {
         if (adaptationPending || adaptationWorker.isShutdown) return
         adaptationPending = true
@@ -1602,26 +1723,46 @@ class MainActivity : Activity() {
                     return@execute
                 }
                 latestSrtTelemetry = sample
-                if (adaptiveSession != sample.sessionGeneration) {
-                    adaptiveSession = sample.sessionGeneration
-                    adaptiveController = AdaptiveBitrateController(activeStreamBitrate)
-                    adaptiveFailed = false
-                }
                 val enabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
                     .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
-                if (!enabled || adaptiveFailed) {
-                    adaptiveFeedback = if (adaptiveFailed) "Encoder rejected adaptive bitrate" else "Fixed bitrate"
-                    return@execute
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                var initialCapBitrate: Int? = null
+                val next: Int? = synchronized(adaptiveLock) {
+                    if (adaptiveSession != sample.sessionGeneration) {
+                        adaptiveSession = sample.sessionGeneration
+                        val controller = AdaptiveBitrateController(activeStreamBitrate)
+                        adaptiveController = controller
+                        adaptiveFailed = false
+                        if (enabled) {
+                            initialCapBitrate = controller.setExternalCap(liveBudgetCapBps)
+                        }
+                    }
+                    if (!enabled || adaptiveFailed) {
+                        adaptiveFeedback = if (adaptiveFailed) "Encoder rejected adaptive bitrate" else "Fixed bitrate"
+                        return@synchronized null
+                    }
+                    val controller = adaptiveController ?: return@synchronized null
+                    controller.update(sample, nowMs) ?: initialCapBitrate
                 }
-                val controller = adaptiveController ?: return@execute
-                val next = controller.update(sample, android.os.SystemClock.elapsedRealtime())
-                if (next != null) synchronized(callerLifecycleLock) {
-                    if (streamClient.isCurrentSessionGeneration(sample.sessionGeneration) && !encoder.setBitrate(next))
-                        adaptiveFailed = true
+                if (!enabled) return@execute
+                if (next != null) {
+                    val rejected = synchronized(callerLifecycleLock) {
+                        streamClient.isCurrentSessionGeneration(sample.sessionGeneration) && !encoder.setBitrate(next)
+                    }
+                    if (rejected) {
+                        synchronized(adaptiveLock) { adaptiveFailed = true }
+                    }
                 }
-                adaptiveFeedback = String.format("%.1f Mbps · RTT %.0f ms · queue %.0f ms%s",
-                    controller.currentBitrate / 1_000_000.0, sample.rttMs, sample.sendBufferMs,
-                    if (adaptiveFailed) " · adaptive unavailable" else " · adaptive")
+                synchronized(adaptiveLock) {
+                    val controller = adaptiveController ?: return@synchronized
+                    val capSuffix = controller.externalCapBitrate?.let { cap ->
+                        String.format(" · cap %.1f", cap / 1_000_000.0)
+                    }.orEmpty()
+                    adaptiveFeedback = String.format("%.1f Mbps · RTT %.0f ms · queue %.0f ms%s%s",
+                        controller.currentBitrate / 1_000_000.0, sample.rttMs, sample.sendBufferMs,
+                        capSuffix,
+                        if (adaptiveFailed) " · adaptive unavailable" else " · adaptive")
+                }
             } finally { adaptationPending = false }
         }
     }

@@ -67,3 +67,9 @@ bool openstream_set_multicam_auto_align(bool enabled);
 bool openstream_get_multicam_auto_align();
 bool openstream_set_camera_sync_manual_offset(obs_source_t *source,
                                               int offset_ms);
+
+bool openstream_wifi_budget_enabled();
+void openstream_set_wifi_budget_enabled(bool enabled);
+int openstream_wifi_budget_total_mbps();
+void openstream_set_wifi_budget_total_mbps(int total_mbps);
+const char *openstream_wifi_budget_summary_json();

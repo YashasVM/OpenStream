@@ -51,4 +51,48 @@ class AdaptiveBitrateControllerTest {
         assertEquals(3_000_000, control.update(blocked, 2000))
     }
 
+    @Test fun externalBudgetCapClampsImmediatelyAndPreventsOvershootOnRecovery() {
+        val control = AdaptiveBitrateController(maxBitrate = 12_000_000, minBitrate = 3_000_000)
+        // Live budget cap steps down immediately without waiting for congestion samples.
+        assertEquals(8_000_000, control.setExternalCap(8_000_000))
+        assertEquals(8_000_000, control.currentBitrate)
+        assertEquals(8_000_000, control.effectiveMaxBitrate)
+
+        // Cap below floor respects the ABR floor.
+        assertEquals(3_000_000, control.setExternalCap(1_000_000))
+        assertEquals(3_000_000, control.currentBitrate)
+        assertEquals(3_000_000, control.effectiveMaxBitrate)
+
+        // Raise cap to 6 Mbps and feed healthy samples: ABR ramps up but never exceeds 6 Mbps.
+        assertNull(control.setExternalCap(6_000_000))
+        control.update(sample(0), 0)
+        for (n in 1..100) {
+            control.update(sample(n), n * 1000L)
+            assertTrue(control.currentBitrate <= 6_000_000)
+        }
+        assertEquals(6_000_000, control.currentBitrate)
+
+        // Clearing external cap allows ABR to recover above 6 Mbps on healthy samples.
+        assertNull(control.setExternalCap(null))
+        assertEquals(12_000_000, control.effectiveMaxBitrate)
+        var recovered = false
+        for (n in 101..120) {
+            val next = control.update(sample(n), n * 1000L)
+            if (next != null && next > 6_000_000) recovered = true
+        }
+        assertTrue(recovered)
+    }
+
+    @Test fun tracksCongestionTelemetryForObsStatusReporting() {
+        val control = AdaptiveBitrateController(12_000_000)
+        assertFalse(control.lastCongested)
+        control.update(sample(0, loss = true), 0)
+        control.update(sample(1, loss = true), 1000)
+        assertTrue(control.lastCongested)
+        assertTrue(control.lastLossRatio >= 0.02)
+        assertEquals(160.0, control.lastSendBufferMs, 0.01)
+
+        control.update(sample(2, loss = false), 2000)
+        assertFalse(control.lastCongested)
+    }
 }
