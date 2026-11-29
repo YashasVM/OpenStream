@@ -133,17 +133,12 @@ main > section, .footer { padding-left: var(--pad); padding-right: var(--pad); }
 .frow:hover .farrow { transform: none; opacity: 1; }
 
 /* ── Quality ── */
-.quality { padding-top: 160px; }
-.qcols { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
-.qcol { display: grid; gap: 6px; align-content: start; padding: 32px 28px; min-height: 420px; border-radius: 28px; background: var(--k2); transition: background-color 0.6s var(--ease), color 0.6s var(--ease), transform 0.6s var(--ease); }
-.qcol.on { background: var(--c); color: var(--k); transform: translateY(-8px); }
-.qn { font-weight: 500; color: var(--dim); }
-.qcol.on .qn { color: rgba(14, 14, 12, 0.6); }
-.qcol strong { margin-top: auto; padding-top: 80px; font: 800 clamp(56px, 7vw, 108px)/0.9 var(--display); letter-spacing: -0.06em; }
-.qfps { font: 700 18px var(--display); color: var(--o); }
-.qrate { margin-top: 18px; font-weight: 600; font-size: 18px; }
-.qnote { color: var(--dim); }
-.qcol.on .qnote { color: rgba(14, 14, 12, 0.65); }
+.quality { padding-top: clamp(48px, 7vw, 96px); }
+.quality-modes { max-width: 820px; margin: 20px 0 12px; }
+.quality-modes > div { display: grid; grid-template-columns: minmax(130px, 1fr) 3fr; gap: 8px 20px; padding: 12px 0; border-top: 1px solid var(--line); }
+.quality-modes dt { font-weight: 700; }
+.quality-modes dd { margin: 0; }
+.quality > p { margin: 0; color: var(--dim); }
 
 /* ── Install (orange block) ── */
 .install { margin-top: 160px; padding-top: 100px; padding-bottom: 100px; background: var(--o); color: var(--k); border-radius: 48px 48px 0 0; }
@@ -223,9 +218,7 @@ main > section, .footer { padding-left: var(--pad); padding-right: var(--pad); }
   .frow { grid-template-columns: 44px 1fr; row-gap: 8px; }
   .frow p { grid-column: 2; }
   .farrow { display: none; }
-  .qcols { grid-template-columns: 1fr; }
-  .qcol { min-height: 0; }
-  .qcol strong { padding-top: 30px; }
+  .quality-modes > div { grid-template-columns: 1fr; }
   .inst-body { grid-template-columns: 1fr; gap: 40px; }
   .moves { grid-template-columns: 1fr 1fr; }
   .move { min-height: 220px; }

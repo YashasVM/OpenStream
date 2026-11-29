@@ -6,7 +6,7 @@ import {
 } from "motion/react";
 import "@fontsource-variable/unbounded";
 import "@fontsource-variable/inter";
-import { releaseVersion, links, specs, pipeline, ports, features, presets, platforms, golive, faq } from "./shared/content.js";
+import { releaseVersion, links, specs, pipeline, ports, features, qualityModes, platforms, golive, faq } from "./shared/content.js";
 import { useSmoothScroll, usePlatform, useCopy, prefersReducedMotion } from "./shared/hooks.js";
 import "./styles.css";
 
@@ -228,21 +228,18 @@ function Features() {
 }
 
 function Quality() {
-  const [sel, setSel] = useState(1);
   return (
-    <section className="quality">
-      <span className="label">(04) Quality modes</span>
-      <div className="qcols">
-        {presets.map((p, i) => (
-          <button key={p.name} className={`qcol${sel === i ? " on" : ""}`} aria-pressed={sel === i} onMouseEnter={() => setSel(i)} onFocus={() => setSel(i)} onClick={() => setSel(i)}>
-            <span className="qn">{p.name}{p.isDefault ? " (default)" : ""}</span>
-            <strong>{p.res}</strong>
-            <span className="qfps">{p.fps} FPS</span>
-            <span className="qrate">{p.rate}</span>
-            <span className="qnote">{p.note}</span>
-          </button>
+    <section className="quality" aria-labelledby="quality-title">
+      <h2 id="quality-title" className="label">Quality modes</h2>
+      <dl className="quality-modes">
+        {qualityModes.map(({ connection, modes }) => (
+          <div key={connection}>
+            <dt>{connection}</dt>
+            <dd>{modes}</dd>
+          </div>
         ))}
-      </div>
+      </dl>
+      <p>4K and HDR require a compatible phone and the current OBS plugin.</p>
     </section>
   );
 }

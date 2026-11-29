@@ -48,13 +48,9 @@ export const features = [
   { key: "irl", title: "IRL Live (Beta)", body: "Stream directly from the Android app to an RTMP, RTMPS, or custom SRT destination. This mode works without an OBS computer." },
 ];
 
-export const presets = [
-  { name: "Data saver", res: "720p", fps: 30, rate: "8 Mbps", note: "For crowded Wi-Fi" },
-  { name: "Balanced", res: "1080p", fps: 30, rate: "12 Mbps", note: "Standard camera and screen sharing profile", isDefault: true },
-  { name: "High", res: "1080p", fps: 60, rate: "25 Mbps", note: "For smooth motion on a compatible phone" },
-  { name: "USB 4K SDR", res: "4K", fps: 30, rate: "35 Mbps", note: "Verified USB tethering" },
-  { name: "USB HLG10 HDR", res: "1080p", fps: 30, rate: "20 Mbps", note: "Verified USB tethering and compatible HDR hardware" },
-  { name: "USB 4K HLG10 HDR", res: "4K", fps: 30, rate: "40 Mbps", note: "Verified USB tethering and compatible HDR hardware" },
+export const qualityModes = [
+  { connection: "Wi-Fi or USB", modes: "720p30 ? 1080p30 (default) ? 1080p60" },
+  { connection: "USB tethering", modes: "4K30 SDR ? 1080p30 or 4K30 in 10-bit HLG HDR" },
 ];
 
 export const platforms = {
