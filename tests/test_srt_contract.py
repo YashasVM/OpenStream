@@ -37,6 +37,7 @@ def test_kotlin_native_methods_match_jni_exports():
         "nativeConnectError",
         "nativeStats",
         "nativeTelemetry",
+        "nativeEncryptionSupported",
     }
     assert native_methods == kotlin_methods
 

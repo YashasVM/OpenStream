@@ -118,6 +118,10 @@ class MainActivity : Activity() {
     @Volatile private var highRoute: UsbStreamRoute.Verified? = null
     private var pendingHighRoute: UsbStreamRoute.Verified? = null
     @Volatile private var highModeError: String? = null
+    @Volatile private var activeSrtPassphrase: String? = null
+    @Volatile private var activeSrtPbkeylen: Int = 32
+    private var pendingSrtPassphrase: String? = null
+    private var pendingSrtPbkeylen: Int = 32
     private var screenConsentPending = false
     private var screenConsentListenerGen = -1L
     private var screenConsentCallerGen = -1L
@@ -200,23 +204,41 @@ class MainActivity : Activity() {
             onReservationCommitted = {
                 var cancelPendingAccept = false
                 synchronized(this) {
-                    if (reservedBy != null && streamConfig.requiresUsb) {
-                        pendingHighRoute?.let { route ->
-                            val routeChanged = highRoute != route
-                            streamClient.requiredLocalAddress = route.localAddress
-                            streamClient.requiredInterfaceName = route.interfaceName
-                            streamClient.requiredPeerAddress = route.targetAddress
-                            highRoute = route
-                            cancelPendingAccept = routeChanged && !phoneConnected && phoneServerRunning
+                    if (reservedBy != null) {
+                        val keyChanged = activeSrtPassphrase != pendingSrtPassphrase ||
+                            activeSrtPbkeylen != pendingSrtPbkeylen
+                        activeSrtPassphrase = pendingSrtPassphrase
+                        activeSrtPbkeylen = pendingSrtPbkeylen
+                        streamClient.sessionPassphrase = activeSrtPassphrase
+                        streamClient.sessionPbkeylen = activeSrtPbkeylen
+                        if (keyChanged && !phoneConnected && phoneServerRunning) {
+                            cancelPendingAccept = true
+                        }
+                        if (streamConfig.requiresUsb) {
+                            pendingHighRoute?.let { route ->
+                                val routeChanged = highRoute != route
+                                streamClient.requiredLocalAddress = route.localAddress
+                                streamClient.requiredInterfaceName = route.interfaceName
+                                streamClient.requiredPeerAddress = route.targetAddress
+                                highRoute = route
+                                if (routeChanged && !phoneConnected && phoneServerRunning) {
+                                    cancelPendingAccept = true
+                                }
+                            }
                         }
                     }
                     pendingHighRoute = null
+                    pendingSrtPassphrase = null
                 }
                 if (cancelPendingAccept) {
                     streamClient.disconnect()
                 }
             },
-            sessionProvider = { ReceiverCapabilities.session(streamConfig) },
+            sessionProvider = {
+                synchronized(this) {
+                    ReceiverCapabilities.session(streamConfig, activeSrtPassphrase, activeSrtPbkeylen)
+                }
+            },
             batteryTemperatureProvider = { readBatteryTemperatureC() },
             onReserve = { sourceInstanceId, slotLabel, bitrateMbps ->
                 reserveForSource(sourceInstanceId, slotLabel, bitrateMbps).also { accepted ->
@@ -616,6 +638,9 @@ class MainActivity : Activity() {
             streamClient.requiredLocalAddress = null
             streamClient.requiredInterfaceName = null
             streamClient.requiredPeerAddress = null
+            activeSrtPassphrase = null
+            pendingSrtPassphrase = null
+            streamClient.sessionPassphrase = null
         }
         phoneAdvertiser = createPhoneAdvertiser()
         encoder = createVideoEncoder(activeStreamBitrate)
@@ -1017,6 +1042,7 @@ class MainActivity : Activity() {
         streamClient.requiredLocalAddress = null
         streamClient.requiredInterfaceName = null
         streamClient.requiredPeerAddress = null
+        streamClient.sessionPassphrase = null
         stopStream(updateStatus = false)
         // Caller mode and listener mode share one native SRT transport. Fully
         // stop the listener before opening a manual caller connection.
@@ -1083,7 +1109,7 @@ class MainActivity : Activity() {
         mainHandler.post { statusDetail.text = reason }
     }
 
-    /** Called on the HTTP worker before a reservation can authorize high-mode media. */
+    /** Called on the HTTP worker before a reservation can authorize media. */
     @Synchronized
     private fun prepareHighMode(
         capabilities: JSONObject?,
@@ -1091,6 +1117,17 @@ class MainActivity : Activity() {
         localAddress: String,
         bitrateMbps: Int?,
     ): Boolean {
+        if (ReceiverCapabilities.supportsSrtEncryption(capabilities) && streamClient.isEncryptionSupported) {
+            pendingSrtPassphrase = if (phoneConnected && activeSrtPassphrase != null) {
+                activeSrtPassphrase
+            } else {
+                ReceiverCapabilities.generateSessionPassphrase()
+            }
+            pendingSrtPbkeylen = ReceiverCapabilities.preferredSrtKeyLength(capabilities)
+        } else {
+            pendingSrtPassphrase = null
+            pendingSrtPbkeylen = 32
+        }
         if (!streamConfig.requiresUsb) {
             streamClient.requiredLocalAddress = null
             streamClient.requiredInterfaceName = null
@@ -1440,7 +1477,11 @@ class MainActivity : Activity() {
     private fun clearReservation() {
         cancelReservationRelease()
         reservationState.clear()
-        if (streamConfig.requiresUsb) streamClient.disconnect()
+        val hadEncryption = activeSrtPassphrase != null
+        activeSrtPassphrase = null
+        pendingSrtPassphrase = null
+        streamClient.sessionPassphrase = null
+        if (streamConfig.requiresUsb || hadEncryption) streamClient.disconnect()
         highRoute = null
         pendingHighRoute = null
         selectedObsHost = null
@@ -1586,14 +1627,22 @@ class MainActivity : Activity() {
                     return@execute
                 }
                 val controller = adaptiveController ?: return@execute
-                val next = controller.update(sample, android.os.SystemClock.elapsedRealtime())
+                val next = controller.update(
+                    sample,
+                    android.os.SystemClock.elapsedRealtime(),
+                    readBatteryTemperatureC(),
+                )
                 if (next != null) synchronized(callerLifecycleLock) {
                     if (streamClient.isCurrentSessionGeneration(sample.sessionGeneration) && !encoder.setBitrate(next))
                         adaptiveFailed = true
                 }
                 adaptiveFeedback = String.format("%.1f Mbps · RTT %.0f ms · queue %.0f ms%s",
                     controller.currentBitrate / 1_000_000.0, sample.rttMs, sample.sendBufferMs,
-                    if (adaptiveFailed) " · adaptive unavailable" else " · adaptive")
+                    when {
+                        adaptiveFailed -> " · adaptive unavailable"
+                        controller.thermallyThrottled -> " · thermal cap"
+                        else -> " · adaptive"
+                    })
             } finally { adaptationPending = false }
         }
     }

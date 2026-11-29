@@ -554,6 +554,23 @@ std::optional<SrtUrl> parseSrtUrl(const std::string &url) {
       if (part.rfind("localaddr=", 0) == 0) {
         parsed.localAddress = part.substr(10);
       }
+      if (part.rfind("passphrase=", 0) == 0) {
+        if (const auto decoded = percentDecode(part.substr(11));
+            decoded && decoded->size() >= 10 && decoded->size() <= 79) {
+          parsed.passphrase = *decoded;
+        }
+      }
+      if (part.rfind("pbkeylen=", 0) == 0) {
+        const std::string value = part.substr(9);
+        int keylen = 0;
+        const auto keylenResult =
+            std::from_chars(value.data(), value.data() + value.size(), keylen);
+        if (keylenResult.ec == std::errc{} &&
+            keylenResult.ptr == value.data() + value.size() &&
+            (keylen == 16 || keylen == 24 || keylen == 32)) {
+          parsed.pbkeylen = keylen;
+        }
+      }
       constexpr const char *latencyKey = "latency=";
       if (part.rfind(latencyKey, 0) == 0) {
         const std::string value = part.substr(std::strlen(latencyKey));
@@ -575,7 +592,36 @@ std::optional<SrtUrl> parseSrtUrl(const std::string &url) {
   return parsed;
 }
 
+std::string redactSrtUrl(const std::string &url) {
+  const auto parsed = parseSrtUrl(url);
+  if (!parsed) {
+    return "srt://[redacted]";
+  }
+  const bool ipv6 = parsed->host.find(':') != std::string::npos;
+  return std::string("srt://") + (ipv6 ? "[" : "") + parsed->host + (ipv6 ? "]" : "") +
+         ":" + parsed->port + (parsed->passphrase ? " (encrypted)" : "");
+}
+
 #if OPENSTREAM_HAVE_LIBSRT
+bool configureSrtEncryption(SRTSOCKET socket, const SrtUrl &url, std::string &error) {
+  if (!url.passphrase) return true;
+  if (url.pbkeylen != 16 && url.pbkeylen != 24 && url.pbkeylen != 32) {
+    error = "CONFIG: Invalid SRT encryption key length";
+    return false;
+  }
+  if (url.passphrase->size() < 10 || url.passphrase->size() > 79) {
+    error = "CONFIG: SRT passphrase must be 10-79 bytes";
+    return false;
+  }
+  if (srt_setsockopt(socket, 0, SRTO_PBKEYLEN, &url.pbkeylen, sizeof url.pbkeylen) != 0 ||
+      srt_setsockopt(socket, 0, SRTO_PASSPHRASE, url.passphrase->data(),
+                     static_cast<int>(url.passphrase->size())) != 0) {
+    error = "CONFIG: SRT passphrase encryption is not supported by this build";
+    return false;
+  }
+  return true;
+}
+
 bool configureIrlSocket(SRTSOCKET socket, const SrtUrl &url, std::string &error) {
   const auto set = [&](SRT_SOCKOPT option, const void *value, int size, const char *name) {
     if (srt_setsockopt(socket, 0, option, value, size) == 0) return true;
@@ -597,11 +643,7 @@ bool configureIrlSocket(SRTSOCKET socket, const SrtUrl &url, std::string &error)
                           static_cast<int>(url.streamId->size()), "stream ID")) return false;
   // The parser already bounds pbkeylen and passphrase length, so a failure here
   // means this libsrt build lacks encryption support (SRT_ENABLE_ENCRYPTION).
-  if (url.passphrase &&
-      (srt_setsockopt(socket, 0, SRTO_PBKEYLEN, &url.pbkeylen, sizeof url.pbkeylen) != 0 ||
-       srt_setsockopt(socket, 0, SRTO_PASSPHRASE, url.passphrase->data(),
-                      static_cast<int>(url.passphrase->size())) != 0)) {
-    error = "CONFIG: SRT passphrase encryption is not supported by this build";
+  if (!configureSrtEncryption(socket, url, error)) {
     return false;
   }
   return true;
@@ -716,6 +758,13 @@ class NativeSender {
     const int latency = parsed->latencyMs;
     srt_setsockopt(socket, 0, SRTO_LATENCY, &latency, sizeof latency);
     srt_setsockopt(socket, 0, SRTO_PEERLATENCY, &latency, sizeof latency);
+    std::string encryptionError;
+    if (!configureSrtEncryption(socket, *parsed, encryptionError)) {
+      setConnectErrorForLifecycle(expectedLifecycleGeneration, encryptionError);
+      logError(encryptionError.c_str());
+      releaseAttemptSocket(socket, attempt);
+      return false;
+    }
     }
 
     if (parsed->localAddress.empty() &&
@@ -779,7 +828,7 @@ class NativeSender {
     if (!ownsAttemptSocket(socket, attempt)) {
       return false;
     }
-    if (!verifyLocalAddress(parsed->localAddress)) {
+    if (!verifyLocalAddress(parsed->localAddress, parsed->localInterface)) {
       logError("SRT did not retain the required wired source address");
       releaseAttemptSocket(socket, attempt);
       return false;
@@ -857,6 +906,13 @@ class NativeSender {
     srt_setsockopt(listenerSocket, 0, SRTO_PEERIDLETIMEO, &peerIdleTimeoutMs, sizeof peerIdleTimeoutMs);
     srt_setsockopt(listenerSocket, 0, SRTO_LATENCY, &latency, sizeof latency);
     srt_setsockopt(listenerSocket, 0, SRTO_PEERLATENCY, &latency, sizeof latency);
+    std::string encryptionError;
+    if (!configureSrtEncryption(listenerSocket, *parsed, encryptionError)) {
+      setConnectErrorForLifecycle(expectedLifecycleGeneration, encryptionError);
+      logError(encryptionError.c_str());
+      closeListenerSocket(listenerSocket);
+      return false;
+    }
     // Keep accept nonblocking. Cancellation is observed through a short epoll
     // wait, and the thread that owns this listener closes it after leaving the
     // wait. Closing it from disconnect() while srt_accept() is blocked can
@@ -955,7 +1011,7 @@ class NativeSender {
       srt_close(acceptedSocket);
       return false;
     }
-    if (!verifySocketLocalAddress(acceptedSocket, parsed->localAddress)) {
+    if (!verifySocketLocalAddress(acceptedSocket, parsed->localAddress, parsed->localInterface)) {
       logError("SRT did not retain the required wired source address");
       srt_close(acceptedSocket);
       return false;
@@ -1009,6 +1065,8 @@ class NativeSender {
     if (!index) return false;
     const int udp = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
     if (udp < 0) return false;
+    const int reuseAddr = 1;
+    setsockopt(udp, SOL_SOCKET, SO_REUSEADDR, &reuseAddr, sizeof(reuseAddr));
     // IP_UNICAST_IF constrains every UDP send to this NIC without CAP_NET_RAW.
     // SRT acquires this exact socket; losing the NIC cannot select Wi-Fi.
     const uint32_t networkIndex = htonl(index);
@@ -1028,9 +1086,14 @@ class NativeSender {
 #endif
   }
 
-  bool verifySocketLocalAddress(SRTSOCKET sock, const std::string &required) {
+  bool verifySocketLocalAddress(SRTSOCKET sock,
+                                const std::string &required,
+                                const std::string &requiredInterface = "") {
 #if OPENSTREAM_HAVE_LIBSRT
     if (required.empty()) return true;
+    if (!requiredInterface.empty() && if_nametoindex(requiredInterface.c_str()) == 0) {
+      return false;
+    }
     sockaddr_in actual{};
     int length = sizeof(actual);
     in_addr expected{};
@@ -1040,16 +1103,19 @@ class NativeSender {
         actual.sin_family == AF_INET && actual.sin_addr.s_addr == expected.s_addr;
 #else
     (void)sock;
+    (void)requiredInterface;
     return required.empty();
 #endif
   }
 
-  bool verifyLocalAddress(const std::string &required) {
+  bool verifyLocalAddress(const std::string &required,
+                          const std::string &requiredInterface = "") {
 #if OPENSTREAM_HAVE_LIBSRT
     if (required.empty()) return true;
     std::lock_guard<std::mutex> lock(socketMutex_);
-    return verifySocketLocalAddress(socket_, required);
+    return verifySocketLocalAddress(socket_, required, requiredInterface);
 #else
+    (void)requiredInterface;
     return required.empty();
 #endif
   }
@@ -1455,9 +1521,19 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeConnect(
       logInfo("Connected IRL SRT MPEG-TS publisher");
       return JNI_TRUE;
     }
-    __android_log_print(ANDROID_LOG_INFO, kTag, "Connected SRT MPEG-TS sender to %s", urlString.c_str());
+    const std::string redacted = redactSrtUrl(urlString);
+    __android_log_print(ANDROID_LOG_INFO, kTag, "Connected SRT MPEG-TS sender to %s", redacted.c_str());
   }
   return published ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_openstream_app_stream_SrtNativeBridge_nativeEncryptionSupported(JNIEnv *, jobject) {
+#if OPENSTREAM_HAVE_LIBSRT && defined(OPENSTREAM_SRT_ENCRYPTION) && OPENSTREAM_SRT_ENCRYPTION
+  return JNI_TRUE;
+#else
+  return JNI_FALSE;
+#endif
 }
 
 // OBS and IRL intentionally share one process-global native session. The app
@@ -1526,7 +1602,8 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeListen(
     }
   }
   if (published) {
-    __android_log_print(ANDROID_LOG_INFO, kTag, "Accepted OBS SRT caller at %s", urlString.c_str());
+    const std::string redacted = redactSrtUrl(urlString);
+    __android_log_print(ANDROID_LOG_INFO, kTag, "Accepted OBS SRT caller at %s", redacted.c_str());
   }
   return published ? JNI_TRUE : JNI_FALSE;
 }

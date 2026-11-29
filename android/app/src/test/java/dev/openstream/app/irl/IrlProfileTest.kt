@@ -53,17 +53,26 @@ class IrlProfileTest {
     }
 
     @Test
-    fun srtRejectsPassphrasesUpFrontWhileTheBundledLibsrtHasNoEncryption() {
-        assertFalse(PublishUrl.SRT_ENCRYPTION_SUPPORTED)
-        listOf("passphrase=long-enough-secret", "passphrase=short", "streamid=live&passphrase=long-enough-secret&pbkeylen=32").forEach { query ->
-            val error = assertThrows(IllegalArgumentException::class.java) { PublishUrl.srt("srt://live.example:9000?$query") }
-            assertEquals(PublishUrl.SRT_PASSPHRASE_UNSUPPORTED, error.message)
-        }
+    fun srtAcceptsPassphrasesByDefaultAndStillSupportsDisabledGuard() {
+        assertTrue(PublishUrl.SRT_ENCRYPTION_SUPPORTED)
+        val encrypted = PublishUrl.srt("srt://live.example:9000?streamid=live&passphrase=long-enough-secret&pbkeylen=32")
+        assertEquals("live", encrypted.streamId)
+        assertEquals("long-enough-secret", encrypted.passphrase)
+        assertEquals(32, encrypted.pbkeylen)
+        assertTrue(encrypted.url.contains("passphrase=long-enough-secret"))
+        assertTrue(encrypted.url.contains("pbkeylen=32"))
+
         val settings = LiveSettings(LivePlatform.CUSTOM_SRT, "srt://live.example:9000?passphrase=long-enough-secret", "")
         val validation = IrlUi.validate(settings)
-        assertFalse(validation.valid)
-        assertEquals(IrlUi.Field.SERVER, validation.field)
-        assertEquals(PublishUrl.SRT_PASSPHRASE_UNSUPPORTED, validation.message)
+        assertTrue(validation.valid)
+
+        // When encryptionSupported is explicitly false, passphrases are rejected up front.
+        listOf("passphrase=long-enough-secret", "passphrase=short", "streamid=live&passphrase=long-enough-secret&pbkeylen=32").forEach { query ->
+            val error = assertThrows(IllegalArgumentException::class.java) {
+                PublishUrl.srt("srt://live.example:9000?$query", encryptionSupported = false)
+            }
+            assertEquals(PublishUrl.SRT_PASSPHRASE_UNSUPPORTED, error.message)
+        }
         // An unencrypted stream id still works.
         assertEquals("live", PublishUrl.srt("srt://live.example:9000?streamid=live").streamId)
     }
