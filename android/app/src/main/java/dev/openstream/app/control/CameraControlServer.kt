@@ -66,6 +66,7 @@ class CameraControlServer(
     private val onReservationCommitted: () -> Unit = {},
     private val sessionProvider: () -> JSONObject = { JSONObject() },
     private val batteryTemperatureProvider: () -> Double? = { null },
+    private val syncTelemetryProvider: () -> JSONObject? = { null },
     private val onRelease: (String) -> Boolean,
     private val onIdentify: (String, String) -> Unit,
     private val onError: ((String) -> Unit)? = null,
@@ -334,6 +335,9 @@ class CameraControlServer(
             .put("cameraControls", cameraControlsJson(camera))
         batteryTemperatureProvider()?.takeIf { it.isFinite() }?.let {
             json.put("batteryTemperatureC", it)
+        }
+        syncTelemetryProvider()?.let {
+            json.put("syncTelemetry", it)
         }
         return json.toString()
     }
@@ -662,6 +666,30 @@ class CameraControlServer(
         private const val MIN_REBIND_TOKEN_CHARS = 32
         private const val MAX_RESERVATION_TOKEN_CHARS = 256
         private const val STOP_TIMEOUT_MS = 1_000L
+
+        internal fun buildSyncTelemetryJson(
+            srtLatencyMs: Int,
+            rttMs: Double?,
+            sendBufferMs: Double?,
+            fps: Int,
+            isUsbTransport: Boolean,
+        ): JSONObject {
+            val safeFps = fps.coerceIn(1, 240)
+            val safeSrtLatencyMs = srtLatencyMs.coerceIn(0, 2_000)
+            val capturePipelineMs = 1000.0 / safeFps
+            val json = JSONObject()
+                .put("srtLatencyMs", safeSrtLatencyMs)
+                .put("capturePipelineMs", capturePipelineMs)
+                .put("fps", safeFps)
+                .put("transport", if (isUsbTransport) "usb" else "wifi")
+            rttMs?.takeIf { it.isFinite() && it >= 0.0 }?.let {
+                json.put("srtRttMs", it.coerceAtMost(2_000.0))
+            }
+            sendBufferMs?.takeIf { it.isFinite() && it >= 0.0 }?.let {
+                json.put("sendBufferMs", it.coerceAtMost(2_000.0))
+            }
+            return json
+        }
 
         internal fun computeRebindProof(
             activeToken: String,

@@ -118,6 +118,7 @@ class MainActivity : Activity() {
     @Volatile private var highRoute: UsbStreamRoute.Verified? = null
     private var pendingHighRoute: UsbStreamRoute.Verified? = null
     @Volatile private var highModeError: String? = null
+    @Volatile private var latestSrtTelemetry: dev.openstream.app.stream.SrtTelemetry? = null
     private var screenConsentPending = false
     private var screenConsentListenerGen = -1L
     private var screenConsentCallerGen = -1L
@@ -218,6 +219,17 @@ class MainActivity : Activity() {
             },
             sessionProvider = { ReceiverCapabilities.session(streamConfig) },
             batteryTemperatureProvider = { readBatteryTemperatureC() },
+            syncTelemetryProvider = {
+                val sample = latestSrtTelemetry
+                val cfg = streamConfig
+                CameraControlServer.buildSyncTelemetryJson(
+                    srtLatencyMs = cfg.latencyMs,
+                    rttMs = sample?.rttMs,
+                    sendBufferMs = sample?.sendBufferMs,
+                    fps = cfg.fps,
+                    isUsbTransport = highRoute != null || cfg.requiresUsb,
+                )
+            },
             onReserve = { sourceInstanceId, slotLabel, bitrateMbps ->
                 reserveForSource(sourceInstanceId, slotLabel, bitrateMbps).also { accepted ->
                     if (accepted) {
@@ -1573,7 +1585,12 @@ class MainActivity : Activity() {
         adaptationPending = true
         adaptationWorker.execute {
             try {
-                val sample = streamClient.telemetry() ?: run { adaptiveFeedback = "SRT telemetry unavailable"; return@execute }
+                val sample = streamClient.telemetry() ?: run {
+                    latestSrtTelemetry = null
+                    adaptiveFeedback = "SRT telemetry unavailable"
+                    return@execute
+                }
+                latestSrtTelemetry = sample
                 if (adaptiveSession != sample.sessionGeneration) {
                     adaptiveSession = sample.sessionGeneration
                     adaptiveController = AdaptiveBitrateController(activeStreamBitrate)
