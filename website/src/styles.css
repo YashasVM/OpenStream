@@ -669,11 +669,101 @@ body.pulling .nav-wrap { transition: none; }
 .fq.open .fq-body p { opacity: 1; transform: none; transition-delay: 0.08s; }
 
 /* Footer */
-.footer { position: relative; margin-top: clamp(100px, 13vw, 160px); padding-top: clamp(60px, 8vw, 90px); border-top: 1px solid var(--line); overflow: hidden; }
-.footer::before { content: ""; position: absolute; inset: auto 0 0; height: 70%; z-index: -1; background: radial-gradient(60% 80% at 50% 100%, #ef5a0026, transparent 70%); pointer-events: none; }
+.footer { position: relative; margin-top: clamp(100px, 13vw, 160px); padding-top: clamp(60px, 8vw, 90px); border-top: 1px solid var(--line); overflow: hidden; isolation: isolate; }
+.footer::before {
+  content: "";
+  position: absolute; inset: auto 0 0; height: 70%; z-index: -2;
+  background: radial-gradient(58% 72% at 50% 100%, #ef5a001c, transparent 72%);
+  pointer-events: none;
+}
+.footer-ambient {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: radial-gradient(520px 240px at var(--fx, 50%) 80%, #ef5a0018 0%, transparent 72%);
+  opacity: var(--fon, 0);
+  transition: opacity 0.5s var(--ease);
+}
 .footer-cta { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 30px; }
 .footer-cta h2 { font: 400 clamp(34px, 5vw, 64px)/1 var(--pixel); letter-spacing: -0.035em; }
-.footer-giant { margin: clamp(48px, 6vw, 80px) 0 0; padding-bottom: clamp(18px, 2.6vw, 34px); font: 400 clamp(38px, 13.5vw, 224px)/1.05 var(--pixel); letter-spacing: -0.05em; text-align: center; white-space: nowrap; color: transparent; -webkit-text-stroke: 1px #f2f1ec24; background: linear-gradient(180deg, #f2f1ec18, transparent 85%); -webkit-background-clip: text; background-clip: text; user-select: none; }
+.footer-giant {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  margin: clamp(48px, 6vw, 80px) 0 0;
+  padding-bottom: clamp(18px, 2.6vw, 34px);
+  font: 400 clamp(38px, 13.5vw, 224px)/1.05 var(--pixel);
+  letter-spacing: -0.05em;
+  white-space: nowrap;
+  user-select: none;
+}
+.fg-ch {
+  position: relative;
+  display: inline-block;
+  color: transparent;
+  -webkit-text-stroke: 1px #f2f1ec24;
+  cursor: default;
+}
+/* Subtle warm-orange letter overlay */
+.fg-ch::after {
+  content: attr(data-ch);
+  position: absolute;
+  inset: 0;
+  color: #ef5a000c;
+  -webkit-text-stroke: 1px #ff8a3db8;
+  text-shadow: 0 0 16px #ef5a0055;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s var(--ease);
+}
+
+.fg-0::after { animation: fg-flicker-a 7.8s linear infinite; }
+.fg-2::after { animation: fg-flicker-b 9.4s linear 1.2s infinite; }
+.fg-4::after { animation: fg-flicker-c 6.9s linear 0.5s infinite; }
+.fg-6::after { animation: fg-flicker-a 8.8s linear 2.9s infinite; }
+.fg-8::after { animation: fg-flicker-b 8.1s linear 2.1s infinite; }
+.fg-9::after { animation: fg-flicker-c 10.2s linear 3.8s infinite; }
+
+/* Hover overrides flicker and subtly illuminates the letter + neighbors */
+.fg-ch:hover::after,
+.fg-ch.is-lit::after {
+  animation: none;
+  opacity: 0.92;
+}
+.fg-ch:hover + .fg-ch::after,
+.fg-ch.is-lit + .fg-ch::after,
+.fg-ch:has(+ .fg-ch:hover)::after,
+.fg-ch:has(+ .fg-ch.is-lit)::after {
+  animation: none;
+  opacity: 0.24;
+}
+
+@keyframes fg-flicker-a {
+  0%, 38%, 45%, 100% { opacity: 0; }
+  39% { opacity: 0.92; }
+  40.2% { opacity: 0.1; }
+  41.5% { opacity: 1; }
+  43% { opacity: 0.25; }
+  44% { opacity: 0.78; }
+}
+
+@keyframes fg-flicker-b {
+  0%, 60%, 68%, 100% { opacity: 0; }
+  61.5% { opacity: 0.88; }
+  63% { opacity: 0.08; }
+  64.5% { opacity: 0.96; }
+  66.5% { opacity: 0.35; }
+}
+
+@keyframes fg-flicker-c {
+  0%, 18%, 25%, 76%, 81%, 100% { opacity: 0; }
+  19.5% { opacity: 0.95; }
+  21% { opacity: 0.12; }
+  22.5% { opacity: 0.82; }
+  77.5% { opacity: 0.9; }
+  79% { opacity: 0.2; }
+}
 .footer-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; padding: 22px 0 30px; border-top: 1px solid var(--line); font: 13px var(--mono); color: var(--mute); }
 .footer-by { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .footer-by a { color: var(--ink); border-bottom: 1px solid #ff8a3d77; transition: color 0.2s; }

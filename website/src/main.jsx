@@ -889,8 +889,28 @@ function Faq() {
 /* ───────── Footer ───────── */
 
 function Footer() {
+  const footerRef = useRef(null);
+  const [litIdx, setLitIdx] = useState(null);
+
+  const onEnterLetter = (e, idx) => {
+    setLitIdx(idx);
+    const foot = footerRef.current;
+    if (!foot) return;
+    const fr = foot.getBoundingClientRect();
+    const lr = e.currentTarget.getBoundingClientRect();
+    const xPct = (((lr.left + lr.width / 2 - fr.left) / fr.width) * 100).toFixed(1);
+    foot.style.setProperty("--fx", `${xPct}%`);
+    foot.style.setProperty("--fon", "1");
+  };
+
+  const onLeaveWord = () => {
+    setLitIdx(null);
+    footerRef.current?.style.setProperty("--fon", "0");
+  };
+
   return (
-    <footer className="footer">
+    <footer className="footer" ref={footerRef}>
+      <div className="footer-ambient" aria-hidden="true" />
       <div className="container">
         <div className="footer-cta" data-reveal>
           <h2>
@@ -903,7 +923,18 @@ function Footer() {
           </div>
         </div>
 
-        <div className="footer-giant" aria-hidden="true">openstream</div>
+        <div className="footer-giant" aria-hidden="true" onMouseLeave={onLeaveWord}>
+          {"openstream".split("").map((ch, i) => (
+            <span
+              key={i}
+              data-ch={ch}
+              className={`fg-ch fg-${i}${litIdx === i ? " is-lit" : ""}`}
+              onMouseEnter={(e) => onEnterLetter(e, i)}
+            >
+              {ch}
+            </span>
+          ))}
+        </div>
 
         <div className="footer-row">
           <span className="footer-by">
