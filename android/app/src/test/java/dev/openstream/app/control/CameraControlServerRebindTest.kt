@@ -6,8 +6,45 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class CameraControlServerRebindTest {
+    @Test
+    fun retriesWhenAnotherProcessHoldsTheControlPort() {
+        ServerSocket(0).use { blocker ->
+            val bindFailed = CountDownLatch(1)
+            val server = CameraControlServer(
+                port = blocker.localPort,
+                cameraProvider = { error("camera not needed for bind test") },
+                lensListProvider = { emptyList() },
+                currentLensProvider = { CameraLens.Back },
+                onSwitchLens = {},
+                onToggleTorch = {},
+                reservationProvider = { null },
+                onReserve = { _, _, _ -> false },
+                onRelease = { false },
+                onIdentify = { _, _ -> },
+                onError = { bindFailed.countDown() },
+            )
+            try {
+                server.start()
+                assertTrue(bindFailed.await(3, TimeUnit.SECONDS))
+                assertFalse(server.isListening)
+                blocker.close()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!server.isListening && System.nanoTime() < deadline) {
+                    Thread.sleep(25)
+                }
+                assertTrue(server.isListening)
+            } finally {
+                server.stop()
+            }
+            assertFalse(server.isListening)
+        }
+    }
+
     @Test
     fun rebindsControllerPeerAcrossUsbToWifiSwitchOnlyWithDestinationBoundProof() {
         var currentReservation: String? = null

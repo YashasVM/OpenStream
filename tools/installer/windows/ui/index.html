@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenStream OBS Plugin</title>
+  <style>
+    @font-face {
+      font-family: "Geist Pixel";
+      src: url("/fonts/geist-pixel.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: block;
+    }
+    @font-face {
+      font-family: "Geist Variable";
+      src: url("/fonts/geist.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: block;
+    }
+    @font-face {
+      font-family: "Geist Mono Variable";
+      src: url("/fonts/geist-mono.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: block;
+    }
+
+    :root {
+      --bg: #0b0b0c;
+      --ink: #f2f1ec;
+      --ink-2: #d6d3cc;
+      --mute: #9e9991;
+      --faint: #757068;
+      --line: #f2f1ec14;
+      --line-2: #f2f1ec24;
+      --accent: #ef5a00;
+      --accent-2: #ff8a3d;
+      --ok: #46c97d;
+      --warn: #f2b34b;
+      --err: #ff6464;
+      --sans: "Geist Variable", "Segoe UI", system-ui, sans-serif;
+      --mono: "Geist Mono Variable", "Cascadia Mono", Consolas, monospace;
+      --pixel: "Geist Pixel", "Geist Mono Variable", monospace;
+      --ease: cubic-bezier(0.16, 1, 0.3, 1);
+      color-scheme: dark;
+    }
+
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font: 400 13.5px/1.5 var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    input {
+      user-select: text;
+      -webkit-user-select: text;
+      font: inherit;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      background: none;
+      border: 0;
+      padding: 0;
+      cursor: pointer;
+    }
+
+    button:disabled {
+      opacity: 0.38;
+      cursor: not-allowed;
+    }
+
+    .shell {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      border: 1px solid #f2f1ec18;
+      background: var(--bg);
+      overflow: hidden;
+    }
+
+    /* Subtle ribbed amber glow at the top */
+    .glass {
+      position: absolute;
+      inset: 0 0 auto;
+      height: 150px;
+      overflow: hidden;
+      pointer-events: none;
+      z-index: 0;
+    }
+    .glass-glow {
+      position: absolute;
+      inset: -20%;
+      background:
+        radial-gradient(50% 70% at 50% 0%, #ff8a3d 0%, transparent 72%),
+        radial-gradient(40% 60% at 15% 5%, #ef5a00 0%, transparent 72%),
+        linear-gradient(180deg, #6e260a 0%, var(--bg) 85%);
+      opacity: 0.42;
+    }
+    .glass-ribs {
+      position: absolute;
+      inset: 0;
+      background: repeating-linear-gradient(
+        90deg,
+        #00000050 0,
+        #00000010 5px,
+        #ffffff0d 12px,
+        #ffffff16 16px,
+        #00000010 22px,
+        #00000058 28px
+      );
+    }
+    .glass-fade {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(180deg, #0b0b0c22 0%, #0b0b0c99 48%, var(--bg) 95%);
+    }
+
+    /* Minimal titlebar */
+    .titlebar {
+      position: relative;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 44px;
+      padding: 0 10px 0 22px;
+      cursor: grab;
+    }
+    .titlebar:active { cursor: grabbing; }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      pointer-events: none;
+    }
+    .tally {
+      width: 7px;
+      height: 7px;
+      border-radius: 2px;
+      background: var(--accent);
+      box-shadow: 0 0 0 3px #ef5a0033;
+      animation: tally 2.4s ease-in-out infinite;
+    }
+    .tally.ok {
+      background: var(--ok);
+      box-shadow: 0 0 0 3px #46c97d33;
+      animation: none;
+    }
+    @keyframes tally {
+      0%, 100% { box-shadow: 0 0 0 3px #ef5a0033; }
+      50% { box-shadow: 0 0 0 5px #ef5a0014, 0 0 12px #ef5a0066; }
+    }
+    .brand-name {
+      font: 400 16px/1 var(--pixel);
+      letter-spacing: -0.01em;
+    }
+    .brand-ver {
+      color: var(--faint);
+      font: 400 11px/1 var(--mono);
+    }
+
+    .win-controls {
+      display: flex;
+      gap: 4px;
+    }
+    .win-btn {
+      display: inline-grid;
+      place-items: center;
+      width: 28px;
+      height: 26px;
+      border-radius: 6px;
+      color: var(--faint);
+      transition: background 0.16s, color 0.16s;
+    }
+    .win-btn:hover {
+      background: #f2f1ec12;
+      color: var(--ink);
+    }
+    .win-btn.close:hover {
+      background: #ef5a0029;
+      color: #fff;
+    }
+
+    /* Main */
+    .main {
+      position: relative;
+      z-index: 2;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      padding: 18px 22px 22px;
+    }
+
+    .view {
+      display: none;
+      flex-direction: column;
+      flex: 1;
+      animation: rise 0.28s var(--ease) both;
+    }
+    .view.active { display: flex; }
+
+    @keyframes rise {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: none; }
+    }
+
+    h1 {
+      margin: 0;
+      font: 400 32px/1.05 var(--pixel);
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+    .dot { color: var(--accent); }
+    .dot.ok { color: var(--ok); }
+
+    .sub {
+      margin: 8px 0 0;
+      color: var(--mute);
+      font-size: 13px;
+    }
+
+    /* Compact path input */
+    .field {
+      margin-top: 24px;
+    }
+    .field-row {
+      display: flex;
+      gap: 8px;
+    }
+    .input-wrap {
+      position: relative;
+      flex: 1;
+      display: flex;
+      align-items: center;
+    }
+    .status-dot {
+      position: absolute;
+      left: 12px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--faint);
+      pointer-events: none;
+    }
+    .status-dot.ok { background: var(--ok); box-shadow: 0 0 0 3px #46c97d22; }
+    .status-dot.warn { background: var(--warn); box-shadow: 0 0 0 3px #f2b34b22; }
+
+    .path-input {
+      width: 100%;
+      height: 38px;
+      padding: 0 12px 0 28px;
+      border: 1px solid var(--line-2);
+      border-radius: 9px;
+      background: #101012;
+      color: var(--ink);
+      font: 400 12px/1 var(--mono);
+      outline: none;
+      transition: border-color 0.18s;
+    }
+    .path-input:focus {
+      border-color: #ef5a0099;
+    }
+
+    .hint {
+      margin-top: 8px;
+      min-height: 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font: 400 11.5px/1.3 var(--mono);
+      color: var(--faint);
+    }
+    .hint.warn { color: var(--warn); }
+    .hint.err { color: var(--err); }
+
+    .inline-link {
+      color: var(--accent-2);
+      font: 500 11.5px/1 var(--mono);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+    .inline-link:hover { color: var(--ink); }
+
+    /* Progress bar */
+    .progress {
+      position: relative;
+      height: 3px;
+      margin-top: 28px;
+      border-radius: 3px;
+      background: #f2f1ec14;
+      overflow: hidden;
+    }
+    .progress::after {
+      content: "";
+      position: absolute;
+      inset: 0 auto 0 0;
+      width: 40%;
+      background: linear-gradient(90deg, transparent, var(--accent-2), var(--accent), transparent);
+      animation: flow 1.1s linear infinite;
+    }
+    @keyframes flow {
+      from { transform: translateX(-120%); }
+      to { transform: translateX(300%); }
+    }
+
+    /* Footer */
+    .footer {
+      margin-top: auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      margin-left: auto;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      height: 36px;
+      padding: 0 16px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      font: 500 13px/1 var(--sans);
+      transition: transform 0.22s var(--ease), background 0.18s, border-color 0.18s, color 0.18s, box-shadow 0.22s;
+    }
+    .btn:active:not(:disabled) { transform: scale(0.97); }
+    .btn-accent {
+      background: linear-gradient(180deg, #ff6a14, #e55200);
+      color: #fff;
+      border-color: #ff914d55;
+      box-shadow: 0 8px 22px -10px #ef5a00aa, inset 0 1px 0 #ffffff33;
+    }
+    .btn-accent:hover:not(:disabled) {
+      background: linear-gradient(180deg, #ff7828, #ef5a00);
+      box-shadow: 0 10px 26px -10px #ef5a00dd, inset 0 1px 0 #ffffff44;
+    }
+    .btn-ghost {
+      border-color: var(--line-2);
+      background: #f2f1ec08;
+      color: var(--ink-2);
+    }
+    .btn-ghost:hover:not(:disabled) {
+      border-color: #f2f1ec44;
+      background: #f2f1ec12;
+      color: var(--ink);
+    }
+    .btn-text {
+      height: 36px;
+      padding: 0 4px;
+      color: var(--faint);
+      font: 400 12.5px/1 var(--sans);
+    }
+    .btn-text:hover { color: var(--ink-2); }
+    .foot-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .byline {
+      color: var(--faint);
+      font: 400 11.5px/1 var(--mono);
+    }
+    .byline button {
+      color: var(--ink-2);
+      border-bottom: 1px solid #ff8a3d77;
+      padding-bottom: 1px;
+      transition: color 0.18s;
+    }
+    .byline button:hover { color: var(--accent-2); }
+    .btn-danger {
+      border-color: #ff646444;
+      background: #ff646418;
+      color: #ff9c9c;
+    }
+    .btn-danger:hover:not(:disabled) {
+      border-color: #ff646488;
+      background: #ff64642a;
+      color: #fff;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="glass" aria-hidden="true">
+      <div class="glass-glow"></div>
+      <div class="glass-ribs"></div>
+      <div class="glass-fade"></div>
+    </div>
+
+    <header class="titlebar" id="titlebar">
+      <div class="brand">
+        <i class="tally" id="topTally"></i>
+        <span class="brand-name">openstream</span>
+        <span class="brand-ver" id="verText">v1.0.2</span>
+      </div>
+      <div class="win-controls">
+        <button class="win-btn" id="btnMin" title="Minimize" aria-label="Minimize">
+          <svg width="10" height="10" viewBox="0 0 12 12"><rect x="1.5" y="5.5" width="9" height="1.2" rx="0.6" fill="currentColor"/></svg>
+        </button>
+        <button class="win-btn close" id="btnClose" title="Close" aria-label="Close">
+          <svg width="10" height="10" viewBox="0 0 12 12"><path d="M2.2 2.2l7.6 7.6M9.8 2.2L2.2 9.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="main">
+      <!-- SETUP -->
+      <section class="view active" id="viewSetup">
+        <h1 id="setupTitle">OBS Plugin<span class="dot">.</span></h1>
+        <p class="sub" id="setupSub">Install OpenStream Camera &amp; Qt6 dock into OBS Studio.</p>
+
+        <div class="field">
+          <div class="field-row">
+            <div class="input-wrap">
+              <i class="status-dot ok" id="statusDot"></i>
+              <input class="path-input" id="obsPath" type="text" spellcheck="false" value="C:\Program Files\obs-studio" />
+            </div>
+            <button class="btn btn-ghost" id="btnBrowse">Browse</button>
+          </div>
+          <div class="hint" id="hintRow">
+            <span id="hintText">OBS Studio detected</span>
+            <button class="inline-link" id="btnCloseObs" style="display:none;">Close OBS</button>
+          </div>
+        </div>
+
+        <footer class="footer">
+          <div class="foot-left">
+            <span class="byline">made by <button type="button" class="author-link">yashas</button></span>
+            <button class="btn-text" id="btnUninstall" style="display:none;">Uninstall</button>
+          </div>
+          <div class="actions">
+            <button class="btn btn-accent" id="btnInstall">Install</button>
+          </div>
+        </footer>
+      </section>
+
+      <!-- WORKING -->
+      <section class="view" id="viewWorking">
+        <h1 id="workTitle">Installing<span class="dot">.</span></h1>
+        <p class="sub" id="workSub">Copying plugin files into OBS Studio&hellip;</p>
+        <div class="progress"></div>
+      </section>
+
+      <!-- DONE -->
+      <section class="view" id="viewDone">
+        <h1 id="doneTitle">Installed<span class="dot ok">.</span></h1>
+        <p class="sub" id="doneSub">Open OBS and add an OpenStream Camera source.</p>
+
+        <footer class="footer">
+          <span class="byline">made by <button type="button" class="author-link">yashas</button></span>
+          <div class="actions">
+            <button class="btn btn-ghost" id="btnDoneClose">Close</button>
+            <button class="btn btn-accent" id="btnLaunchObs">Launch OBS</button>
+          </div>
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      const pending = new Map();
+      let seq = 0;
+
+      window.__osResolve = function (id, payload) {
+        const resolver = pending.get(id);
+        if (resolver) {
+          pending.delete(id);
+          resolver(payload);
+        }
+      };
+
+      function post(cmd, extra) {
+        const msg = Object.assign({ cmd }, extra || {});
+        if (window.ipc && typeof window.ipc.postMessage === "function") {
+          window.ipc.postMessage(JSON.stringify(msg));
+        }
+      }
+
+      function invoke(cmd, extra) {
+        if (!window.ipc || typeof window.ipc.postMessage !== "function") {
+          return Promise.resolve({
+            version: "1.4.0",
+            dllSizeKb: 330,
+            obsDir: "C:\\Program Files\\obs-studio",
+            obsValid: true,
+            obsRunning: false,
+            alreadyInstalled: false,
+            staleCount: 0,
+            needsElevation: true,
+            isElevated: false,
+            mode: "install",
+            ok: true,
+            message: "Installed"
+          });
+        }
+        return new Promise((resolve) => {
+          const id = "req_" + (++seq);
+          pending.set(id, resolve);
+          post(cmd, Object.assign({ id }, extra || {}));
+        });
+      }
+
+      window.addEventListener("contextmenu", (e) => e.preventDefault());
+
+      document.getElementById("titlebar").addEventListener("mousedown", (e) => {
+        if (e.button !== 0 || e.target.closest("button")) return;
+        post("drag");
+      });
+      document.getElementById("btnMin").addEventListener("click", () => post("minimize"));
+      document.getElementById("btnClose").addEventListener("click", () => post("close"));
+      document.getElementById("btnDoneClose").addEventListener("click", () => post("close"));
+
+      let env = null;
+      let dirTimer = null;
+
+      function showView(id) {
+        for (const el of document.querySelectorAll(".view")) {
+          el.classList.toggle("active", el.id === id);
+        }
+      }
+
+      function setHint(text, kind, showCloseObs) {
+        const row = document.getElementById("hintRow");
+        row.className = "hint" + (kind ? " " + kind : "");
+        document.getElementById("hintText").textContent = text;
+        document.getElementById("btnCloseObs").style.display = showCloseObs ? "inline" : "none";
+      }
+
+      function renderEnv(data) {
+        env = data;
+        document.getElementById("verText").textContent = "v" + (data.version || "1.0.2");
+
+        const input = document.getElementById("obsPath");
+        if (document.activeElement !== input) {
+          input.value = data.obsDir || "";
+        }
+
+        const dot = document.getElementById("statusDot");
+        dot.className = "status-dot " + (data.obsValid ? "ok" : "warn");
+
+        if (data.obsRunning) {
+          setHint("OBS Studio is running. Close it first.", "warn", true);
+        } else if (!data.obsValid) {
+          setHint("OBS Studio not found in this folder.", "warn", false);
+        } else if (data.alreadyInstalled) {
+          setHint("Existing install found \u00b7 ready to update.", "", false);
+        } else {
+          setHint("OBS Studio detected.", "", false);
+        }
+
+        const btnInstall = document.getElementById("btnInstall");
+        const btnUninstall = document.getElementById("btnUninstall");
+
+        if (data.mode === "uninstall") {
+          document.getElementById("setupTitle").innerHTML = 'Remove Plugin<span class="dot">.</span>';
+          document.getElementById("setupSub").textContent = "Remove OpenStream OBS Plugin from OBS Studio.";
+          btnInstall.className = "btn btn-danger";
+          btnInstall.textContent = "Uninstall";
+          btnUninstall.style.display = "none";
+          btnInstall.disabled = !!data.obsRunning || !data.obsDir;
+        } else {
+          btnInstall.className = "btn btn-accent";
+          btnInstall.textContent = data.alreadyInstalled ? "Update" : "Install";
+          btnUninstall.style.display = data.alreadyInstalled ? "inline-flex" : "none";
+          btnInstall.disabled = !!data.obsRunning || !data.obsValid;
+        }
+      }
+
+      document.getElementById("obsPath").addEventListener("input", (e) => {
+        clearTimeout(dirTimer);
+        const val = e.target.value;
+        dirTimer = setTimeout(async () => {
+          renderEnv(await invoke("check_dir", { dir: val }));
+        }, 180);
+      });
+
+      document.getElementById("btnBrowse").addEventListener("click", async () => {
+        renderEnv(await invoke("browse", { dir: document.getElementById("obsPath").value }));
+      });
+
+      document.getElementById("btnCloseObs").addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.textContent = "Closing...";
+        const data = await invoke("close_obs", { dir: document.getElementById("obsPath").value });
+        btn.textContent = "Close OBS";
+        renderEnv(data);
+      });
+
+      async function runAction(action) {
+        const dir = document.getElementById("obsPath").value;
+        const isUninstall = action === "uninstall";
+
+        document.getElementById("workTitle").innerHTML =
+          (isUninstall ? "Removing" : "Installing") + '<span class="dot">.</span>';
+        document.getElementById("workSub").textContent = isUninstall
+          ? "Removing plugin files\u2026"
+          : "Installing openstream-obs.dll\u2026";
+        showView("viewWorking");
+
+        const res = await invoke(action, { dir });
+        if (!res || !res.ok) {
+          showView("viewSetup");
+          renderEnv(await invoke("check_dir", { dir }));
+          setHint((res && res.message) || "Operation failed.", "err", false);
+          return;
+        }
+
+        document.getElementById("topTally").classList.add("ok");
+        if (isUninstall) {
+          document.getElementById("doneTitle").innerHTML = 'Removed<span class="dot ok">.</span>';
+          document.getElementById("doneSub").textContent = "OpenStream OBS Plugin has been removed.";
+          document.getElementById("btnLaunchObs").style.display = "none";
+        } else {
+          document.getElementById("doneTitle").innerHTML = 'Installed<span class="dot ok">.</span>';
+          document.getElementById("doneSub").textContent = "Open OBS and add an OpenStream Camera source.";
+          document.getElementById("btnLaunchObs").style.display = "inline-flex";
+        }
+        showView("viewDone");
+      }
+
+      document.getElementById("btnInstall").addEventListener("click", () => {
+        runAction(env && env.mode === "uninstall" ? "uninstall" : "install");
+      });
+      document.getElementById("btnUninstall").addEventListener("click", () => {
+        runAction("uninstall");
+      });
+      document.getElementById("btnLaunchObs").addEventListener("click", () => {
+        post("launch_obs", { dir: document.getElementById("obsPath").value });
+      });
+      for (const el of document.querySelectorAll(".author-link")) {
+        el.addEventListener("click", () => post("open_author"));
+      }
+
+      invoke("init").then(renderEnv);
+    })();
+  </script>
+</body>
+</html>

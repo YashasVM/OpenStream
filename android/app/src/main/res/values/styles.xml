@@ -1,5 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <style name="SettingsSection">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginTop">12dp</item>
+        <item name="android:layout_marginBottom">8dp</item>
+        <item name="android:accessibilityHeading">true</item>
+        <item name="android:textColor">@color/os_text_primary</item>
+        <item name="android:textSize">18sp</item>
+    </style>
     <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:colorPrimary">@color/os_black</item>
         <item name="android:colorPrimaryDark">@color/os_black</item>
@@ -10,6 +19,13 @@
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowTranslucentStatus">true</item>
         <item name="android:windowTranslucentNavigation">true</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:alertDialogTheme">@style/OpenStreamAlertDialog</item>
+    </style>
+
+    <style name="OpenStreamAlertDialog" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/bg_dialog</item>
+        <item name="android:colorAccent">@color/os_accent</item>
         <item name="android:fontFamily">sans-serif-medium</item>
     </style>
 

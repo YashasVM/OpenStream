@@ -28,6 +28,9 @@ class ScreenCaptureContract(unittest.TestCase):
         self.assertIn("capture?.stop()", service)
         self.assertIn("return START_NOT_STICKY", service)
         self.assertIn("override fun onStop()", service)
+        self.assertIn("checkNotNull(capture.createVirtualDisplay(", service)
+        self.assertIn("catch (error: SecurityException)", service)
+        self.assertIn("startForeground(101, notification, baseType)", service)
 
 
 if __name__ == "__main__":

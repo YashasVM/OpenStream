@@ -29,3 +29,13 @@ def test_consent_is_explicit_and_audio_limit_is_visible():
     assert "playback audio is not captured" in SOURCE
     assert 'requestCode == 402' in SOURCE
     assert 'resultCode == RESULT_OK && data != null && activeTargetName != null' in SOURCE
+
+
+def test_screen_capture_recreates_encoder_surface_with_repeat_keepalive():
+    consent = body('if (requestCode == 402)', 'if (requestCode == SETTINGS_REQUEST_CODE')
+    assert consent.index('camera.stop()') < consent.index('encoder.stop()')
+    assert consent.index('encoder.stop()') < consent.index('encoder.start(repeatPreviousFrameAfterUs = SCREEN_FRAME_REPEAT_US)')
+    assert consent.index('encoder.inputSurface()') < consent.index('screenCapture.start(')
+    encoder_src = (Path(__file__).resolve().parents[1] /
+                   'android/app/src/main/java/dev/openstream/app/encoder/MediaCodecVideoEncoder.kt').read_text()
+    assert 'MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER' in encoder_src

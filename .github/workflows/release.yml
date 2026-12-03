@@ -230,22 +230,17 @@ jobs:
           if (!(Test-Path "$env:RUNNER_TEMP\openstream-zip\openstream-obs.dll")) { throw 'ZIP plugin DLL missing' }
           & tools\installer\Test-OpenStreamPackage.ps1 -ZipPath "$PWD\artifacts\openstream-obs-windows-x64.zip"
 
-      - name: Install Inno Setup
-        shell: powershell
-        run: choco install innosetup -y --no-progress
-
       - name: Build plugin installer
         shell: powershell
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           $env:OPENSTREAM_VERSION = $env:RELEASE_TAG -replace '^v', ''
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          & $iscc "tools\installer\openstream-obs-plugin.iss" `
-            "/DPluginDll=$PWD\obs-plugin\build\openstream-obs.dll" `
-            "/DOutputDir=$PWD\artifacts" `
-            "/DOutputBaseFilename=openstream-obs-plugin-installer-windows-x64" `
-            "/DOpenStreamVersion=$env:OPENSTREAM_VERSION"
+          & tools\installer\Build-OpenStreamInstaller.ps1 `
+            -PluginDll "$PWD\obs-plugin\build\openstream-obs.dll" `
+            -OutputDir "$PWD\artifacts" `
+            -OutputBaseFilename "openstream-obs-plugin-installer-windows-x64" `
+            -OpenStreamVersion $env:OPENSTREAM_VERSION
 
       - name: Smoke-test executable installer migration
         shell: powershell

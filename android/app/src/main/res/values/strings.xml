@@ -35,8 +35,6 @@
     <string name="section_obs_slots">OBS</string>
 
     <!-- Hints -->
-    <string name="hint_obs_host">OBS PC IP address</string>
-    <string name="hint_obs_port">Port (9100)</string>
     <string name="hint_latency">Latency (120)</string>
     <string name="hint_listening_port">Listening port</string>
 
@@ -48,16 +46,16 @@
 
     <!-- Settings labels -->
     <string name="settings_title">Settings</string>
-    <string name="settings_obs_host">OBS HOST</string>
-    <string name="settings_obs_port">OBS PORT</string>
     <string name="settings_latency">LATENCY (ms)</string>
     <string name="settings_listening_port">LISTENING PORT</string>
     <string name="screen_off_overlay_description">Screen dimmed. Tap to restore controls.</string>
-    <string name="settings_save_connect">Save &amp; Connect</string>
     <string name="settings_save">Save Settings</string>
 
     <!-- IRL Live (Beta): phone streams straight to a platform, no PC. -->
     <string name="irl_entry">IRL Live · Beta</string>
+    <string name="torch_turn_on">Turn on torch</string>
+    <string name="torch_turn_off">Turn off torch</string>
+    <string name="preview_paused_usb">Phone preview paused in this USB mode.\nVideo is streaming to OBS.</string>
     <string name="irl_entry_description">Open IRL Live (Beta): stream directly to Twitch, YouTube, Kick, Facebook or a custom server</string>
     <string name="irl_title">IRL Live</string>
     <string name="irl_beta">BETA</string>
@@ -89,4 +87,7 @@
     <string name="irl_profile_unavailable">Could not save or load this platform\'s settings. Try again.</string>
     <string name="irl_service_unavailable">IRL streaming is not available in this build.</string>
     <string name="irl_continues_in_notification">Still live. Control the stream from the notification.</string>
+    <string name="usb_tethering_title">Turn on USB tethering</string>
+    <string name="usb_tethering_message">Connect your phone to the OBS computer with a USB data cable, turn on USB tethering in Android Settings, then return here and tap Save.</string>
+    <string name="usb_tethering_open_settings">Open Android Settings</string>
 </resources>

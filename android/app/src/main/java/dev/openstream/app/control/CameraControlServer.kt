@@ -86,6 +86,26 @@ class CameraControlServer(
     @Volatile private var activeReservationSlotLabel: String? = null
     @Volatile private var activeReservationBitrateMbps: Int? = null
 
+    val isListening: Boolean
+        get() = running.get() && serverSocket?.isClosed == false
+
+    private fun bindControlSocket(): ServerSocket? {
+        var reported = false
+        while (running.get()) {
+            try {
+                return ServerSocket(port)
+            } catch (error: java.net.BindException) {
+                if (!reported) {
+                    reported = true
+                    Log.w(TAG, "Control port $port unavailable; retrying", error)
+                    onError?.invoke("Control port $port unavailable. Close any other OpenStream build using it.")
+                }
+                Thread.sleep(1_000)
+            }
+        }
+        return null
+    }
+
     fun start() {
         synchronized(lifecycleLock) {
             desiredRunning = true
@@ -131,16 +151,13 @@ class CameraControlServer(
     private fun run() {
         var openedSocket: ServerSocket? = null
         try {
-            val socket = try {
-                ServerSocket(port)
-            } catch (error: Exception) {
-                Log.e(TAG, "Control server failed to bind port $port", error)
-                onError?.invoke("Control port $port unavailable: ${error.message ?: "bind failed"}")
-                return
-            }
+            val socket = bindControlSocket() ?: return
             openedSocket = socket
-            serverSocket = socket
             socket.soTimeout = 1000
+            synchronized(lifecycleLock) {
+                if (!running.get()) return
+                serverSocket = socket
+            }
             Log.i(TAG, "Camera control server listening on port $port")
 
             while (running.get()) {
@@ -161,6 +178,8 @@ class CameraControlServer(
                     }
                 }
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         } catch (e: Exception) {
             if (running.get()) {
                 Log.e(TAG, "Control server error", e)

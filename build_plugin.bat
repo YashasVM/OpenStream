@@ -21,10 +21,10 @@ set "OPENSTREAM_OBS_VERSION=32.2.1"
 set "OBS_SDK_URL=https://github.com/obsproject/obs-studio/releases/download/32.2.1/OBS-Studio-32.2.1-Sources.tar.gz"
 set "OBS_SDK_SHA256=6a2532b1094bc51bc2fdeb1068d5c19cfe04216191a5b35c8707625401a80bf4"
 set "OBS_SDK_ZIP=%DEPS_DIR%\obs-source.tar.gz"
-set "OBS_DEPS_URL=https://github.com/obsproject/obs-deps/releases/download/2025-08-23/windows-deps-2025-08-23-x64.zip"
-set "OBS_DEPS_SHA256=8de229cff6f1981508c0eb646b35e644633a5855787b9f5d3b90ae2aeb87ffc1"
-set "OBS_DEPS_ZIP=%DEPS_DIR%\obs-deps.zip"
-set "OBS_DEPS_DIR=%DEPS_DIR%\obs-deps"
+set "OBS_DEPS_URL=https://github.com/obsproject/obs-deps/releases/download/2026-07-15/windows-deps-2026-07-15-x64.zip"
+set "OBS_DEPS_SHA256=6f90e9598fa10cff5ad23cdcfae49b87868c07bf896b02cd464582b4ce2f2ba9"
+set "OBS_DEPS_ZIP=%DEPS_DIR%\obs-deps-2026-07-15.zip"
+set "OBS_DEPS_DIR=%DEPS_DIR%\obs-deps-2026-07-15"
 set "OBS_BIN="
 set "PACKAGE_DIR="
 set "CMAKE_EXE=cmake"
@@ -178,11 +178,11 @@ if not exist "%FFMPEG_DIR%" mkdir "%FFMPEG_DIR%"
 if not exist "%FFMPEG_DIR%\include" mkdir "%FFMPEG_DIR%\include"
 if not exist "%FFMPEG_DIR%\lib" mkdir "%FFMPEG_DIR%\lib"
 
-if not exist "%FFMPEG_DIR%\include\libavcodec\avcodec.h" xcopy /E /Y /I "%OBS_DEPS_DIR%\include\*" "%FFMPEG_DIR%\include\" >nul
+rem Use headers from the baseline OBS dependency preset and refresh older cached headers.
+xcopy /E /Y /I "%OBS_DEPS_DIR%\include\*" "%FFMPEG_DIR%\include\" >nul
+if errorlevel 1 exit /b 1
 
-rem OBS 32.2.1's published dependency preset still contains the previous
-rem FFmpeg import names. Generate only the import tables from the exact,
-rem version-checked OBS 32.2.1 DLLs above so the linker cannot retain that ABI.
+rem Generate import libraries against the verified OBS runtime DLLs.
 for %%F in (avcodec avformat avutil swscale) do (
     for %%D in ("%OBS_BIN%\%%F-*.dll") do (
         if exist "%%D" (

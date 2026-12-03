@@ -66,6 +66,8 @@ android {
     namespace = "dev.openstream.app"
     compileSdk = 35
     ndkVersion = "27.1.12297006"
+    // JVM socket tests exercise the control worker, which logs through android.util.Log.
+    testOptions.unitTests.isReturnDefaultValues = true
 
     defaultConfig {
         // Keep the published OpenStream identity so existing installs update

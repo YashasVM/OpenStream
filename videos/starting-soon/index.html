@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>starting soon</title>
+<!--
+  Starting Soon — looping stream scene (1920×1080).
+
+  • Open in a browser / OBS Browser Source (1920×1080) → plays live, loops forever.
+  • `npm run render` → frame-perfect seamless MP4 in ./renders (for OBS Media Source, loop on).
+  • URL overrides: ?title=be%20right%20back&badge=on%20a%20break&status=back%20soon
+  • Edit CONFIG below for your own text, socials and ticker.
+-->
+<style>
+@font-face{font-family:"Geist Pixel";src:url("assets/fonts/GeistPixel.woff2") format("woff2");font-weight:100 900}
+@font-face{font-family:Geist;src:url("assets/fonts/Geist.woff2") format("woff2");font-weight:100 900}
+@font-face{font-family:"Geist Mono";src:url("assets/fonts/GeistMono.woff2") format("woff2");font-weight:100 900}
+:root{
+  --bg:#0b0b0c;--ink:#f2f1ec;--ink-2:#d6d3cc;--mute:#b3aea6;--faint:#857f77;
+  --line:#f2f1ec1a;--line-2:#f2f1ec2e;
+  --accent:#ef5a00;--accent-2:#ff8a3d;--ok:#46c97d;--warn:#f2b34b;
+  --sans:Geist,ui-sans-serif,system-ui,sans-serif;
+  --mono:"Geist Mono",ui-monospace,monospace;
+  --pixel:"Geist Pixel","Geist Mono",ui-monospace,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--ink);font-family:var(--sans);-webkit-font-smoothing:antialiased}
+#stage{position:absolute;left:50%;top:50%;width:1920px;height:1080px;overflow:hidden;background:var(--bg);transform-origin:center}
+
+/* ── fluted glass field ─────────────────────────────── */
+.glass{position:absolute;inset:0 0 auto;height:760px;overflow:hidden}
+.glow{position:absolute;inset:-14%;background:
+  radial-gradient(42% 60% at 50% 0%,#ff8a3d 0%,transparent 70%),
+  radial-gradient(40% 55% at 18% 10%,#ef5a00 0%,transparent 72%),
+  radial-gradient(38% 50% at 84% 14%,#d2402e 0%,transparent 70%),
+  linear-gradient(180deg,#7a2c0c 0%,#3a1a2c 45%,var(--bg) 85%);opacity:.78}
+.sweep{position:absolute;top:-10%;left:0;width:520px;height:90%;background:radial-gradient(50% 60% at 50% 20%,#ffb37acc 0%,#ff8a3d55 40%,transparent 72%);mix-blend-mode:screen}
+.ribs{position:absolute;inset:0 -40px;will-change:transform;background:repeating-linear-gradient(90deg,#00000059 0,#00000014 7px,#ffffff10 17px,#ffffff1c 22px,#00000010 31px,#00000066 40px)}
+.fade{position:absolute;inset:0;background:linear-gradient(180deg,#0b0b0c14 0%,#0b0b0c55 30%,#0b0b0cd9 56%,var(--bg) 78%)}
+.vignette{position:absolute;inset:0;background:radial-gradient(120% 90% at 50% 40%,transparent 55%,#000000a0 100%);pointer-events:none}
+
+/* ── top bar ────────────────────────────────────────── */
+.top{position:absolute;left:72px;right:72px;top:52px;display:flex;align-items:center;justify-content:space-between;z-index:5;transform:scale(.85);transform-origin:top center}
+.brand{display:flex;align-items:baseline;gap:14px}
+.brand b{font:400 40px/1 var(--pixel);letter-spacing:-.015em;color:var(--ink)}
+.brand span{font:17px var(--mono);letter-spacing:.04em;color:#f2f1ecb8}
+.status{display:inline-flex;align-items:center;gap:12px;padding:10px 16px;border-radius:999px;border:1px solid var(--line-2);background:#0b0b0c55;font:500 16px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--ink-2)}
+.status i{position:relative;width:11px;height:11px;border-radius:50%;background:var(--ok)}
+.status i::after{content:"";position:absolute;inset:0;border-radius:50%;box-shadow:0 0 0 var(--ring,0px) #46c97d55;opacity:var(--ringo,1)}
+
+/* ── main column ────────────────────────────────────── */
+.wrap{position:absolute;left:450px;width:1200px;top:208px;z-index:4;transform:scale(.85);transform-origin:top left}
+.role{display:inline-flex;align-items:center;gap:12px;padding:9px 15px;border-radius:9px;background:#f2f1ec12;border:1px solid var(--line-2);color:var(--ink-2);font:500 17px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase}
+.dot{width:11px;height:11px;border-radius:3px;background:var(--accent);box-shadow:0 0 0 5px #ef5a0033}
+.name-line{display:flex;align-items:baseline;gap:22px;flex-wrap:wrap;margin-top:10px}
+.name-line h1{position:relative;margin:0;font:400 152px/1.18 var(--pixel);letter-spacing:-.02em;color:var(--ink);white-space:pre}
+.name-line .cursor{display:inline-block;width:.42em;height:.74em;margin-left:.08em;background:var(--accent);vertical-align:-.04em;box-shadow:0 0 40px #ef5a0080}
+.name-line .phon{color:#f2f1ecb8;font:22px var(--mono);letter-spacing:.04em}
+.bio{margin-top:18px;font-size:30px;line-height:1.55}
+.bio p{margin:0 0 12px}
+.dim{color:var(--mute)}
+code{display:inline-block;font:24px/1.35 var(--mono);padding:3px 12px;border-radius:9px;background:#f2f1ec14;color:var(--ink-2);white-space:pre;vertical-align:2px;min-width:2ch}
+code .caret{display:inline-block;width:.55em;height:1.05em;margin-left:2px;vertical-align:-.18em;background:var(--accent-2)}
+.blips{display:inline-flex;gap:8px;margin-left:16px;vertical-align:2px}
+.blips span{width:12px;height:12px;border-radius:3px;background:var(--accent)}
+
+.social{display:flex;align-items:center;gap:10px;margin-top:22px;padding-top:20px;border-top:1px solid var(--line);color:var(--ink-2);font:19px var(--mono)}
+.social a{display:inline-flex;align-items:center;gap:10px;padding:8px 13px;border-radius:10px;color:inherit;text-decoration:none}
+.social svg{width:21px;height:21px;fill:currentColor}
+.social svg.stroke{fill:none;stroke:currentColor;stroke-width:2}
+.social svg.stroke .fill{fill:currentColor;stroke:none}
+
+ .graph-row{display:flex;align-items:center;gap:20px;margin-top:18px}
+.graph-row img{width:175px;height:175px;flex-shrink:0;object-fit:cover;border-radius:5px}
+.graph-area{position:relative;flex:1;min-width:0}
+.graph-song{position:absolute;inset:0;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;padding:0 24px;overflow:hidden;color:var(--ink);font:400 58px/1.2 var(--pixel);text-shadow:0 2px 12px #0b0b0c;pointer-events:none}
+.graph-song span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.graph-song small{font:24px/1.4 var(--mono);color:var(--ink-2)}
+.graph-song span.reveal{animation:song-reveal 1.5s steps(12,end) both}
+@keyframes song-reveal{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0)}}
+.graph-area.playing .graph{opacity:.3}
+
+/* ── commit graph ───────────────────────────────────── */
+.graph-head{display:flex;align-items:flex-end;justify-content:space-between;margin-top:40px}
+.graph-head h2{margin:0;font:500 30px/1.15 var(--sans);letter-spacing:-.04em}
+.graph-head p{margin:8px 0 0;color:var(--mute);font-size:18px}
+.legend{display:flex;align-items:center;gap:6px;font:15px var(--mono);color:var(--faint)}
+.legend i{width:16px;height:16px;border-radius:4px}
+.graph{display:grid;grid-template-columns:repeat(55,1fr);grid-auto-rows:18px;grid-auto-flow:column;grid-template-rows:repeat(7,18px);gap:4px}
+.graph i{border-radius:4px;background:#f2f1ec0f}
+.graph i.l0,.l0{background:#f2f1ec0f}.graph i.l1,.l1{background:#ef5a0047}.graph i.l2,.l2{background:#ef5a008a}.graph i.l3,.l3{background:#ef5a00d0}.graph i.l4,.l4{background:#ff8a3d;box-shadow:0 0 16px #ff8a3d73}
+
+.chat{position:absolute;top:208px;right:55px;width:335px;height:690px;z-index:4;overflow:hidden;border:1px solid var(--line-2);border-radius:12px;background:var(--bg)}
+.chat iframe{display:block;width:100%;height:100%;border:0}
+
+/* ── ticker ─────────────────────────────────────────── */
+.ticker{position:absolute;left:0;right:0;bottom:0;height:72px;border-top:1px solid var(--line);background:#0b0b0ccc;overflow:hidden;z-index:5}
+.ticker-track{position:absolute;top:0;left:0;height:72px;display:flex;align-items:center;white-space:nowrap;will-change:transform}
+.ticker-seg{display:flex;align-items:center;font:500 15px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--ink-2)}
+.ticker-seg span{display:inline-flex;align-items:center;gap:22px;padding-right:22px}
+.ticker-seg span::after{content:"";width:9px;height:9px;border-radius:2px;background:var(--accent)}
+.ticker-edge{position:absolute;top:0;bottom:0;width:220px;z-index:2;pointer-events:none}
+.ticker-edge.l{left:0;background:linear-gradient(90deg,var(--bg),transparent)}
+.ticker-edge.r{right:0;background:linear-gradient(270deg,var(--bg),transparent)}
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="glass">
+    <div class="glow" id="glow"></div>
+    <div class="sweep" id="sweep"></div>
+    <div class="ribs" id="ribs"></div>
+    <div class="fade"></div>
+  </div>
+
+  <header class="top">
+    <div class="brand"><b id="brand-name"></b></div>
+    <div class="status"><i id="status-dot"></i><span id="status-text"></span></div>
+  </header>
+
+  <main class="wrap">
+    <div class="role"><i class="dot"></i><span id="badge"></span></div>
+    <div class="name-line"><h1><span id="title"></span><span class="cursor" id="cursor"></span></h1></div>
+    <div class="bio">
+      <p id="greeting"></p>
+      <p class="dim"><span id="doing-prefix"></span> <code id="doing"></code><span class="blips" id="blips"><span></span><span></span><span></span></span></p>
+    </div>
+    <nav class="social" id="social"></nav>
+    <div class="graph-head">
+      <div><h2 id="graph-title"></h2><p id="graph-sub"></p></div>
+      <div class="legend">less <i class="l0"></i><i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i> more</div>
+    </div>
+    <div class="graph-row"><img id="album-art" alt="" hidden onerror="this.hidden=true"><div class="graph-area" id="graph-area"><div class="graph" id="graph"></div><div class="graph-song"><span id="track"></span><small id="song-credit" hidden></small></div></div></div>
+  </main>
+  <aside class="chat" id="chat" hidden><iframe id="chat-frame" title="YouTube live chat"></iframe></aside>
+
+  <footer class="ticker">
+    <div class="ticker-track" id="ticker"></div>
+    <div class="ticker-edge l"></div><div class="ticker-edge r"></div>
+  </footer>
+
+  <div class="vignette"></div>
+</div>
+
+<script>
+/* ════════════════ EDIT ME ════════════════ */
+const CONFIG = {
+  loopSeconds: 24,                       // graph loop; other animations run more slowly
+  name: 'yashas',
+  youtubeVideoId: 'sBg153B-LBI',
+  status: 'live soon',
+  badge: 'stream',
+  title: 'starting soon',
+  greeting: "Hey! The stream's about to start. Grab a drink and get comfy.",
+  doingPrefix: "Right now I'm",
+  doing: ['warming up the encoder', 'untangling obs scenes', 'refilling the coffee', 'convincing the wifi'],
+  socials: [
+    { icon: 'x', label: '@vortxfusion' },
+    { icon: 'github', label: 'YashasVM' },
+    { icon: 'instagram', label: 'yashas.vm' },
+    { icon: 'web', label: 'yash0.in' },
+  ],
+  graphTitle: 'Warming up.',
+  graphSub: '',
+  ticker: ['brb, setting things up', 'grab a drink', 'chat is open \u2014 say hi', 'be nice to each other', 'hydrate', 'lurkers welcome'],
+};
+/* ═════════════════════════════════════════ */
+
+const qs = new URLSearchParams(location.search);
+for (const k of ['title', 'badge', 'status', 'greeting', 'name']) if (qs.has(k)) CONFIG[k] = qs.get(k);
+const RENDER = qs.has('render');
+const T = CONFIG.loopSeconds, TAU = Math.PI * 2;
+const $ = (id) => document.getElementById(id);
+if (!RENDER && location.protocol.startsWith('http') && CONFIG.youtubeVideoId) {
+  const chatUrl = new URL('https://www.youtube.com/live_chat');
+  chatUrl.search = new URLSearchParams({ v: CONFIG.youtubeVideoId, embed_domain: location.hostname, dark_theme: '1' });
+  $('chat-frame').src = chatUrl.href;
+  $('chat').hidden = false;
+}
+
+/* ── scale the 1920×1080 stage to fit the viewport (no-op at exactly 1920×1080) ── */
+const stage = $('stage');
+function fit() {
+  const s = Math.min(innerWidth / 1920, innerHeight / 1080);
+  stage.style.transform = `translate(-50%,-50%) scale(${s.toFixed(5)})`;
+}
+addEventListener('resize', fit);
+fit();
+
+const ICONS = {
+  x: '<svg viewBox="0 0 24 24"><path d="M18.9 2.5h3.68l-8.04 9.2L24 21.5h-7.4l-5.8-7.58-6.62 7.58H.5l7.97-9.12L.1 2.5h7.59l5.24 6.93L18.9 2.5Zm-1.3 17.1h2.04L6.6 4.3H4.4L17.6 19.6Z"/></svg>',
+  github: '<svg viewBox="0 0 24 24"><path d="M12 .7a11.3 11.3 0 0 0-3.57 22.02c.57.1.78-.25.78-.55v-2.1c-3.17.69-3.84-1.34-3.84-1.34-.52-1.32-1.27-1.67-1.27-1.67-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.67 1.25 3.32.96.1-.74.4-1.25.72-1.54-2.53-.29-5.2-1.27-5.2-5.65 0-1.25.45-2.27 1.18-3.07-.12-.29-.51-1.45.11-3.03 0 0 .96-.31 3.12 1.17a10.8 10.8 0 0 1 5.68 0c2.16-1.48 3.12-1.17 3.12-1.17.62 1.58.23 2.74.11 3.03.73.8 1.18 1.82 1.18 3.07 0 4.39-2.68 5.35-5.22 5.63.41.35.77 1.04.77 2.1v3.13c0 .3.21.66.79.55A11.3 11.3 0 0 0 12 .7Z"/></svg>',
+  instagram: '<svg class="stroke" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4.1"/><circle class="fill" cx="17.4" cy="6.7" r="1"/></svg>',
+  youtube: '<svg viewBox="0 0 24 24"><path d="M23 7.2a3 3 0 0 0-2.1-2.1C19 4.6 12 4.6 12 4.6s-7 0-8.9.5A3 3 0 0 0 1 7.2 31 31 0 0 0 .5 12a31 31 0 0 0 .5 4.8 3 3 0 0 0 2.1 2.1c1.9.5 8.9.5 8.9.5s7 0 8.9-.5a3 3 0 0 0 2.1-2.1 31 31 0 0 0 .5-4.8 31 31 0 0 0-.5-4.8ZM9.7 15.1V8.9l5.8 3.1-5.8 3.1Z"/></svg>',
+  twitch: '<svg viewBox="0 0 24 24"><path d="M3.6 1 2 5.1v15.6h5.4V23h3l2.9-2.3h4.4l5.9-5.8V1H3.6Zm17.6 12.9-3.4 3.4h-5.4L9.5 19.7v-2.4H5V3.1h16.2v10.8ZM17.3 6.7v5.9h-2V6.7h2Zm-5.4 0v5.9h-2V6.7h2Z"/></svg>',
+  web: '<svg class="stroke" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.2"/><path d="M2.8 12h18.4M12 2.8c2.6 2.6 3.8 5.6 3.8 9.2s-1.2 6.6-3.8 9.2c-2.6-2.6-3.8-5.6-3.8-9.2S9.4 5.4 12 2.8Z"/></svg>',
+};
+
+/* ── static content ── */
+$('brand-name').textContent = CONFIG.name;
+$('status-text').textContent = CONFIG.status;
+$('badge').textContent = CONFIG.badge;
+$('greeting').textContent = CONFIG.greeting;
+$('doing-prefix').textContent = CONFIG.doingPrefix;
+$('graph-title').textContent = CONFIG.graphTitle;
+$('graph-sub').textContent = CONFIG.graphSub;
+$('social').innerHTML = CONFIG.socials.map((s) => `<a>${ICONS[s.icon] || ICONS.web}<span>${s.label}</span></a>`).join('');
+
+if (!RENDER && location.protocol.startsWith('http')) {
+  async function updateTrack() {
+    try {
+      const response = await fetch('/now-playing', { cache: 'no-store' });
+      if (!response.ok) throw new Error('Track unavailable');
+      const track = await response.json();
+      const playing = track?.status === 'Playing';
+      $('graph-area').classList.toggle('playing', playing);
+      $('song-credit').hidden = !playing || !track.artist;
+      $('song-credit').textContent = playing ? track.artist : '';
+      $('graph-title').textContent = playing ? 'Now playing' : CONFIG.graphTitle;
+      $('graph-sub').textContent = CONFIG.graphSub;
+      const art = $('album-art');
+      const artUrl = track?.art?.startsWith('file:') ? '/art?' + encodeURIComponent(track.art + track.title + track.artist) : track?.art;
+      art.hidden = !playing || !artUrl;
+      if (artUrl && art.getAttribute('src') !== artUrl) art.src = artUrl;
+      const title = playing ? track.title : '';
+      if ($('track').textContent !== title) {
+        $('track').textContent = title;
+        $('track').classList.remove('reveal');
+        void $('track').offsetWidth;
+        $('track').classList.add('reveal');
+      }
+    } catch {
+      $('graph-area').classList.remove('playing');
+      $('album-art').hidden = true;
+      $('song-credit').hidden = true;
+      $('track').textContent = '';
+      $('graph-title').textContent = CONFIG.graphTitle;
+      $('graph-sub').textContent = CONFIG.graphSub;
+    }
+  }
+  updateTrack();
+  setInterval(updateTrack, 2000);
+}
+
+/* seeded rng so every render is identical */
+function rng(seed) { return () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const ease = (x) => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const wrap = (v, m) => ((v % m) + m) % m;
+
+/* ── commit graph ── */
+const COLS = 55, ROWS = 7, cells = [];
+{
+  const r = rng(42), g = $('graph');
+  for (let c = 0; c < COLS; c++) for (let w = 0; w < ROWS; w++) {
+    const el = document.createElement('i');
+    const v = r();
+    cells.push({ el, c, w, base: v < 0.55 ? 0 : v < 0.82 ? 1 : v < 0.95 ? 2 : 3, k: 1 + Math.floor(r() * 3), ph: r(), lvl: -1 });
+    g.appendChild(el);
+  }
+}
+
+/* ── ticker ── */
+const seg = () => `<div class="ticker-seg">${CONFIG.ticker.map((s) => `<span>${s}</span>`).join('')}</div>`;
+$('ticker').innerHTML = seg() + seg() + seg() + seg();
+let segW = 0;
+function measure() {
+  segW = $('ticker').firstElementChild.offsetWidth;
+  const copies = Math.ceil(1920 / segW) + 2;
+  $('ticker').innerHTML = Array.from({ length: copies }, seg).join('');
+}
+
+/* ── title glitch ── */
+const GLYPHS = 'abcdefghijklmnopqrstuvwxyz#%&/<>_=+*01';
+const GLITCHES = [5.2, 13.2, 19.0];
+function titleAt(t) {
+  const src = CONFIG.title;
+  for (const g0 of GLITCHES) {
+    const u = t - g0;
+    if (u >= 0 && u < 0.7) {
+      const r = rng(Math.floor(t * 24) + 99);
+      let out = '';
+      for (let i = 0; i < src.length; i++) {
+        const settle = 0.15 + (i / src.length) * 0.5;
+        out += src[i] === ' ' || u > settle ? src[i] : GLYPHS[Math.floor(r() * GLYPHS.length)];
+      }
+      return { text: out, amt: 1 - u / 0.7 };
+    }
+  }
+  return { text: src, amt: 0 };
+}
+
+/* ── typewriter ── */
+function doingAt(t) {
+  const n = CONFIG.doing.length, slot = T / n, i = Math.floor(t / slot) % n, u = t - i * slot;
+  const s = CONFIG.doing[i], typeD = Math.min(1.5, s.length * 0.06), delD = 0.5, gap = 0.35;
+  let c;
+  if (u < gap) c = 0;
+  else if (u < gap + typeD) c = Math.ceil(((u - gap) / typeD) * s.length);
+  else if (u < slot - delD) c = s.length;
+  else c = Math.floor(((slot - u) / delD) * s.length);
+  const typing = u < gap + typeD || u > slot - delD;
+  return { text: s.slice(0, clamp(c, 0, s.length)), caret: typing || Math.floor(u * 2) % 2 === 0 };
+}
+
+/* ── render one frame at time t ── */
+const glow = $('glow'), sweep = $('sweep'), ribs = $('ribs'), titleEl = $('title'), cursor = $('cursor'),
+  doing = $('doing'), blips = [...$('blips').children], dotEl = $('status-dot'), ticker = $('ticker');
+let lastTitle = '', lastDoing = '';
+
+function renderAt(time) {
+  const t = wrap(time / 2, T), p = t / T, graphP = wrap(time, T) / T;
+
+  // glass field
+  glow.style.transform = `translate3d(${(3 * Math.sin(TAU * p)).toFixed(3)}%,${(-1.5 + 1.5 * Math.cos(TAU * p)).toFixed(3)}%,0) scale(${(1.05 + 0.03 * Math.sin(TAU * 2 * p)).toFixed(4)})`;
+  glow.style.opacity = (0.74 + 0.08 * Math.sin(TAU * 3 * p)).toFixed(3);
+  ribs.style.transform = `translateX(${(p * 40 * 6 % 40).toFixed(2)}px)`;
+  const q = wrap(p * 2, 1);
+  sweep.style.transform = `translateX(${(-600 + q * 3120).toFixed(1)}px)`;
+  sweep.style.opacity = (0.55 * Math.sin(Math.PI * q)).toFixed(3);
+
+  // title glitch + cursor
+  const tt = titleAt(t);
+  if (tt.text !== lastTitle) { titleEl.textContent = tt.text; lastTitle = tt.text; }
+  const o = (tt.amt * 6).toFixed(1);
+  titleEl.style.textShadow = tt.amt ? `${o}px 0 #ef5a00, -${o}px 0 #3fd0ff99` : 'none';
+  titleEl.style.transform = tt.amt ? `translateX(${((rng(Math.floor(t * 30))() - 0.5) * 10 * tt.amt).toFixed(1)}px)` : 'none';
+  cursor.style.opacity = wrap(t, 1) < 0.55 ? 1 : 0;
+
+  // typewriter
+  const d = doingAt(t), dh = d.text + (d.caret ? '\u0001' : '');
+  if (dh !== lastDoing) { doing.innerHTML = d.text.replace(/&/g, '&amp;').replace(/</g, '&lt;') + (d.caret ? '<span class="caret"></span>' : ''); lastDoing = dh; }
+
+  // loading blips (1s period)
+  blips.forEach((el, i) => { const v = 0.5 - 0.5 * Math.cos(TAU * (t - i * 0.15)); el.style.opacity = (0.25 + 0.75 * v).toFixed(3); el.style.transform = `translateY(${(-5 * v).toFixed(2)}px)`; });
+
+  // live dot pulse (2s period)
+  const pu = wrap(t / 2, 1);
+  dotEl.style.setProperty('--ring', `${(pu * 12).toFixed(2)}px`);
+  dotEl.style.setProperty('--ringo', (1 - pu).toFixed(3));
+
+  // commit graph: travelling wave + twinkles
+  const P = COLS + 22, pos = graphP * P * 2;
+  for (const c of cells) {
+    const dist = wrap(c.c + c.w * 0.6 - pos + P / 2, P) - P / 2;
+    const wave = Math.exp(-(dist * dist) / 18);
+    const tw = Math.sin(TAU * (c.k * 3 * graphP + c.ph)) > 0.93 ? 2 : 0;
+    const lvl = clamp(Math.round(c.base * 0.75 + wave * 4.2 + tw), 0, 4);
+    if (lvl !== c.lvl) { c.el.className = 'l' + lvl; c.lvl = lvl; }
+  }
+
+  // ticker
+  ticker.style.transform = `translate3d(${(-wrap(time / (T * 4) * segW, segW)).toFixed(2)}px,0,0)`;
+}
+
+window.renderAt = renderAt;
+Promise.all(['400 152px "Geist Pixel"', '400 24px "Geist Mono"', '500 30px Geist'].map((f) => document.fonts.load(f))).then(() => document.fonts.ready).then(() => {
+  measure();
+  renderAt(0);
+  window.__loop = T * 4;
+  window.__ready = true;
+  if (!RENDER) {
+    const t0 = performance.now();
+    const tick = (now) => { renderAt((now - t0) / 1000); requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+  }
+});
+</script>
+</body>
+</html>

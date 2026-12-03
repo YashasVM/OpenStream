@@ -1,31 +1,32 @@
 package dev.openstream.app
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
-import android.view.WindowInsets
+import android.provider.Settings
 import android.widget.EditText
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import dev.openstream.app.discovery.UsbNetworkSupport
 import dev.openstream.app.network.HighQualityCapabilities
 import dev.openstream.app.stream.ConnectionTarget
+import dev.openstream.app.stream.StreamConfig
 import dev.openstream.app.stream.VideoQuality
 
 class SettingsActivity : Activity() {
 
-    private lateinit var inputObsHost: EditText
-    private lateinit var inputObsPort: EditText
     private lateinit var inputLatency: EditText
     private lateinit var inputListeningPort: EditText
     private lateinit var qualityGroup: RadioGroup
     private lateinit var adaptiveSwitch: Switch
     private lateinit var microphoneSwitch: Switch
     private lateinit var btnSave: TextView
-    private lateinit var btnSaveAndConnect: TextView
     private lateinit var btnBack: TextView
     private lateinit var versionInfo: TextView
 
@@ -33,15 +34,12 @@ class SettingsActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
 
-        inputObsHost = findViewById(R.id.settingsObsHost)
-        inputObsPort = findViewById(R.id.settingsObsPort)
         inputLatency = findViewById(R.id.settingsLatency)
         inputListeningPort = findViewById(R.id.settingsListeningPort)
         qualityGroup = findViewById(R.id.settingsQuality)
         adaptiveSwitch = findViewById(R.id.settingsAdaptive)
         microphoneSwitch = findViewById(R.id.settingsMicrophone)
         btnSave = findViewById(R.id.btnSaveSettings)
-        btnSaveAndConnect = findViewById(R.id.btnSaveAndConnect)
         btnBack = findViewById(R.id.btnBackSettings)
         versionInfo = findViewById(R.id.settingsVersionInfo)
 
@@ -72,16 +70,12 @@ class SettingsActivity : Activity() {
             }
         }, "OpenStreamModeCapabilities").start()
 
-        btnSave.setOnClickListener { saveSettings(connectAfterSave = false) }
-        btnSaveAndConnect.setOnClickListener { saveSettings(connectAfterSave = true) }
+        btnSave.setOnClickListener { saveSettings() }
         btnBack.setOnClickListener { finish() }
     }
 
     private fun loadSettings() {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        inputObsHost.setText(prefs.getString(KEY_OBS_HOST, ""))
-        val port = prefs.getInt(KEY_OBS_PORT, ConnectionTarget.DEFAULT_PORT)
-        if (port != ConnectionTarget.DEFAULT_PORT) inputObsPort.setText(port.toString())
         val latency = prefs.getInt(KEY_LATENCY, ConnectionTarget.DEFAULT_LATENCY_MS)
         if (latency != ConnectionTarget.DEFAULT_LATENCY_MS) inputLatency.setText(latency.toString())
         val listenPort = prefs.getInt(KEY_LISTENING_PORT, ConnectionTarget.DEFAULT_PORT)
@@ -101,20 +95,8 @@ class SettingsActivity : Activity() {
         microphoneSwitch.isChecked = prefs.getBoolean(KEY_MICROPHONE_ENABLED, true)
     }
 
-    private fun saveSettings(connectAfterSave: Boolean) {
+    private fun saveSettings() {
         clearValidationErrors()
-        val host = inputObsHost.text.toString().trim()
-        if (!SettingsValidator.isValidHost(host, required = connectAfterSave)) {
-            inputObsHost.error = "Enter a valid OBS host or IP address"
-            inputObsHost.requestFocus()
-            return
-        }
-        val port = validatedNumber(
-            input = inputObsPort,
-            defaultValue = ConnectionTarget.DEFAULT_PORT,
-            validRange = 1..65535,
-            label = "OBS port",
-        ) ?: return
         val latency = validatedNumber(
             input = inputLatency,
             defaultValue = ConnectionTarget.DEFAULT_LATENCY_MS,
@@ -136,9 +118,25 @@ class SettingsActivity : Activity() {
             else -> VideoQuality.High
         }
 
+        if (StreamConfig.forQuality(quality).requiresUsb &&
+            UsbNetworkSupport.collectIpv4Endpoints().none { it.isUsb }
+        ) {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.usb_tethering_title)
+                .setMessage(R.string.usb_tethering_message)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.usb_tethering_open_settings) { _, _ ->
+                    try {
+                        startActivity(Intent("android.settings.TETHER_SETTINGS"))
+                    } catch (_: ActivityNotFoundException) {
+                        startActivity(Intent(Settings.ACTION_SETTINGS))
+                    }
+                }
+                .show()
+            return
+        }
+
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-            .putString(KEY_OBS_HOST, host)
-            .putInt(KEY_OBS_PORT, port)
             .putInt(KEY_LATENCY, latency)
             .putInt(KEY_LISTENING_PORT, listenPort)
             .putString(KEY_VIDEO_QUALITY, quality.name)
@@ -147,10 +145,6 @@ class SettingsActivity : Activity() {
             .apply()
 
         Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show()
-        setResult(
-            RESULT_OK,
-            Intent().putExtra(EXTRA_CONNECT_AFTER_SAVE, connectAfterSave),
-        )
         finish()
     }
 
@@ -171,8 +165,6 @@ class SettingsActivity : Activity() {
     }
 
     private fun clearValidationErrors() {
-        inputObsHost.error = null
-        inputObsPort.error = null
         inputLatency.error = null
         inputListeningPort.error = null
     }
@@ -192,14 +184,10 @@ class SettingsActivity : Activity() {
 
     companion object {
         const val PREFS_NAME = "shin_settings"
-        const val KEY_OBS_HOST = "obs_host"
-        const val KEY_OBS_PORT = "obs_port"
         const val KEY_LATENCY = "latency_ms"
         const val KEY_LISTENING_PORT = "listening_port"
         const val KEY_VIDEO_QUALITY = "video_quality"
         const val KEY_ADAPTIVE_BITRATE = "adaptive_bitrate"
         const val KEY_MICROPHONE_ENABLED = "microphone_enabled"
-        const val EXTRA_CONNECT_AFTER_SAVE = "connect_after_save"
-        const val EXTRA_SETTINGS_CHANGED = "settings_changed"
     }
 }

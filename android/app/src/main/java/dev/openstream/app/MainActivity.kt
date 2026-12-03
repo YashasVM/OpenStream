@@ -6,6 +6,7 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.InsetDrawable
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -15,6 +16,9 @@ import android.os.Looper
 import android.util.Log
 import android.view.GestureDetector
 import android.view.Gravity
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.util.Size
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
@@ -24,6 +28,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.openstream.app.camera.Camera2Controller
@@ -52,6 +57,9 @@ class MainActivity : Activity() {
     // ── Views ──
     private lateinit var cameraPreview: SurfaceView
     private lateinit var previewContainer: FrameLayout
+    private lateinit var previewPaused: View
+    private var previewBufferSize: Size? = null
+    private var previewSensorOrientation = 90
     private lateinit var statusText: TextView
     private lateinit var statusDetail: TextView
     private lateinit var obsSlotList: LinearLayout
@@ -62,13 +70,14 @@ class MainActivity : Activity() {
     private lateinit var zoomLabel: TextView
     private lateinit var btnKeepScreenOn: TextView
     private lateinit var btnScreenOff: TextView
-    private lateinit var btnTorch: TextView
-    private lateinit var btnFlipCamera: TextView
+    private lateinit var btnTorch: ImageButton
     private lateinit var btnSettings: TextView
     private lateinit var btnStop: TextView
     private lateinit var screenOffOverlay: View
     private lateinit var identifyOverlay: TextView
     private lateinit var bottomControls: LinearLayout
+    private lateinit var topControls: View
+    private val restorePreviewControls = Runnable { showPreviewControls() }
 
     // ── Core components ──
     private lateinit var camera: Camera2Controller
@@ -108,7 +117,6 @@ class MainActivity : Activity() {
     private var reservationGeneration = 0L
     private var lensRestartRunnable: Runnable? = null
     private var identifyHideRunnable: Runnable? = null
-    private var pendingConnectAfterSettings = false
     private var currentDevices: List<DiscoveredObsDevice> = emptyList()
     private var activeStreamBitrate: Int = streamConfig.bitrate
     private var lastObsSlotRenderKeys: List<String>? = null
@@ -118,6 +126,7 @@ class MainActivity : Activity() {
     @Volatile private var highRoute: UsbStreamRoute.Verified? = null
     private var pendingHighRoute: UsbStreamRoute.Verified? = null
     @Volatile private var highModeError: String? = null
+    @Volatile private var obsStartupError: String? = null
     private var screenConsentPending = false
     private var screenConsentListenerGen = -1L
     private var screenConsentCallerGen = -1L
@@ -222,6 +231,7 @@ class MainActivity : Activity() {
                 reserveForSource(sourceInstanceId, slotLabel, bitrateMbps).also { accepted ->
                     if (accepted) {
                         runOnUiThread {
+                            obsStartupError = null
                             statusText.text = "Paired to ${slotLabel.ifBlank { "OBS computer" }}"
                             statusDetail.text = "OBS acknowledged; waiting to go live"
                             renderDisconnectVisibility()
@@ -242,8 +252,9 @@ class MainActivity : Activity() {
                 startPhoneServerIfAllowed()
             }
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                // Fix stretched preview: adjust SurfaceView to maintain camera aspect ratio
                 adjustPreviewAspectRatio()
+                startPreviewIfAllowed()
+                startPhoneServerIfAllowed()
             }
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 // Close the camera before encoder teardown tries to rebuild a
@@ -255,7 +266,7 @@ class MainActivity : Activity() {
         })
 
         setupButtons()
-        setupNavBarInsets()
+        setupWindowInsets()
         handlePairingIntent(intent)
     }
 
@@ -275,7 +286,6 @@ class MainActivity : Activity() {
         controlServer.start()
         startPreviewIfAllowed()
         startPhoneServerIfAllowed()
-        startPendingConnectIfReady()
     }
 
     override fun onResume() {
@@ -290,7 +300,6 @@ class MainActivity : Activity() {
         if (savedConfig != streamConfig) {
             applyStreamConfig(savedConfig)
         }
-        startPendingConnectIfReady()
     }
 
     /**
@@ -317,13 +326,8 @@ class MainActivity : Activity() {
 
     private val irlLiveRecheck = Runnable { startActivityServices() }
 
-    private fun startPendingConnectIfReady() {
-        if (!pendingConnectAfterSettings || !activityStarted || !lifecycleStartGate.canStart()) return
-        pendingConnectAfterSettings = false
-        startStream(connectionTargetFromSettings())
-    }
-
     override fun onStop() {
+        showPreviewControls()
         activityStarted = false
         mainHandler.removeCallbacks(irlLiveRecheck)
         if (screenCaptureActive || screenConsentPending) { super.onStop(); return }
@@ -396,39 +400,81 @@ class MainActivity : Activity() {
                 encoder === expectedEncoder
             screenConsentEncoder = null
             if (resultCode == RESULT_OK && data != null && activeTargetName != null && sessionMatches) {
-                try {
-                    screenCaptureActive = true
-                    camera.stop()
-                    screenCapture.start(resultCode, data, expectedEncoder.inputSurface(), streamConfig.width,
-                        streamConfig.height, resources.displayMetrics.densityDpi,
-                        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
-                            getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
-                                .getBoolean(SettingsActivity.KEY_MICROPHONE_ENABLED, true)) { reason ->
-                        mainHandler.post {
+                val expectedListenerGen = listenerGeneration
+                val expectedCallerGen = callerGeneration
+                val densityDpi = resources.displayMetrics.densityDpi
+                val microphone = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                    getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+                        .getBoolean(SettingsActivity.KEY_MICROPHONE_ENABLED, true)
+                screenCaptureActive = true
+                findViewById<TextView>(R.id.btnStreamSource).text = "Source · Screen"
+                statusDetail.text = "Starting screen sharing…"
+                // Recreate MediaCodec after stopping Camera2 so VirtualDisplay gets a fresh
+                // input Surface (never previously owned by Camera2) with repeat-frame keepalive
+                // and a fresh SPS/PPS + IDR keyframe.
+                Thread({
+                    val surfaceResult = runCatching {
+                        synchronized(callerLifecycleLock) {
+                            check(screenCaptureActive &&
+                                listenerGeneration == expectedListenerGen &&
+                                callerGeneration == expectedCallerGen &&
+                                activeTargetName != null) { "Screen sharing session ended" }
+                            camera.stop()
+                            adaptiveSession = -1L
+                            encoder.stop()
+                            encoder.start(repeatPreviousFrameAfterUs = SCREEN_FRAME_REPEAT_US)
+                            encoder.inputSurface()
+                        }
+                    }
+                    mainHandler.post {
+                        val surface = surfaceResult.getOrNull()
+                        if (surface == null) {
+                            if (screenCaptureActive) {
+                                Log.e("shin", "Screen encoder failed to start", surfaceResult.exceptionOrNull())
+                                stopScreenCapture()
+                                stopStream()
+                                statusText.text = "Screen sharing couldn’t start"
+                                statusDetail.text = "Choose a lower video quality in Settings, then try sharing again."
+                                startPreviewIfAllowed()
+                            }
+                            return@post
+                        }
+                        if (!screenCaptureActive ||
+                            listenerGeneration != expectedListenerGen ||
+                            callerGeneration != expectedCallerGen ||
+                            activeTargetName == null
+                        ) {
+                            return@post
+                        }
+                        try {
+                            screenCapture.start(
+                                resultCode, data, surface, streamConfig.width,
+                                streamConfig.height, densityDpi, microphone,
+                            ) { reason ->
+                                mainHandler.post {
+                                    stopScreenCapture()
+                                    stopStream()
+                                    statusDetail.text = reason
+                                    startPreviewIfAllowed()
+                                }
+                            }
+                            statusDetail.text = "Sharing screen · microphone or muted; app audio is not captured"
+                        } catch (error: Exception) {
+                            Log.e("shin", "Screen capture failed to start", error)
                             stopScreenCapture()
                             stopStream()
-                            statusDetail.text = reason
+                            statusText.text = "Screen sharing couldn’t start"
+                            statusDetail.text = "Tap Share Screen again and approve the Android prompt."
                             startPreviewIfAllowed()
                         }
                     }
-                    findViewById<TextView>(R.id.btnStreamSource).text = "Source · Screen"
-                    statusDetail.text = "Sharing screen · microphone or muted; app audio is not captured"
-                } catch (error: Exception) {
-                    stopScreenCapture()
-                    stopStream()
-                    statusDetail.text = "Screen sharing failed: ${error.message}"
-                }
+                }, "shinScreenCaptureStart").apply { isDaemon = true; start() }
             } else if (!activityStarted) {
                 phoneServerRunning = false
                 listenerGeneration += 1
                 stopStream()
             }
             return
-        }
-        if (requestCode == SETTINGS_REQUEST_CODE && resultCode == RESULT_OK &&
-            data?.getBooleanExtra(SettingsActivity.EXTRA_CONNECT_AFTER_SAVE, false) == true
-        ) {
-            pendingConnectAfterSettings = true
         }
     }
 
@@ -448,6 +494,12 @@ class MainActivity : Activity() {
     private fun bindViews() {
         cameraPreview = findViewById(R.id.cameraPreview)
         previewContainer = findViewById(R.id.previewContainer)
+        previewPaused = findViewById(R.id.previewPaused)
+        previewContainer.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                adjustPreviewAspectRatio()
+            }
+        }
         statusText = findViewById(R.id.statusText)
         statusDetail = findViewById(R.id.statusDetail)
         obsSlotList = findViewById(R.id.obsSlotList)
@@ -459,29 +511,26 @@ class MainActivity : Activity() {
         btnKeepScreenOn = findViewById(R.id.btnKeepScreenOn)
         btnScreenOff = findViewById(R.id.btnScreenOff)
         btnTorch = findViewById(R.id.btnTorch)
-        btnFlipCamera = findViewById(R.id.btnFlipCamera)
+        setTorchUi(torchOn)
         btnSettings = findViewById(R.id.btnSettings)
         btnStop = findViewById(R.id.btnStop)
         screenOffOverlay = findViewById(R.id.screenOffOverlay)
         identifyOverlay = findViewById(R.id.identifyOverlay)
         bottomControls = findViewById(R.id.bottomControls)
+        topControls = findViewById(R.id.topControls)
     }
 
     private fun setupButtons() {
         findViewById<View>(R.id.btnProControls).setOnClickListener { showProCameraControls(this, camera) }
         findViewById<View>(R.id.btnStreamSource).setOnClickListener {
-            if (streamConfig.requiresUsb) {
-                statusDetail.text = "Select an SDR profile before screen sharing"
-                return@setOnClickListener
-            }
             if (screenCaptureActive) {
                 stopScreenCapture()
                 stopStream()
                 findViewById<TextView>(R.id.btnStreamSource).text = "Source · Camera"
                 startPreviewIfAllowed()
                 startPhoneServerIfAllowed()
-            } else if (activeTargetName == null) {
-                statusDetail.text = "Connect to an OBS slot first, then select Screen"
+            } else if (activeTargetName == null || streamConfig.requiresUsb) {
+                showScreenShareUnavailable()
             } else {
                 android.app.AlertDialog.Builder(this).setTitle("Share screen with OBS?")
                     .setMessage("Everything you share is sent to the connected OBS computer. Audio uses the microphone when enabled. Other apps' playback audio is not captured. Stop from the notification or this Source button.")
@@ -498,15 +547,13 @@ class MainActivity : Activity() {
         btnKeepScreenOn.setOnClickListener { toggleKeepScreenOn() }
         btnScreenOff.setOnClickListener { toggleDisplayOff() }
         btnTorch.setOnClickListener { toggleTorch() }
-        btnFlipCamera.setOnClickListener { flipCamera() }
         btnSettings.setOnClickListener {
             if (screenCaptureActive || screenConsentPending) {
                 statusDetail.text = "Stop screen sharing before changing settings"
                 return@setOnClickListener
             }
             val intent = Intent(this, SettingsActivity::class.java).putExtra("cameraId", camera.selectedCameraId())
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, SETTINGS_REQUEST_CODE)
+            startActivity(intent)
         }
         // IRL Live is its own screen; tear down screen-share/OBS mode before entering IRL.
         findViewById<View>(R.id.btnIrlLive).setOnClickListener {
@@ -527,6 +574,36 @@ class MainActivity : Activity() {
 
         // Tap the screen-off overlay to re-enable display
         screenOffOverlay.setOnClickListener { toggleDisplayOff() }
+    }
+
+    private fun showScreenShareUnavailable() {
+        val pending = reservationState.pendingSelection
+        val confirmed = reservationState.confirmedReservation
+        val message = when {
+            streamConfig.requiresUsb ->
+                "Screen sharing requires a standard SDR profile. Choose one in Settings, then connect to OBS."
+            checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED ->
+                "Allow camera access in Android Settings so OpenStream can start an OBS session."
+            IrlStreamService.isLive ->
+                "Stop IRL Live before connecting to OBS."
+            !controlServer.isListening ->
+                "The OBS control server isn’t ready. Close any other OpenStream build running on this phone and try again."
+            obsStartupError != null -> obsStartupError
+            pending != null ->
+                "Waiting for ${pending.slotLabel.ifBlank { "OBS" }} to respond. In the OpenStream dock in OBS, select this phone for that source."
+            confirmed != null ->
+                "OBS accepted ${confirmed.slotLabel.ifBlank { "the source" }}, but video hasn’t started. Check the source status in the OpenStream dock."
+            currentDevices.isEmpty() ->
+                "No OBS sources found. Open the OpenStream dock in OBS and put both devices on the same Wi-Fi or connect with USB tethering."
+            currentDevices.all { it.busy } ->
+                "All discovered OBS sources are in use. Free one in the OpenStream dock or add another source."
+            else -> "Choose an available OBS source on the camera screen, then wait for video to go live."
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Screen sharing unavailable")
+            .setMessage(message)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
     }
 
     private val encodedMediaSink: dev.openstream.app.stream.EncodedMediaSink
@@ -553,6 +630,7 @@ class MainActivity : Activity() {
         busyProvider = { isPhoneBusy() },
         reservedByProvider = { advertisedReservationId },
         selectedObsHostProvider = { selectedObsHost },
+        controlReadyProvider = { controlServer.isListening },
     )
 
     private fun createAudioEncoder(): MediaCodecAudioEncoder = MediaCodecAudioEncoder(
@@ -582,7 +660,6 @@ class MainActivity : Activity() {
                     showLiveState(activeTargetName ?: "OBS")
                     mainHandler.removeCallbacks(statsTicker)
                     mainHandler.post(statsTicker)
-                    if (streamConfig.requiresUsb) statusDetail.text = "${streamConfig.dynamicRange.uppercase()} over USB · local preview paused"
                 }
             }
         }
@@ -687,6 +764,7 @@ class MainActivity : Activity() {
     }
 
     private fun setupGestureDetector() {
+        val focusIndicator = findViewById<View>(R.id.focusIndicator)
         scaleGestureDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 val newZoom = camera.scaleZoom(detector.scaleFactor)
@@ -698,23 +776,53 @@ class MainActivity : Activity() {
         val focusGestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(event: MotionEvent): Boolean = true
             override fun onSingleTapUp(event: MotionEvent): Boolean {
-                if (!screenCaptureActive && ::camera.isInitialized) {
+                if (previewPaused.visibility != View.VISIBLE && !screenCaptureActive && ::camera.isInitialized) {
                     @Suppress("DEPRECATION")
                     val rotation = windowManager.defaultDisplay.rotation * 90
                     val accepted = camera.focusAtPreview(event.x / cameraPreview.width.coerceAtLeast(1),
-                        event.y / cameraPreview.height.coerceAtLeast(1), rotation)
-                    statusDetail.text = if (accepted) "Focus point set" else "Tap focus unavailable on this lens"
+                        event.y / cameraPreview.height.coerceAtLeast(1), rotation,
+                        previewBufferSize?.let { it.width.toFloat() / it.height } ?: 16f / 9f)
+                    if (accepted) {
+                        val point = floatArrayOf(event.x, event.y)
+                        cameraPreview.matrix.mapPoints(point)
+                        focusIndicator.animate().cancel()
+                        focusIndicator.x = cameraPreview.left + point[0] - focusIndicator.width / 2f
+                        focusIndicator.y = cameraPreview.top + point[1] - focusIndicator.height / 2f
+                        focusIndicator.alpha = 1f
+                        focusIndicator.visibility = View.VISIBLE
+                        focusIndicator.animate().alpha(0f).setStartDelay(650L).setDuration(220L)
+                            .withEndAction { focusIndicator.visibility = View.INVISIBLE }
+                    } else {
+                        statusDetail.text = "Tap to focus is unavailable in the current camera mode."
+                    }
                 }
+                cameraPreview.performClick()
                 return true
             }
         })
+        val toggleControls = View.OnClickListener {
+            if (topControls.visibility == View.VISIBLE) {
+                topControls.visibility = View.INVISIBLE
+                bottomControls.visibility = View.INVISIBLE
+                mainHandler.postDelayed(restorePreviewControls, PREVIEW_CONTROLS_HIDE_MS)
+            } else {
+                showPreviewControls()
+            }
+        }
+        cameraPreview.setOnClickListener(toggleControls)
+        previewContainer.setOnClickListener(toggleControls)
         // Also handle pinch on the preview surface itself
         cameraPreview.setOnTouchListener { _, event ->
             scaleGestureDetector.onTouchEvent(event)
             focusGestures.onTouchEvent(event)
-            if (event.actionMasked == MotionEvent.ACTION_UP) cameraPreview.performClick()
             true
         }
+    }
+
+    private fun showPreviewControls() {
+        mainHandler.removeCallbacks(restorePreviewControls)
+        topControls.visibility = View.VISIBLE
+        bottomControls.visibility = View.VISIBLE
     }
 
     // ─────────────────────────── Lens switching ───────────────────────────
@@ -761,6 +869,12 @@ class MainActivity : Activity() {
             statusDetail.text = "Stop the USB stream before changing camera"
             return
         }
+        if (camera.canSwitchLensInSession(lens)) {
+            camera.switchLens(lens)
+            currentLens = lens
+            buildLensButtons()
+            return
+        }
         // Turn off torch when switching cameras
         if (torchOn) {
             torchOn = false
@@ -773,9 +887,10 @@ class MainActivity : Activity() {
             encoder.stop()
         }
         currentLens = lens
+        configurePreviewBuffer()
         runCatching { camera.switchLens(lens) }.onFailure { error ->
             Log.e("shin", "Lens switch failed", error)
-            statusDetail.text = error.message ?: "Lens switch failed"
+            statusDetail.text = "Couldn’t open ${lens.displayName}. Try another lens."
         }
         // If we were streaming, re-create the encoder and re-attach after the camera settles.
         // MediaCodecList probing is heavy; never run encoder.start() on the UI thread.
@@ -796,8 +911,8 @@ class MainActivity : Activity() {
                     result.onFailure { e ->
                         Log.e("shin", "Failed to restart encoder after lens switch", e)
                         mainHandler.post {
-                            statusText.text = "Encoder error"
-                            statusDetail.text = e.message ?: "Unknown"
+                            statusText.text = "Video couldn’t restart"
+                            statusDetail.text = "Try another lens or choose a lower video quality in Settings."
                         }
                     }
                 }, "shinLensRestart").apply { isDaemon = true; start() }
@@ -806,15 +921,6 @@ class MainActivity : Activity() {
             mainHandler.postDelayed(restart, LENS_RESTART_DELAY_MS)
         }
         buildLensButtons()
-    }
-
-    private fun flipCamera() {
-        val target = if (currentLens.isFrontFacing) {
-            availableLenses.firstOrNull { it.isBackFacing } ?: return
-        } else {
-            availableLenses.firstOrNull { it.isFrontFacing } ?: return
-        }
-        selectLens(target)
     }
 
     private fun cancelLensRestart() {
@@ -829,13 +935,13 @@ class MainActivity : Activity() {
         if (keepScreenOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             btnKeepScreenOn.text = "STAY ✓"
-            btnKeepScreenOn.setBackgroundResource(R.drawable.bg_btn_accent)
+            btnKeepScreenOn.setBackgroundResource(R.drawable.bg_minimal_pill_active)
             btnKeepScreenOn.setTextColor(getColor(R.color.os_black))
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             btnKeepScreenOn.text = "STAY"
             btnKeepScreenOn.setTextColor(getColor(R.color.os_text_secondary))
-            btnKeepScreenOn.setBackgroundResource(R.drawable.bg_btn_ghost)
+            btnKeepScreenOn.setBackgroundResource(R.drawable.bg_minimal_pill)
         }
     }
 
@@ -850,13 +956,10 @@ class MainActivity : Activity() {
     }
 
     private fun setTorchUi(enabled: Boolean) {
-        if (enabled) {
-            btnTorch.setBackgroundResource(R.drawable.bg_btn_accent)
-            btnTorch.setTextColor(getColor(R.color.os_black))
-        } else {
-            btnTorch.setBackgroundResource(R.drawable.bg_btn_ghost)
-            btnTorch.setTextColor(getColor(R.color.os_text_secondary))
-        }
+        btnTorch.contentDescription = getString(if (enabled) R.string.torch_turn_off else R.string.torch_turn_on)
+        val pill = getDrawable(if (enabled) R.drawable.bg_minimal_pill_active else R.drawable.bg_minimal_pill)
+        btnTorch.background = InsetDrawable(pill, resources.getDimensionPixelSize(R.dimen.os_spacing_xs))
+        btnTorch.imageTintList = getColorStateList(if (enabled) R.color.os_black else R.color.os_text_primary)
     }
 
     // ─────────────────────────── Zoom ───────────────────────────
@@ -880,7 +983,7 @@ class MainActivity : Activity() {
         // alive; without this, each beacon paid removeAllViews() + N TextView
         // inflations on the UI thread even when nothing changed.
         val renderKeys = devices.map { device ->
-            "${device.sourceInstanceId}|${device.displayLabel}|${device.isUsb}|${device.busy}|${device.bitrateMbps}|${advertisedReservationId == device.sourceInstanceId}|$phoneConnected"
+            "${device.sourceInstanceId}|${device.displayLabel}|${device.isUsb}|${device.bitrateMbps}|${slotAvailabilityLabel(device, advertisedReservationId == device.sourceInstanceId)}"
         }
         if (renderKeys == lastObsSlotRenderKeys) return
         lastObsSlotRenderKeys = renderKeys
@@ -928,7 +1031,6 @@ class MainActivity : Activity() {
                     else R.drawable.bg_minimal_pill
                 )
                 alpha = if (enabled) 1f else 0.45f
-                isEnabled = enabled
                 minHeight = resources.getDimensionPixelSize(R.dimen.os_control_btn_size)
                 setPadding(
                     resources.getDimensionPixelSize(R.dimen.os_spacing_lg),
@@ -942,10 +1044,12 @@ class MainActivity : Activity() {
                 ).apply {
                     marginEnd = resources.getDimensionPixelSize(R.dimen.os_spacing_sm)
                 }
-                if (enabled) {
-                    val sourceId = device.sourceInstanceId
-                    setOnClickListener {
-                        val latest = currentDevices.firstOrNull { it.sourceInstanceId == sourceId } ?: device
+                setOnClickListener {
+                    val latest = currentDevices.firstOrNull { it.sourceInstanceId == device.sourceInstanceId }
+                    if (latest == null) {
+                        statusText.text = "OBS source unavailable"
+                        statusDetail.text = "Check that OBS is open and both devices are on the same network."
+                    } else {
                         reserveForSlot(latest)
                     }
                 }
@@ -955,8 +1059,16 @@ class MainActivity : Activity() {
     }
 
     private fun reserveForSlot(device: DiscoveredObsDevice) {
-        if (device.busy && advertisedReservationId != device.sourceInstanceId) return
-        selectedObsHost = device.host
+        if (device.busy && advertisedReservationId != device.sourceInstanceId) {
+            statusDetail.text = "${device.displayLabel} is in use. Choose another source or free it in OBS."
+            return
+        }
+        if (reservedBy == device.sourceInstanceId) {
+            if (!phoneConnected) {
+                statusDetail.text = "OBS accepted ${device.displayLabel}. Waiting for video to start."
+            }
+            return
+        }
 
         // UI-initiated selection is pending-only: it is advertised so the
         // matching OBS instance can POST /reserve, but it is not busy and
@@ -969,11 +1081,14 @@ class MainActivity : Activity() {
             stopStream(updateStatus = false)
         }
 
-        if (selectForSource(device.sourceInstanceId, device.displayLabel, device.bitrateMbps)) {
+        if (selectForSource(device.sourceInstanceId, device.displayLabel, device.bitrateMbps, device.host)) {
+            obsStartupError = null
             statusText.text = "Selected ${device.displayLabel}"
             statusDetail.text = "Waiting for OBS acknowledgement"
             renderDisconnectVisibility()
             renderObsSlots(currentDevices)
+        } else {
+            statusDetail.text = "Disconnect from the current OBS source before switching to ${device.displayLabel}."
         }
     }
 
@@ -983,7 +1098,8 @@ class MainActivity : Activity() {
     ): String {
         return when {
             reservedForThisPhone && phoneConnected -> "Live"
-            reservedForThisPhone -> "Reserved"
+            reservedForThisPhone && reservedBy == device.sourceInstanceId -> "Waiting for video"
+            reservedForThisPhone -> "Connecting"
             device.busy -> "Busy"
             else -> "Available"
         }
@@ -993,11 +1109,12 @@ class MainActivity : Activity() {
         val uri: Uri = intent?.data ?: return
         val sourceInstanceId = uri.getQueryParameter("sourceInstanceId")?.trim().orEmpty()
         if (sourceInstanceId.isNotBlank()) {
-            selectedObsHost = uri.getQueryParameter("host")?.trim()?.ifEmpty { null }
+            val host = uri.getQueryParameter("host")?.trim()?.ifEmpty { null }
             val slotLabel = uri.getQueryParameter("slotLabel")?.trim().orEmpty()
             val bitrateMbps = uri.getQueryParameter("bitrateMbps")?.toIntOrNull()
                 ?.coerceIn(StreamConfig.MIN_BITRATE_MBPS, StreamConfig.MAX_BITRATE_MBPS)
-            if (selectForSource(sourceInstanceId, slotLabel, bitrateMbps)) {
+            if (selectForSource(sourceInstanceId, slotLabel, bitrateMbps, host)) {
+                obsStartupError = null
                 statusText.text = "Selected ${slotLabel.ifBlank { "OBS computer" }}"
                 statusDetail.text = "Waiting for OBS acknowledgement"
                 renderDisconnectVisibility()
@@ -1027,6 +1144,7 @@ class MainActivity : Activity() {
         val generation = callerGeneration + 1
         callerGeneration = generation
         val thread = Thread({
+            var connected = false
             try {
                 streamClient.connect(
                     url = target.toSrtCallerUrl(),
@@ -1035,6 +1153,7 @@ class MainActivity : Activity() {
                     height = streamConfig.height,
                     fps = streamConfig.fps,
                 )
+                connected = true
                 synchronized(callerLifecycleLock) {
                     check(callerGeneration == generation) { "SRT caller connection was cancelled" }
                     adaptiveSession = -1L
@@ -1050,6 +1169,7 @@ class MainActivity : Activity() {
                     showLiveState(target.name)
                 }
             } catch (error: Throwable) {
+                Log.e("shin", "Could not start OBS stream", error)
                 synchronized(callerLifecycleLock) {
                     if (callerGeneration == generation) {
                         streamClient.disconnect()
@@ -1060,8 +1180,13 @@ class MainActivity : Activity() {
                     if (callerGeneration != generation) return@post
                     startPreviewIfAllowed()
                     startPhoneServerIfAllowed()
-                    statusText.text = "Connection failed"
-                    statusDetail.text = error.message ?: "Unknown error"
+                    if (connected) {
+                        statusText.text = "Camera stream couldn’t start"
+                        statusDetail.text = "Close other apps using the camera or choose a lower video quality in Settings."
+                    } else {
+                        statusText.text = "Couldn’t connect to ${target.name}"
+                        statusDetail.text = "Check that OBS is listening and both devices are on the same network."
+                    }
                 }
             } finally {
                 if (callerConnectThread === Thread.currentThread()) {
@@ -1150,6 +1275,7 @@ class MainActivity : Activity() {
         val generation = listenerGeneration + 1
         listenerGeneration = generation
         phoneServerRunning = true
+        obsStartupError = null
         phoneConnected = false
         activeTargetName = null
         statusText.text = getString(R.string.status_ready)
@@ -1229,16 +1355,24 @@ class MainActivity : Activity() {
                         }
                     }
 
-                    if (listenResult.isFailure && isListenerActive(generation)) {
-                        val error = listenResult.exceptionOrNull()
+                    val startupError = listenResult.exceptionOrNull()
+                    if (startupError != null && isListenerActive(generation)) {
+                        Log.w("shin", "OBS listener attempt failed", startupError)
+                        val mediaStartupFailed = phoneConnected
                         if (streamConfig.requiresUsb) {
                             highRoute = null
-                            highModeError = "USB high-mode startup failed: ${error?.message}. Check USB device binding and reserve again, or explicitly select SDR."
+                            highModeError = "Check USB tethering, then select this phone in OBS again. You can also switch to SDR in Settings."
                         }
                         runOnUiThread {
                             if (!isListenerActive(generation)) return@runOnUiThread
-                            statusText.text = "Listener error"
-                            statusDetail.text = error?.message ?: "Unknown"
+                            statusText.text = if (mediaStartupFailed) "Camera stream couldn’t start" else "Couldn’t start the OBS stream"
+                            val message = highModeError ?: if (mediaStartupFailed) {
+                                "Close other apps using the camera or choose a lower video quality in Settings."
+                            } else {
+                                "Retrying. If this continues, close other OpenStream builds and check the listening port in Settings."
+                            }
+                            obsStartupError = message
+                            statusDetail.text = message
                         }
                         try {
                             Thread.sleep(LISTENER_RETRY_MS)
@@ -1255,12 +1389,16 @@ class MainActivity : Activity() {
                         runOnUiThread {
                             if (!isListenerActive(generation)) return@runOnUiThread
                             hideLiveState()
-                            statusText.text = getString(R.string.status_ready)
-                            statusDetail.text = highModeError ?: reservedSlotLabel?.let { "Holding $it for reconnect" }
-                                ?: getString(R.string.status_waiting)
+                            if (startupError == null) {
+                                statusText.text = getString(R.string.status_ready)
+                                statusDetail.text = highModeError ?: reservedSlotLabel?.let { "Holding $it for reconnect" }
+                                    ?: getString(R.string.status_waiting)
+                            }
                         }
                     }
                 }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
             } finally {
                 if (listenerThread === Thread.currentThread()) {
                     listenerThread = null
@@ -1376,22 +1514,24 @@ class MainActivity : Activity() {
     @Synchronized
     private fun selectForSource(
         sourceInstanceId: String,
-        slotLabel: String = "",
-        bitrateMbps: Int? = null,
+        slotLabel: String,
+        bitrateMbps: Int?,
+        obsHost: String?,
     ): Boolean {
         val selection = ReservationSelection(
             sourceInstanceId = sourceInstanceId,
             slotLabel = slotLabel,
             bitrateMbps = bitrateMbps,
-            obsHost = selectedObsHost,
+            obsHost = obsHost,
         )
         if (!reservationState.beginSelection(selection)) return false
+        selectedObsHost = obsHost
         useStreamBitrate(bitrateMbps)
         reservationGeneration += 1
         renderDisconnectVisibility()
         if (phoneConnected) {
             cancelReservationRelease()
-        } else {
+        } else if (reservationState.pendingSourceInstanceId == sourceInstanceId) {
             schedulePendingRelease(sourceInstanceId)
         }
         return true
@@ -1472,8 +1612,10 @@ class MainActivity : Activity() {
                         reservationState.confirmedReservation == null
                     ) {
                         selectedObsHost = null
-                        statusText.text = "Connection timed out"
-                        statusDetail.text = "Choose an OBS slot to try again"
+                        statusText.text = "OBS didn’t respond"
+                        obsStartupError = "In the OpenStream dock in OBS, select this phone for the source, then try again."
+                        statusDetail.text = obsStartupError
+                        renderObsSlots(currentDevices)
                     }
                 }
             }
@@ -1498,8 +1640,10 @@ class MainActivity : Activity() {
                         reservationState.pendingSelection == null
                     ) {
                         selectedObsHost = null
-                        statusText.text = "Disconnected"
-                        statusDetail.text = "Choose an OBS slot to reconnect"
+                        statusText.text = "OBS video connection timed out"
+                        obsStartupError = "Check the source status in the OpenStream dock, then select the source again."
+                        statusDetail.text = obsStartupError
+                        renderObsSlots(currentDevices)
                     }
                 }
             }
@@ -1525,8 +1669,10 @@ class MainActivity : Activity() {
     }
 
     private fun showLiveState(targetName: String) {
+        obsStartupError = null
         liveBadge.visibility = View.VISIBLE
         btnStop.visibility = View.VISIBLE
+        previewPaused.visibility = if (streamConfig.requiresUsb) View.VISIBLE else View.GONE
         startLiveDotAnimation()
         statusText.text = getString(R.string.status_streaming, targetName)
         statusText.setTextColor(getColor(R.color.os_text_primary))
@@ -1534,6 +1680,7 @@ class MainActivity : Activity() {
     }
 
     private fun hideLiveState() {
+        previewPaused.visibility = View.GONE
         liveBadge.visibility = View.GONE
         streamInfoChip.visibility = View.GONE
         stopLiveDotAnimation()
@@ -1561,10 +1708,11 @@ class MainActivity : Activity() {
             // A projection token cannot be reused on reconnect, and camera capture needs a visible activity.
             phoneServerRunning = false
             listenerGeneration += 1
-            mainHandler.post {
+            val updateUi = {
                 findViewById<TextView>(R.id.btnStreamSource).text = "Source · Camera"
                 statusDetail.text = "Screen sharing ended. Reconnect and grant consent to share again."
             }
+            if (Looper.myLooper() == Looper.getMainLooper()) updateUi() else mainHandler.post(updateUi)
         }
     }
 
@@ -1638,7 +1786,12 @@ class MainActivity : Activity() {
             checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
             cameraPreview.holder.surface.isValid
         ) {
-            camera.startPreview()
+            configurePreviewBuffer()
+            val size = previewBufferSize
+            val frame = cameraPreview.holder.surfaceFrame
+            if (size == null || (frame.width() == size.width && frame.height() == size.height)) {
+                camera.startPreview()
+            }
         }
     }
 
@@ -1649,20 +1802,6 @@ class MainActivity : Activity() {
         if (missing.isNotEmpty()) {
             requestPermissions(missing.toTypedArray(), 100)
         }
-    }
-
-    private fun connectionTargetFromSettings(): ConnectionTarget {
-        val settingsPrefs = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
-        val host = settingsPrefs.getString(SettingsActivity.KEY_OBS_HOST, ConnectionTarget.DEFAULT_HOST)
-            ?.trim().orEmpty().ifBlank { ConnectionTarget.DEFAULT_HOST }
-        val port = settingsPrefs.getInt(SettingsActivity.KEY_OBS_PORT, ConnectionTarget.DEFAULT_PORT)
-        val latencyMs = settingsPrefs.getInt(SettingsActivity.KEY_LATENCY, ConnectionTarget.DEFAULT_LATENCY_MS)
-        return ConnectionTarget(
-            name = ConnectionTarget.DEFAULT_NAME,
-            host = host,
-            port = port.coerceIn(1, 65535),
-            latencyMs = latencyMs.coerceIn(80, 200),
-        )
     }
 
     // ─────────────────────────── Display off (screen off while streaming) ───────────────────────────
@@ -1680,7 +1819,7 @@ class MainActivity : Activity() {
             // Ensure screen stays on even when dimmed
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             btnScreenOff.text = "DISPLAY ✓"
-            btnScreenOff.setBackgroundResource(R.drawable.bg_btn_accent)
+            btnScreenOff.setBackgroundResource(R.drawable.bg_minimal_pill_active)
             btnScreenOff.setTextColor(getColor(R.color.os_black))
         } else {
             // Restore original brightness
@@ -1693,7 +1832,7 @@ class MainActivity : Activity() {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
             btnScreenOff.text = "DISPLAY"
-            btnScreenOff.setBackgroundResource(R.drawable.bg_btn_ghost)
+            btnScreenOff.setBackgroundResource(R.drawable.bg_minimal_pill)
             btnScreenOff.setTextColor(getColor(R.color.os_text_secondary))
         }
     }
@@ -1715,14 +1854,7 @@ class MainActivity : Activity() {
         }
         // Re-create the advertiser with new port
         phoneAdvertiser.stop()
-        phoneAdvertiser = PhoneDiscoveryAdvertiser(
-            context = this,
-            config = streamConfig,
-            port = currentPort,
-            busyProvider = { isPhoneBusy() },
-            reservedByProvider = { advertisedReservationId },
-            selectedObsHostProvider = { selectedObsHost },
-        )
+        phoneAdvertiser = createPhoneAdvertiser()
         phoneAdvertiser.start()
         if (wasListenerMode) {
             startPhoneServerIfAllowed()
@@ -1731,41 +1863,59 @@ class MainActivity : Activity() {
 
     // ─────────────────────────── Preview aspect ratio fix ───────────────────────────
 
-    private fun adjustPreviewAspectRatio() {
-        // Camera outputs in landscape (e.g. 1920x1080) but phone is portrait
-        // The preview surface should match the camera aspect ratio to avoid stretching
-        val cameraAspect = streamConfig.width.toFloat() / streamConfig.height.toFloat()
-        // In portrait, the preview aspect should be height/width = 16/9
-        val targetAspect = cameraAspect // = 16:9
+    private fun configurePreviewBuffer() {
+        val manager = getSystemService(CameraManager::class.java)
+        val characteristics = runCatching { manager.getCameraCharacteristics(camera.selectedCameraId()) }
+            .getOrNull() ?: return
+        val sizes = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(SurfaceHolder::class.java).orEmpty()
+        val previewSizes = sizes.filter { maxOf(it.width, it.height) <= 1920 && minOf(it.width, it.height) <= 1080 }
+        val size = previewSizes.ifEmpty { sizes.toList() }.minWithOrNull(
+            compareBy<Size> { kotlin.math.abs(it.width.toFloat() / it.height - 16f / 9f) }
+                .thenBy { kotlin.math.abs(it.width.toLong() * it.height - 1920L * 1080) },
+        ) ?: return
+        previewSensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        if (previewBufferSize != size) {
+            previewBufferSize = size
+            cameraPreview.holder.setFixedSize(size.width, size.height)
+        }
+        adjustPreviewAspectRatio()
+    }
 
+    private fun adjustPreviewAspectRatio() {
         val containerWidth = previewContainer.width
         val containerHeight = previewContainer.height
         if (containerWidth == 0 || containerHeight == 0) return
 
-        val containerAspect = containerWidth.toFloat() / containerHeight.toFloat()
-        // In portrait, we want the preview to fill width and adjust height
-        val targetWidth: Int
-        val targetHeight: Int
-        if (containerAspect > (1f / targetAspect)) {
-            // Container is wider than needed — match height, crop width
-            targetHeight = containerHeight
-            targetWidth = (containerHeight / targetAspect).toInt()
-        } else {
-            // Container is taller than needed — match width, crop height
-            targetWidth = containerWidth
-            targetHeight = (containerWidth * targetAspect).toInt()
-        }
+        val bufferAspect = previewBufferSize?.let { it.width.toFloat() / it.height } ?: 16f / 9f
+        val displayRotation = (cameraPreview.display?.rotation ?: 0) * 90
+        val swapsDimensions = (previewSensorOrientation - displayRotation) % 180 != 0
+        val previewAspect = if (swapsDimensions) 1f / bufferAspect else bufferAspect
+        val targetWidth = minOf(containerWidth, (containerHeight * previewAspect).toInt()).coerceAtLeast(1)
+        val targetHeight = minOf(containerHeight, (containerWidth / previewAspect).toInt()).coerceAtLeast(1)
 
         val lp = cameraPreview.layoutParams as FrameLayout.LayoutParams
+        if (lp.width == targetWidth && lp.height == targetHeight && lp.gravity == Gravity.CENTER) return
         lp.width = targetWidth
         lp.height = targetHeight
         lp.gravity = Gravity.CENTER
         cameraPreview.layoutParams = lp
     }
 
-    // ─────────────────────────── Nav bar insets (3-button nav fix) ───────────────────────────
+    // ─────────────────────────── System bar insets ───────────────────────────
 
-    private fun setupNavBarInsets() {
+    private fun setupWindowInsets() {
+        val content = findViewById<View>(R.id.mainContent)
+        content.setOnApplyWindowInsetsListener { view, insets ->
+            val safeArea = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            } else {
+                @Suppress("DEPRECATION")
+                insets.systemWindowInsets
+            }
+            view.setPadding(safeArea.left, safeArea.top, safeArea.right, 0)
+            insets
+        }
         bottomControls.setOnApplyWindowInsetsListener { view, insets ->
             val navBarHeight = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 insets.getInsets(WindowInsets.Type.systemBars()).bottom
@@ -1777,15 +1927,15 @@ class MainActivity : Activity() {
                 view.paddingLeft,
                 view.paddingTop,
                 view.paddingRight,
-                resources.getDimensionPixelSize(R.dimen.os_spacing_xl) + navBarHeight,
+                resources.getDimensionPixelSize(R.dimen.os_spacing_md) + navBarHeight,
             )
             insets
         }
-        // Request insets
-        bottomControls.requestApplyInsets()
+        content.requestApplyInsets()
     }
 
     companion object {
+        private const val PREVIEW_CONTROLS_HIDE_MS = 4_000L
         private const val RECONNECT_RESERVATION_MS = 45_000L
         private const val IDENTIFY_OVERLAY_MS = 3_000L
         private const val LENS_RESTART_DELAY_MS = 500L
@@ -1793,7 +1943,7 @@ class MainActivity : Activity() {
         private const val LISTENER_POLL_MS = 250L
         private const val LISTENER_RETRY_MS = 750L
         private const val LISTENER_STOP_TIMEOUT_MS = 2_000L
-        private const val SETTINGS_REQUEST_CODE = 200
+        private const val SCREEN_FRAME_REPEAT_US = 100_000L
         private val REQUIRED_PERMISSIONS = arrayOf(
             Manifest.permission.CAMERA,
             Manifest.permission.RECORD_AUDIO,

@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1920,height=1080" />
+<title>starting soon — signal check</title>
+<!--
+  Starting Soon "Signal Check" — looping stream scene (1920×1080).
+
+  • OBS → Sources → Browser → Local file → index.html, width 1920, height 1080 → loops forever.
+  • `npm run render` → seamless MP4 in ./renders (OBS Media Source, tick Loop).
+  • URL overrides: ?line1=be%20right&line2=back&badge=on%20a%20break&status=afk&countdown=10
+  • Edit CONFIG below for your own text, ticker and countdown.
+-->
+<style>
+@font-face{font-family:"Geist Pixel";src:url("assets/fonts/GeistPixel.woff2") format("woff2");font-weight:100 900}
+@font-face{font-family:Geist;src:url("assets/fonts/Geist.woff2") format("woff2");font-weight:100 900}
+@font-face{font-family:"Geist Mono";src:url("assets/fonts/GeistMono.woff2") format("woff2");font-weight:100 900}
+:root{
+  --bg:#07080b;--panel:#0a0d12;--ink:#e9edf1;--ink-2:#c6ccd2;--mute:#8d949c;--faint:#5c636b;
+  --line:#e9edf115;--line-2:#e9edf12e;
+  --amber:#ffb020;--amber-2:#ffd27a;--cyan:#59d6e8;--red:#ff4d3d;--green:#57d78a;
+  --sans:Geist,ui-sans-serif,system-ui,sans-serif;
+  --mono:"Geist Mono",ui-monospace,monospace;
+  --pixel:"Geist Pixel","Geist Mono",ui-monospace,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;width:1920px;height:1080px;overflow:hidden;background:var(--bg);color:var(--ink);font-family:var(--sans);-webkit-font-smoothing:antialiased}
+#stage{position:relative;width:1920px;height:1080px;overflow:hidden;background:var(--bg)}
+
+/* ── backdrop: grid + glow + test-card reticle ─────── */
+.bg{position:absolute;inset:0;background:
+  radial-gradient(58% 52% at 50% 40%,#101826 0%,transparent 70%),
+  radial-gradient(40% 34% at 50% 46%,#14243355 0%,transparent 80%),
+  var(--bg)}
+.grid{position:absolute;inset:0;background:
+  linear-gradient(#e9edf108 1px,transparent 1px),
+  linear-gradient(90deg,#e9edf108 1px,transparent 1px);background-size:96px 96px}
+.reticle{position:absolute;left:960px;top:520px;width:920px;height:920px;margin:-460px 0 0 -460px;opacity:.14;will-change:transform}
+
+/* ── SMPTE bars strip ──────────────────────────────── */
+.bars{position:absolute;top:0;left:0;right:0;height:12px;display:flex;box-shadow:0 2px 24px #00000080}
+.bars i{flex:1;opacity:.92}
+.bars i:nth-child(1){background:#a8a8a8}.bars i:nth-child(2){background:#c3c32d}
+.bars i:nth-child(3){background:#2dc3c3}.bars i:nth-child(4){background:#2dc32d}
+.bars i:nth-child(5){background:#c32dc3}.bars i:nth-child(6){background:#c32d2d}
+.bars i:nth-child(7){background:#2d2dc3}
+.bars-shadow{position:absolute;top:12px;left:0;right:0;height:26px;background:linear-gradient(180deg,#00000066,transparent)}
+
+/* ── header ────────────────────────────────────────── */
+.top{position:absolute;left:84px;right:84px;top:58px;display:flex;align-items:center;justify-content:space-between;z-index:5}
+.brand{display:flex;align-items:baseline;gap:16px}
+.brand b{font:400 34px/1 var(--pixel);letter-spacing:.02em;color:var(--ink)}
+.brand span{font:16px var(--mono);letter-spacing:.14em;color:var(--faint);text-transform:uppercase}
+.status{display:inline-flex;align-items:center;gap:12px;padding:10px 18px;border-radius:999px;border:1px solid var(--line-2);background:#07080b88;font:500 16px/1 var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--ink-2)}
+.status i{width:11px;height:11px;border-radius:50%;background:var(--amber);box-shadow:0 0 12px #ffb02088}
+.status.live i{background:var(--green);box-shadow:0 0 12px #57d78a88}
+
+/* ── main column ───────────────────────────────────── */
+.wrap{position:absolute;left:240px;right:240px;top:212px;z-index:4}
+.rowline{display:flex;align-items:center;justify-content:space-between}
+.badge{display:inline-flex;align-items:center;gap:12px;color:var(--amber-2);font:500 18px/1 var(--mono);letter-spacing:.22em;text-transform:uppercase}
+.badge i{width:14px;height:14px;background:var(--amber);box-shadow:0 0 14px #ffb02066}
+.sig{font:16px var(--mono);letter-spacing:.14em;color:var(--faint);text-transform:uppercase}
+
+h1{margin:26px 0 0;font:400 196px/.98 var(--pixel);letter-spacing:.005em;color:var(--ink);
+   text-shadow:2px 0 #ff4d3d26,-2px 0 #59d6e826}
+h1 .ln{display:block;white-space:pre}
+h1 .tail{display:inline-flex;align-items:baseline}
+.cur{display:inline-block;width:.42em;height:.72em;margin-left:.1em;background:var(--amber);vertical-align:-.02em;box-shadow:0 0 34px #ffb02066}
+
+.count{display:none;margin:18px 0 0;font:500 92px/1 var(--mono);letter-spacing:.06em;color:var(--amber);text-shadow:0 0 40px #ffb02040;font-variant-numeric:tabular-nums}
+
+.type{margin:26px 0 0;font:24px/1.4 var(--mono);letter-spacing:.04em;color:var(--ink-2)}
+.type .p{color:var(--faint)}
+code{display:inline-block;font:inherit;color:var(--ink);white-space:pre}
+.caret{display:inline-block;width:.55em;height:1.05em;margin-left:3px;vertical-align:-.18em;background:var(--amber)}
+
+/* ── audio panel ───────────────────────────────────── */
+.panel{margin-top:52px;padding:26px 32px 30px;border:1px solid var(--line-2);border-radius:16px;background:#0a0d12b0;box-shadow:0 24px 60px #00000066}
+.panel-head{display:flex;align-items:baseline;justify-content:space-between;font:15px var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--faint)}
+.panel-head b{color:var(--ink-2);font-weight:500}
+.scope{display:block;width:100%;height:132px;margin-top:16px}
+.scope path{fill:none;stroke:var(--cyan);stroke-width:2.4;stroke-linejoin:round;filter:drop-shadow(0 0 8px #59d6e866)}
+.scope .mid{stroke:#e9edf114;stroke-width:1}
+.vu-row{display:flex;align-items:center;gap:22px;margin-top:20px}
+.vu-label{font:14px var(--mono);letter-spacing:.2em;color:var(--faint);text-transform:uppercase;white-space:nowrap}
+.vu{display:flex;gap:7px;flex:1}
+.vu i{flex:1;height:16px;border-radius:3px;background:#e9edf10d}
+.vu i.on.g{background:var(--green);box-shadow:0 0 10px #57d78a55}
+.vu i.on.a{background:var(--amber);box-shadow:0 0 10px #ffb02055}
+.vu i.on.r{background:var(--red);box-shadow:0 0 10px #ff4d3d55}
+.db{font:500 20px var(--mono);color:var(--ink-2);font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* ── corner registration marks ─────────────────────── */
+.mark{position:absolute;width:26px;height:26px;z-index:3;opacity:.5}
+.mark::before,.mark::after{content:"";position:absolute;background:#e9edf133}
+.mark::before{left:50%;top:0;bottom:0;width:1px}
+.mark::after{top:50%;left:0;right:0;height:1px}
+.mark.tl{left:48px;top:48px}.mark.tr{right:48px;top:48px}.mark.bl{left:48px;bottom:104px}.mark.br{right:48px;bottom:104px}
+
+/* ── ticker ────────────────────────────────────────── */
+.ticker{position:absolute;left:0;right:0;bottom:0;height:72px;border-top:1px solid var(--line-2);background:#07080bd9;overflow:hidden;z-index:5}
+.ticker-track{position:absolute;top:0;left:0;height:72px;display:flex;align-items:center;white-space:nowrap;will-change:transform}
+.ticker-seg{display:flex;align-items:center;font:500 18px/1 var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--ink-2)}
+.ticker-seg span{display:inline-flex;align-items:center;gap:24px;padding-right:24px}
+.ticker-seg span::before{content:"";width:9px;height:9px;background:var(--amber)}
+.ticker-edge{position:absolute;top:0;bottom:0;width:240px;z-index:2;pointer-events:none}
+.ticker-edge.l{left:0;background:linear-gradient(90deg,var(--bg),transparent)}
+.ticker-edge.r{right:0;background:linear-gradient(270deg,var(--bg),transparent)}
+
+/* ── crt overlays ──────────────────────────────────── */
+.crt{position:absolute;inset:0;pointer-events:none;background:repeating-linear-gradient(0deg,#00000030 0,#00000030 1px,transparent 1px,transparent 3px)}
+.scanband{position:absolute;left:0;right:0;top:0;height:150px;pointer-events:none;background:linear-gradient(180deg,transparent,#e9edf10f 45%,#e9edf11c 50%,#e9edf10f 55%,transparent);will-change:transform,opacity}
+.flicker{position:absolute;inset:0;pointer-events:none;background:#000;opacity:0}
+.grain{position:absolute;inset:0;opacity:.08;mix-blend-mode:overlay;pointer-events:none}
+.vignette{position:absolute;inset:0;background:radial-gradient(125% 95% at 50% 42%,transparent 55%,#000000b0 100%);pointer-events:none}
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="bg"></div>
+  <div class="grid"></div>
+
+  <svg class="reticle" id="reticle" viewBox="0 0 920 920" aria-hidden="true">
+    <g fill="none" stroke="#e9edf1">
+      <circle cx="460" cy="460" r="430" stroke-width="1.4"/>
+      <circle cx="460" cy="460" r="380" stroke-width="1" stroke-dasharray="2 16"/>
+      <circle cx="460" cy="460" r="300" stroke-width="1" stroke-dasharray="1 30"/>
+      <circle cx="460" cy="460" r="180" stroke-width="1"/>
+      <line x1="460" y1="10" x2="460" y2="910" stroke-width="1"/>
+      <line x1="10" y1="460" x2="910" y2="460" stroke-width="1"/>
+      <line x1="120" y1="120" x2="800" y2="800" stroke-width=".7" stroke-dasharray="4 22"/>
+      <line x1="800" y1="120" x2="120" y2="800" stroke-width=".7" stroke-dasharray="4 22"/>
+    </g>
+  </svg>
+
+  <div class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+  <div class="bars-shadow"></div>
+
+  <div class="mark tl"></div><div class="mark tr"></div><div class="mark bl"></div><div class="mark br"></div>
+
+  <header class="top">
+    <div class="brand"><b id="brand"></b><span id="brand-sub"></span></div>
+    <div class="status" id="status"><i></i><span id="status-text"></span></div>
+  </header>
+
+  <main class="wrap">
+    <div class="rowline">
+      <div class="badge"><i></i><span id="badge"></span></div>
+      <div class="sig" id="sig"></div>
+    </div>
+    <h1><span class="ln" id="t1"></span><span class="ln tail"><span id="t2"></span><span class="cur" id="cur"></span></span></h1>
+    <div class="count" id="count"></div>
+    <p class="type"><span class="p">// </span><code id="typing"></code><span class="caret" id="caret"></span></p>
+
+    <div class="panel">
+      <div class="panel-head"><b>AUDIO PREVIEW</b><span id="db">MASTER −00.0 dB</span></div>
+      <svg class="scope" id="scope" viewBox="0 0 1200 140" preserveAspectRatio="none">
+        <line class="mid" x1="0" y1="70" x2="1200" y2="70"/>
+        <path id="wave" d=""/>
+      </svg>
+      <div class="vu-row">
+        <span class="vu-label">MASTER</span>
+        <div class="vu" id="vu"></div>
+        <span class="db" id="db2">−00.0</span>
+      </div>
+    </div>
+  </main>
+
+  <footer class="ticker">
+    <div class="ticker-track" id="ticker"></div>
+    <div class="ticker-edge l"></div><div class="ticker-edge r"></div>
+  </footer>
+
+  <div class="crt"></div>
+  <div class="scanband" id="scanband"></div>
+  <div class="flicker" id="flicker"></div>
+  <svg class="grain" width="1920" height="1080" aria-hidden="true">
+    <filter id="n"><feTurbulence type="fractalNoise" baseFrequency=".8" numOctaves="2" seed="11" stitchTiles="stitch"/><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 .9 0"/></filter>
+    <rect width="100%" height="100%" filter="url(#n)"/>
+  </svg>
+  <div class="vignette"></div>
+</div>
+
+<script>
+/* ════════════════ EDIT ME ════════════════ */
+const CONFIG = {
+  loopSeconds: 30,                      // every motion repeats exactly within this
+  brand: 'OPENSTREAM',
+  brandSub: 'CH 01 · 1080p60',
+  status: 'standby',
+  badge: 'please stand by',
+  line1: 'STARTING',
+  line2: 'SOON',
+  countdownMinutes: 0,                  // > 0 shows a big T–MM:SS countdown
+  typing: ['aligning audio levels', 'buffering the hype train', 'polishing sixty frames', 'convincing the router', 'rewarming the coffee'],
+  ticker: ['starting soon — stay tuned', 'grab a drink', 'chat is open — say hi', 'lurkers welcome', 'hydrate'],
+};
+/* ═════════════════════════════════════════ */
+
+const qs = new URLSearchParams(location.search);
+for (const k of ['brand', 'brandSub', 'status', 'badge', 'line1', 'line2']) if (qs.has(k)) CONFIG[k] = qs.get(k);
+if (qs.has('countdown')) CONFIG.countdownMinutes = Number(qs.get('countdown')) || 0;
+const RENDER = qs.has('render');
+const T = CONFIG.loopSeconds, TAU = Math.PI * 2;
+const $ = (id) => document.getElementById(id);
+
+/* ── static content ── */
+$('brand').textContent = CONFIG.brand;
+$('brand-sub').textContent = CONFIG.brandSub;
+$('status-text').textContent = CONFIG.status;
+$('badge').textContent = CONFIG.badge;
+$('t1').textContent = CONFIG.line1;
+$('t2').textContent = CONFIG.line2;
+if (CONFIG.countdownMinutes > 0) $('count').style.display = 'block';
+
+/* seeded rng so every render is identical */
+function rng(seed) { return () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const ease = (x) => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const wrap = (v, m) => ((v % m) + m) % m;
+
+/* ── VU ladder ── */
+const VU_N = 22, vuSegs = [];
+{
+  const g = $('vu');
+  for (let i = 0; i < VU_N; i++) {
+    const el = document.createElement('i');
+    el.className = i < 14 ? 'g' : i < 18 ? 'a' : 'r';
+    vuSegs.push(el); g.appendChild(el);
+  }
+}
+
+/* ── ticker ── */
+const seg = () => `<div class="ticker-seg">${CONFIG.ticker.map((s) => `<span>${s}</span>`).join('')}</div>`;
+$('ticker').innerHTML = seg() + seg() + seg() + seg();
+let segW = 0, tickerLoops = 1;
+function measure() {
+  segW = $('ticker').firstElementChild.getBoundingClientRect().width;
+  const copies = Math.ceil(1920 / segW) + 2;
+  $('ticker').innerHTML = Array.from({ length: copies }, seg).join('');
+  tickerLoops = Math.max(1, Math.round((70 * T) / segW)); // ~70px/s, integer wraps per loop
+}
+
+/* ── title glitch ── */
+const GLYPHS = 'abcdefghijklmnopqrstuvwxyz#%&/<>_=+*01';
+const GLITCHES = [4.5, 12.5, 21.5];
+function glitchAt(t, src, off) {
+  for (const g0 of GLITCHES) {
+    const u = t - g0 - off;
+    if (u >= 0 && u < 0.7) {
+      const r = rng(Math.floor(t * 24) + 99);
+      let out = '';
+      for (let i = 0; i < src.length; i++) {
+        const settle = 0.15 + (i / src.length) * 0.5;
+        out += u > settle ? src[i] : GLYPHS[Math.floor(r() * GLYPHS.length)];
+      }
+      return { text: out, amt: 1 - u / 0.7 };
+    }
+  }
+  return { text: src, amt: 0 };
+}
+
+/* ── typewriter ── */
+function typingAt(t) {
+  const n = CONFIG.typing.length, slot = T / n, i = Math.floor(wrap(t, T) / slot) % n, u = wrap(t, T) - i * slot;
+  const s = CONFIG.typing[i], typeD = Math.min(1.5, s.length * 0.06), delD = 0.5, gap = 0.35;
+  let c;
+  if (u < gap) c = 0;
+  else if (u < gap + typeD) c = Math.ceil(((u - gap) / typeD) * s.length);
+  else if (u < slot - delD) c = s.length;
+  else c = Math.floor(((slot - u) / delD) * s.length);
+  const typing = u < gap + typeD || u > slot - delD;
+  return { text: s.slice(0, clamp(c, 0, s.length)), caret: typing || Math.floor(u * 2) % 2 === 0 };
+}
+
+/* ── countdown (browser: real time · render: scene time) ── */
+let cdStart = 0;
+function countdownAt(t) {
+  const total = CONFIG.countdownMinutes * 60;
+  if (total <= 0) return null;
+  const remaining = RENDER ? Math.max(0, total - wrap(t, T)) : Math.max(0, total - (performance.now() - cdStart) / 1000);
+  const m = Math.floor(remaining / 60), s = Math.floor(remaining % 60);
+  return { text: `T\u2013${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`, done: remaining <= 0 };
+}
+
+/* ── render one frame at time t ── */
+const stage = $('stage'), reticle = $('reticle'), scanband = $('scanband'), flicker = $('flicker'),
+  t1 = $('t1'), t2 = $('t2'), cur = $('cur'), wave = $('wave'), vuSegEls = vuSegs,
+  dbEl = $('db'), db2 = $('db2'), sigEl = $('sig'), countEl = $('count'),
+  typingEl = $('typing'), caretEl = $('caret'), statusBox = $('status'), statusText = $('status-text'), statusDot = statusBox.querySelector('i');
+let last1 = '', last2 = '', lastType = '', lastCd = '';
+
+function renderAt(time) {
+  const t = wrap(time, T), p = t / T;
+
+  // global crt flicker (13 cycles per loop)
+  flicker.style.opacity = (0.05 * (0.5 + 0.5 * Math.sin(TAU * 13 * p)) * (0.4 + 0.6 * Math.abs(Math.sin(TAU * p)))).toFixed(4);
+
+  // reticle: one slow revolution per loop
+  reticle.style.transform = `rotate(${(p * 360).toFixed(2)}deg)`;
+
+  // scan band: one pass per loop, faded at both ends
+  const q = wrap(p, 1);
+  scanband.style.transform = `translateY(${(-160 + q * 1400).toFixed(1)}px)`;
+  scanband.style.opacity = (0.9 * Math.sin(Math.PI * q)).toFixed(3);
+
+  // title glitch + cursor
+  const g1 = glitchAt(t, CONFIG.line1, 0), g2 = glitchAt(t, CONFIG.line2, 0.25);
+  if (g1.text !== last1) { t1.textContent = g1.text; last1 = g1.text; }
+  if (g2.text !== last2) { t2.textContent = g2.text; last2 = g2.text; }
+  const o = (Math.max(g1.amt, g2.amt) * 6).toFixed(1);
+  t1.style.textShadow = g1.amt ? `${o}px 0 #ff4d3daa,-${o}px 0 #59d6e8aa` : '';
+  t2.style.textShadow = g2.amt ? `${o}px 0 #ff4d3daa,-${o}px 0 #59d6e8aa` : '';
+  cur.style.opacity = wrap(t, 1) < 0.55 ? 1 : 0;
+
+  // typewriter
+  const d = typingAt(t), dh = d.text + (d.caret ? '\u0001' : '');
+  if (dh !== lastType) { typingEl.textContent = d.text; caretEl.style.opacity = d.caret ? 1 : 0; lastType = dh; }
+
+  // countdown
+  const cd = countdownAt(t);
+  if (cd && cd.text !== lastCd) {
+    countEl.textContent = cd.text; lastCd = cd.text;
+    const live = cd.done;
+    statusBox.classList.toggle('live', live);
+    statusText.textContent = live ? 'going live' : CONFIG.status;
+  }
+
+  // signal readout (5 cycles per loop)
+  sigEl.textContent = `SIG ${(98.2 + 0.7 * Math.sin(TAU * 5 * p)).toFixed(1)}% · ${RENDER ? '30' : '60'}FPS`;
+
+  // oscilloscope: 12 carrier cycles + 3-cycle envelope per loop, noise on a 1s frame clock
+  const fr = Math.floor(wrap(t, 1) * 60), r = rng(fr * 977 + 1), N = 200, phase = TAU * 12 * p;
+  let pts = '';
+  for (let i = 0; i < N; i++) {
+    const x = i / (N - 1);
+    const env = 0.46 + 0.18 * Math.sin(TAU * 3 * p + x * 5.2);
+    const wob = Math.sin(phase + x * TAU * 9) * env;
+    const nz = (r() - 0.5) * 0.10;
+    const y = 70 - (wob + nz) * 56;
+    pts += `${i ? 'L' : 'M'}${(x * 1200).toFixed(1)} ${y.toFixed(1)}`;
+  }
+  wave.setAttribute('d', pts);
+
+  // VU ladder: 2 + 6 cycles per loop, per-frame flicker on the 1s noise clock
+  const lvl = clamp(10 + 4.5 * Math.sin(TAU * 2 * p) + 2.2 * Math.sin(TAU * 6 * p + 1.7) + (r() - 0.5) * 2.2, 1, VU_N);
+  for (let i = 0; i < VU_N; i++) vuSegEls[i].classList.toggle('on', i < lvl);
+  const db = (-30 + lvl * 1.35).toFixed(1);
+  dbEl.textContent = `MASTER \u2212${(Math.abs(db) < 10 ? '0' : '') + Math.abs(db).toFixed(1)} dB`;
+  db2.textContent = `\u2212${(Math.abs(db) < 10 ? '0' : '') + Math.abs(db).toFixed(1)}`;
+
+  // ticker: integer wraps per loop
+  $('ticker').style.transform = `translate3d(${(-wrap(p * tickerLoops * segW, segW)).toFixed(2)}px,0,0)`;
+}
+
+window.renderAt = renderAt;
+Promise.all(['400 196px "Geist Pixel"', '400 24px "Geist Mono"', '400 34px "Geist Pixel"'].map((f) => document.fonts.load(f))).then(() => document.fonts.ready).then(() => {
+  measure();
+  cdStart = performance.now();
+  renderAt(0);
+  window.__loop = T;
+  window.__ready = true;
+  if (!RENDER) {
+    const t0 = performance.now();
+    const tick = (now) => { renderAt((now - t0) / 1000); requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+  }
+});
+</script>
+</body>
+</html>

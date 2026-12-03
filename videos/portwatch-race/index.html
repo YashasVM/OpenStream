@@ -1,0 +1,1081 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>the race — portwatch vi · yash0.in</title>
+<!--
+  PortWatch VI "The Race" — yash0.in / starting-soon style.
+
+  • Open directly in a browser or OBS Browser Source (1920×1080 or any size).
+  • Fetches live data from https://portwatch-vi.xyz/data/tracker.json (refreshes every 60s),
+    with a built-in fallback snapshot so it works offline too.
+  • URL overrides:
+      ?name=yashas          (top-left brand name)
+      ?title=the%20race     (hero headline)
+      ?badge=leaderboard    (badge above title)
+      ?filter=all|gta|generic
+      ?sort=score|stars|active
+      ?stream=1             (compact OBS stream mode: hides filters, auto-scrolls leaderboard)
+      ?limit=6              (cap visible efforts in stream mode)
+-->
+<style>
+@font-face{font-family:"Geist Pixel";src:url("assets/fonts/GeistPixel.woff2") format("woff2");font-weight:100 900}
+@font-face{font-family:Geist;src:url("assets/fonts/Geist.woff2") format("woff2");font-weight:100 900}
+@font-face{font-family:"Geist Mono";src:url("assets/fonts/GeistMono.woff2") format("woff2");font-weight:100 900}
+:root{
+  --bg:#0b0b0c;
+  --panel:#111113;
+  --panel-2:#161619;
+  --ink:#f2f1ec;
+  --ink-2:#d6d3cc;
+  --mute:#b3aea6;
+  --faint:#857f77;
+  --line:#f2f1ec1a;
+  --line-2:#f2f1ec2e;
+  --accent:#ef5a00;
+  --accent-2:#ff8a3d;
+  --accent-dim:#ef5a0033;
+  --ok:#46c97d;
+  --warn:#f2b34b;
+  --danger:#e8564a;
+  --sans:Geist,ui-sans-serif,system-ui,sans-serif;
+  --mono:"Geist Mono",ui-monospace,monospace;
+  --pixel:"Geist Pixel","Geist Mono",ui-monospace,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;background:var(--bg);color:var(--ink)}
+body{
+  margin:0;background:var(--bg);color:var(--ink);
+  font-family:var(--sans);-webkit-font-smoothing:antialiased;
+  overflow-x:hidden;padding-bottom:84px;
+}
+a{color:inherit}
+
+/* ── fluted glass backdrop (from starting-soon / yash0.in) ── */
+.glass{position:fixed;inset:0 0 auto;height:680px;overflow:hidden;pointer-events:none;z-index:0}
+.glow{position:absolute;inset:-14%;background:
+  radial-gradient(42% 60% at 50% 0%,#ff8a3d 0%,transparent 70%),
+  radial-gradient(40% 55% at 18% 10%,#ef5a00 0%,transparent 72%),
+  radial-gradient(38% 50% at 84% 14%,#d2402e 0%,transparent 70%),
+  linear-gradient(180deg,#7a2c0c 0%,#3a1a2c 45%,var(--bg) 85%);
+  opacity:.74;will-change:transform,opacity}
+.sweep{position:absolute;top:-10%;left:0;width:520px;height:90%;background:
+  radial-gradient(50% 60% at 50% 20%,#ffb37acc 0%,#ff8a3d55 40%,transparent 72%);
+  mix-blend-mode:screen;will-change:transform,opacity}
+.ribs{position:absolute;inset:0 -40px;will-change:transform;background:
+  repeating-linear-gradient(90deg,#00000059 0,#00000014 7px,#ffffff10 17px,#ffffff1c 22px,#00000010 31px,#00000066 40px)}
+.fade{position:absolute;inset:0;background:
+  linear-gradient(180deg,#0b0b0c14 0%,#0b0b0c66 32%,#0b0b0ce0 60%,var(--bg) 84%)}
+.vignette{position:fixed;inset:0;background:
+  radial-gradient(120% 90% at 50% 35%,transparent 58%,#00000099 100%);
+  pointer-events:none;z-index:1}
+
+/* ── layout container ── */
+.shell{position:relative;z-index:2;max-width:1240px;margin:0 auto;padding:0 32px}
+
+/* ── top bar ── */
+.top{
+  display:flex;align-items:center;justify-content:space-between;gap:16px;
+  padding:28px 0 18px;
+}
+.brand{display:flex;align-items:baseline;gap:14px;text-decoration:none}
+.brand b{font:400 32px/1 var(--pixel);letter-spacing:-.015em;color:var(--ink)}
+.brand span{font:13px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:#f2f1ec9e}
+.top-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+.status{
+  display:inline-flex;align-items:center;gap:10px;padding:8px 14px;border-radius:999px;
+  border:1px solid var(--line-2);background:#0b0b0c80;backdrop-filter:blur(10px);
+  font:500 12px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--ink-2);
+}
+.status i{position:relative;width:9px;height:9px;border-radius:50%;background:var(--ok);flex-shrink:0}
+.status i::after{content:"";position:absolute;inset:0;border-radius:50%;box-shadow:0 0 0 var(--ring,0px) #46c97d55;opacity:var(--ringo,1)}
+.status.is-stale i{background:var(--warn)}
+.status.is-stale i::after{box-shadow:0 0 0 var(--ring,0px) #f2b34b55}
+.btn-ghost{
+  appearance:none;border:1px solid var(--line-2);background:#0b0b0c70;color:var(--ink-2);
+  font:500 12px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;
+  padding:8px 13px;border-radius:999px;cursor:pointer;backdrop-filter:blur(10px);
+  transition:border-color .15s,color .15s,background .15s;text-decoration:none;
+}
+.btn-ghost:hover{border-color:var(--accent-2);color:var(--ink);background:#ef5a0022}
+
+/* ── hero header ── */
+.hero{padding:26px 0 28px}
+.role{
+  display:inline-flex;align-items:center;gap:10px;padding:7px 13px;border-radius:8px;
+  background:#f2f1ec12;border:1px solid var(--line-2);color:var(--ink-2);
+  font:500 13px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;
+}
+.dot{width:9px;height:9px;border-radius:2.5px;background:var(--accent);box-shadow:0 0 0 4px #ef5a0033}
+.title-row{display:flex;align-items:flex-end;justify-content:space-between;gap:28px;flex-wrap:wrap;margin-top:12px}
+.title-block h1{
+  margin:0;font:400 clamp(54px,7vw,108px)/1.02 var(--pixel);letter-spacing:-.02em;
+  color:var(--ink);white-space:pre-wrap;
+}
+.title-block .cursor{
+  display:inline-block;width:.42em;height:.74em;margin-left:.08em;
+  background:var(--accent);vertical-align:-.04em;box-shadow:0 0 32px #ef5a0088;
+}
+.title-block .sub{
+  margin:14px 0 0;max-width:660px;font-size:17px;line-height:1.55;color:var(--mute);
+}
+.title-block .sub strong{color:var(--ink-2);font-weight:500}
+
+/* ── overall progress card (yash0.in glass card) ── */
+.overview{
+  margin-top:26px;padding:22px 24px 20px;border-radius:14px;
+  border:1px solid var(--line-2);background:#111113cc;backdrop-filter:blur(14px);
+  box-shadow:0 24px 60px #00000055;
+}
+.ov-top{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;flex-wrap:wrap}
+.ov-kicker{font:500 12px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin:0}
+.ov-big{display:flex;align-items:baseline;gap:6px;margin-top:8px}
+.ov-big b{font:400 68px/.92 var(--pixel);color:var(--ink);letter-spacing:-.02em}
+.ov-big span{font:400 28px/1 var(--pixel);color:var(--accent-2)}
+.ov-leader{margin:8px 0 0;font:14px/1.4 var(--mono);color:var(--mute)}
+.ov-leader a{color:var(--accent-2);text-decoration:none;border-bottom:1px solid #ff8a3d55}
+.ov-leader a:hover{color:var(--ink);border-color:var(--ink)}
+
+.ov-stats{display:grid;grid-template-columns:repeat(4,minmax(115px,1fr));gap:10px}
+.stat{
+  padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:#0b0b0c88;
+}
+.stat b{display:block;font:400 24px/1.1 var(--pixel);color:var(--ink);letter-spacing:-.01em}
+.stat small{display:block;margin-top:5px;font:11px/1.2 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--faint)}
+
+/* mega progress rail */
+.mega{margin-top:24px;padding-top:34px;position:relative}
+.mega-markers{position:absolute;left:0;right:0;top:0;height:30px;pointer-events:none}
+.mega-pin{
+  position:absolute;top:0;transform:translateX(-50%);pointer-events:auto;
+  display:inline-flex;align-items:center;gap:5px;padding:3px 7px;border-radius:6px;
+  border:1px solid var(--line-2);background:#161619ee;color:var(--ink-2);
+  font:500 11px/1 var(--mono);white-space:nowrap;text-decoration:none;
+  transition:border-color .15s,transform .15s;
+}
+.mega-pin::after{
+  content:"";position:absolute;left:50%;bottom:-7px;width:1px;height:7px;background:var(--line-2);
+}
+.mega-pin.is-lead{
+  border-color:var(--accent);background:#ef5a002b;color:var(--ink);
+  box-shadow:0 0 18px #ef5a0044;z-index:3;
+}
+.mega-pin.is-lead::after{background:var(--accent-2);height:9px;bottom:-9px}
+.mega-pin:hover{border-color:var(--accent-2);transform:translateX(-50%) translateY(-2px);z-index:4}
+
+.mega-track{
+  position:relative;height:12px;border-radius:999px;background:#f2f1ec12;
+  border:1px solid var(--line);overflow:hidden;
+}
+.mega-fill{
+  height:100%;width:0;border-radius:999px;
+  background:linear-gradient(90deg,#7a2c0c 0%,var(--accent) 55%,var(--accent-2) 100%);
+  box-shadow:0 0 22px #ef5a0088;transition:width .7s cubic-bezier(.22,1,.36,1);
+}
+.mega-ticks{position:absolute;inset:0;pointer-events:none}
+.mega-ticks i{position:absolute;top:0;bottom:0;width:1px;background:#0b0b0c99}
+.mega-labels{
+  position:relative;height:32px;margin-top:10px;
+  font:11px/1.3 var(--mono);color:var(--faint);
+}
+.mega-labels div{
+  position:absolute;top:0;transform:translateX(-50%);
+  display:flex;flex-direction:column;gap:2px;white-space:nowrap;
+}
+.mega-labels div.at-0{transform:none}
+.mega-labels div.at-100{transform:translateX(-100%);text-align:right}
+.mega-labels span{color:var(--mute);font-size:10px;letter-spacing:.06em}
+.mega-labels div.is-hit{color:var(--ink-2)}
+.mega-labels div.is-hit span{color:var(--accent-2)}
+
+/* ── controls bar ── */
+.controls{
+  display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+  margin-top:26px;padding:14px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);
+}
+.chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.chip{
+  appearance:none;border:1px solid var(--line-2);background:#f2f1ec08;color:var(--mute);
+  font:500 12px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;
+  padding:8px 13px;border-radius:8px;cursor:pointer;transition:all .15s;
+}
+.chip:hover{color:var(--ink);border-color:#f2f1ec55}
+.chip.is-on{background:var(--accent);border-color:var(--accent);color:#0b0b0c;font-weight:600;box-shadow:0 0 18px #ef5a0044}
+.chip .cnt{opacity:.75;margin-left:5px}
+
+.ctrl-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.search-box{
+  display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:8px;
+  border:1px solid var(--line-2);background:#0b0b0c99;
+}
+.search-box input{
+  background:transparent;border:0;outline:none;color:var(--ink);
+  font:13px/1.2 var(--mono);width:150px;
+}
+.search-box input::placeholder{color:var(--faint)}
+.sort-wrap{
+  display:inline-flex;align-items:center;gap:8px;
+  font:500 12px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--faint);
+}
+.sort-wrap select{
+  appearance:none;border:1px solid var(--line-2);background:var(--panel);color:var(--ink);
+  font:500 12px/1 var(--mono);padding:8px 28px 8px 12px;border-radius:8px;cursor:pointer;
+  background-image:linear-gradient(45deg,transparent 50%,var(--accent-2) 50%),linear-gradient(135deg,var(--accent-2) 50%,transparent 50%);
+  background-position:calc(100% - 14px) 50%,calc(100% - 9px) 50%;
+  background-size:5px 5px,5px 5px;background-repeat:no-repeat;
+}
+.sort-wrap select:focus{outline:none;border-color:var(--accent-2)}
+
+/* ── leaderboard list ── */
+.race{list-style:none;margin:20px 0 0;padding:0;display:flex;flex-direction:column;gap:14px}
+.effort{
+  display:grid;grid-template-columns:64px 1fr;gap:18px;
+  padding:20px 22px;border-radius:14px;
+  border:1px solid var(--line);background:#111113d9;
+  transition:border-color .18s,transform .18s,background .18s;
+}
+.effort:hover{border-color:var(--line-2);background:#141417eb}
+.effort.is-top{
+  border-color:#ef5a004d;
+  background:linear-gradient(135deg,#ef5a0012 0%,#111113e6 38%);
+}
+.effort.is-rank-1{
+  border-color:#ef5a0088;
+  box-shadow:0 0 0 1px #ef5a0022,0 18px 46px #00000066;
+}
+.effort.is-nuked{opacity:.52;border-style:dashed}
+
+.e-rank{
+  display:flex;flex-direction:column;align-items:center;justify-content:flex-start;
+  padding-top:2px;font:400 36px/1 var(--pixel);color:var(--faint);letter-spacing:-.02em;
+}
+.effort.is-top .e-rank{color:var(--accent-2);text-shadow:0 0 22px #ef5a0066}
+.effort.is-rank-1 .e-rank{color:var(--ink)}
+.e-rank small{
+  margin-top:6px;font:500 10px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;
+  color:var(--accent-2);padding:3px 6px;border-radius:4px;background:#ef5a0024;
+}
+
+.e-main{min-width:0}
+.e-top{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.e-head-left{display:flex;align-items:center;gap:14px;min-width:0}
+.e-avatar{
+  width:42px;height:42px;border-radius:9px;object-fit:cover;flex-shrink:0;
+  border:1px solid var(--line-2);background:#1a1a1d;
+}
+.e-avatar-fallback{
+  width:42px;height:42px;border-radius:9px;flex-shrink:0;
+  display:grid;place-items:center;border:1px solid var(--line-2);
+  background:linear-gradient(135deg,#ef5a0033,#1a1a1d);
+  font:400 18px/1 var(--pixel);color:var(--accent-2);
+}
+.e-title{min-width:0}
+.e-title h3{margin:0;font:500 22px/1.2 var(--sans);letter-spacing:-.025em;color:var(--ink);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.e-title h3 a{text-decoration:none}
+.e-title h3 a:hover{color:var(--accent-2)}
+.e-by{margin:4px 0 0;font:12.5px/1.3 var(--mono);color:var(--faint);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.e-by .repo-stat{color:var(--mute)}
+
+.e-score{text-align:right;flex-shrink:0}
+.e-score b{display:block;font:400 44px/.92 var(--pixel);color:var(--ink);letter-spacing:-.02em}
+.effort.is-top .e-score b{color:var(--accent-2)}
+.e-score b span{font-size:22px;color:var(--mute);margin-left:2px}
+.e-score small{
+  display:inline-block;margin-top:5px;font:500 11px/1 var(--mono);letter-spacing:.1em;
+  text-transform:uppercase;color:var(--ink-2);
+}
+
+.tags{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:12px}
+.tag{
+  display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:6px;
+  border:1px solid var(--line);background:#f2f1ec0a;color:var(--mute);
+  font:500 11px/1.2 var(--mono);letter-spacing:.04em;
+}
+.tag-gta{border-color:#ef5a004d;background:#ef5a001a;color:var(--accent-2)}
+.tag-self{border-color:#f2b34b44;background:#f2b34b14;color:var(--warn)}
+.tag-ver{border-color:#46c97d44;background:#46c97d14;color:var(--ok)}
+.tag-nuked{border-color:#e8564a55;background:#e8564a1a;color:var(--danger)}
+
+.e-summary{margin:12px 0 0;font-size:15px;line-height:1.58;color:var(--ink-2);max-width:86ch}
+
+/* progress bar + milestone ladder */
+.bar{margin-top:16px}
+.bar-track{
+  position:relative;height:10px;border-radius:999px;background:#f2f1ec10;
+  border:1px solid var(--line);overflow:hidden;
+}
+.bar-fill{
+  height:100%;border-radius:999px;
+  background:linear-gradient(90deg,#8a320b 0%,var(--accent) 60%,var(--accent-2) 100%);
+  box-shadow:0 0 16px #ef5a0073;
+  transition:width .6s cubic-bezier(.22,1,.36,1);
+}
+.effort:not(.is-top) .bar-fill{
+  background:linear-gradient(90deg,#ef5a0066 0%,#ef5a00cc 100%);
+  box-shadow:0 0 10px #ef5a0044;
+}
+.bar-ticks{position:absolute;inset:0;pointer-events:none}
+.bar-ticks i{position:absolute;top:0;bottom:0;width:1px;background:#0b0b0cb8}
+
+.ladder{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  margin-top:9px;font:11.5px/1.2 var(--mono);color:var(--faint);
+}
+.ladder span{display:inline-flex;align-items:center;gap:6px}
+.ladder span::before{
+  content:"";width:6px;height:6px;border-radius:2px;background:#f2f1ec26;
+}
+.ladder span.is-reached{color:var(--ink-2)}
+.ladder span.is-reached::before{background:var(--accent-2);box-shadow:0 0 10px #ff8a3d88}
+.ladder span.is-partial{color:var(--warn)}
+.ladder span.is-partial::before{background:var(--warn);box-shadow:0 0 10px #f2b34b88}
+
+/* details drawer */
+.e-details{
+  margin-top:16px;padding-top:16px;border-top:1px solid var(--line);
+}
+.e-details[hidden]{display:none}
+.notes{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.notes h4{
+  margin:0 0 8px;font:500 11px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;
+  color:var(--faint);
+}
+.notes ul{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:7px;font-size:13.5px;line-height:1.5;color:var(--ink-2)}
+.notes li{position:relative;padding-left:18px}
+.notes .works li::before{content:"+";position:absolute;left:0;color:var(--ok);font:700 14px/1.3 var(--mono)}
+.notes .blocks li::before{content:"-";position:absolute;left:0;color:var(--accent-2);font:700 14px/1.3 var(--mono)}
+
+.e-foot{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  margin-top:14px;padding-top:12px;border-top:1px solid var(--line);
+  font:11.5px/1 var(--mono);color:var(--faint);
+}
+.e-foot-left{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.e-foot a{color:var(--mute);text-decoration:none}
+.e-foot a:hover{color:var(--accent-2)}
+.toggle{
+  appearance:none;border:1px solid var(--line-2);background:#f2f1ec08;color:var(--ink-2);
+  font:500 11.5px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;
+  padding:6px 11px;border-radius:7px;cursor:pointer;transition:all .15s;
+}
+.toggle:hover{border-color:var(--accent-2);color:var(--ink);background:#ef5a0022}
+
+/* ── empty / loading state ── */
+.empty{
+  padding:48px 24px;text-align:center;border-radius:14px;border:1px dashed var(--line-2);
+  font:14px/1.5 var(--mono);color:var(--mute);margin-top:20px;
+}
+
+/* ── footer attribution ── */
+.foot-note{
+  margin-top:28px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;
+  font:12px/1.4 var(--mono);color:var(--faint);
+}
+.foot-note a{color:var(--mute);text-decoration:none;border-bottom:1px solid var(--line)}
+.foot-note a:hover{color:var(--accent-2);border-color:var(--accent-2)}
+
+/* ── ticker (from starting-soon / yash0.in) ── */
+.ticker{
+  position:fixed;left:0;right:0;bottom:0;height:54px;
+  border-top:1px solid var(--line);background:#0b0b0ce6;backdrop-filter:blur(10px);
+  overflow:hidden;z-index:10;
+}
+.ticker-track{
+  position:absolute;top:0;left:0;height:54px;display:flex;align-items:center;
+  white-space:nowrap;will-change:transform;
+}
+.ticker-seg{
+  display:flex;align-items:center;font:500 13px/1 var(--mono);
+  letter-spacing:.1em;text-transform:uppercase;color:var(--ink-2);
+}
+.ticker-seg span{display:inline-flex;align-items:center;gap:20px;padding-right:20px}
+.ticker-seg span::after{content:"";width:7px;height:7px;border-radius:2px;background:var(--accent)}
+.ticker-edge{position:absolute;top:0;bottom:0;width:140px;z-index:2;pointer-events:none}
+.ticker-edge.l{left:0;background:linear-gradient(90deg,var(--bg),transparent)}
+.ticker-edge.r{right:0;background:linear-gradient(270deg,var(--bg),transparent)}
+
+/* ── stream mode (?stream=1) ── */
+body.is-stream .controls,
+body.is-stream .btn-ghost,
+body.is-stream .toggle{display:none}
+body.is-stream .hero{padding:14px 0 18px}
+body.is-stream .title-block h1{font-size:74px}
+
+@media (max-width:860px){
+  .shell{padding:0 18px}
+  .ov-stats{grid-template-columns:repeat(2,minmax(120px,1fr));width:100%}
+  .effort{grid-template-columns:1fr;gap:12px;padding:16px}
+  .e-rank{flex-direction:row;align-items:center;gap:10px;font-size:28px}
+  .e-rank small{margin-top:0}
+  .notes{grid-template-columns:1fr;gap:14px}
+  .mega-labels{display:grid;grid-template-columns:repeat(4,1fr);row-gap:8px;height:auto}
+  .mega-labels div,.mega-labels div.at-0,.mega-labels div.at-100{position:static;transform:none;text-align:left}
+  .mega-markers{display:none}
+  .mega{padding-top:8px}
+}
+</style>
+</head>
+<body>
+<div class="glass" aria-hidden="true">
+  <div class="glow" id="glow"></div>
+  <div class="sweep" id="sweep"></div>
+  <div class="ribs" id="ribs"></div>
+  <div class="fade"></div>
+</div>
+<div class="vignette" aria-hidden="true"></div>
+
+<div class="shell">
+  <header class="top">
+    <a class="brand" href="#top" id="top">
+      <b id="brand-name">yashas</b>
+      <span>portwatch vi · gta vi on pc</span>
+    </a>
+    <div class="top-right">
+      <div class="status" id="status-pill"><i id="status-dot"></i><span id="status-text">connecting…</span></div>
+      <button class="btn-ghost" id="btn-refresh" type="button">refresh</button>
+      <a class="btn-ghost" href="https://portwatch-vi.xyz/#race" target="_blank" rel="noopener">source ↗</a>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="role"><i class="dot"></i><span id="badge">leaderboard</span></div>
+    <div class="title-row">
+      <div class="title-block">
+        <h1><span id="title">the race</span><span class="cursor" id="cursor"></span></h1>
+        <p class="sub">
+          Every serious attempt to recompile, emulate or port the leaked Xbox Series build of <strong>GTA VI</strong> to PC — scored live on one ladder from groundwork to a stable 30 FPS.
+        </p>
+      </div>
+    </div>
+
+    <div class="overview" aria-label="Overall progress">
+      <div class="ov-top">
+        <div>
+          <p class="ov-kicker">overall progress · closest effort to playable</p>
+          <div class="ov-big"><b id="ov-score">--</b><span>%</span></div>
+          <p class="ov-leader" id="ov-leader">loading live tracker…</p>
+        </div>
+        <div class="ov-stats">
+          <div class="stat"><b id="ov-furthest">--</b><small>furthest stage</small></div>
+          <div class="stat"><b id="ov-top3">--</b><small>top-3 average</small></div>
+          <div class="stat"><b id="ov-boot">--</b><small>boot gta vi</small></div>
+          <div class="stat"><b id="ov-count">--</b><small>efforts tracked</small></div>
+        </div>
+      </div>
+
+      <div class="mega">
+        <div class="mega-markers" id="mega-markers"></div>
+        <div class="mega-track">
+          <div class="mega-fill" id="mega-fill"></div>
+          <div class="mega-ticks">
+            <i style="left:25%"></i><i style="left:40%"></i><i style="left:55%"></i><i style="left:70%"></i><i style="left:85%"></i>
+          </div>
+        </div>
+        <div class="mega-labels" id="mega-labels"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="controls" aria-label="Filter and sort leaderboard">
+    <div class="chips" role="group" aria-label="Filter efforts" id="filter-chips">
+      <button class="chip is-on" data-filter="all" type="button">All <span class="cnt" id="cnt-all"></span></button>
+      <button class="chip" data-filter="gta" type="button">GTA VI-specific <span class="cnt" id="cnt-gta"></span></button>
+      <button class="chip" data-filter="generic" type="button">Any-game layers <span class="cnt" id="cnt-generic"></span></button>
+    </div>
+    <div class="ctrl-right">
+      <label class="search-box">
+        <input id="search" type="search" placeholder="filter by name…" autocomplete="off" />
+      </label>
+      <label class="sort-wrap">
+        <span>sort</span>
+        <select id="sort">
+          <option value="score">Progress</option>
+          <option value="stars">Stars</option>
+          <option value="active">Recently active</option>
+        </select>
+      </label>
+    </div>
+  </section>
+
+  <main>
+    <ol class="race" id="race-list"></ol>
+    <div class="empty" id="empty-state" hidden>No efforts match this filter.</div>
+  </main>
+
+  <footer class="foot-note">
+    <span>live data from <a href="https://portwatch-vi.xyz/#race" target="_blank" rel="noopener">portwatch-vi.xyz</a> · styled after <a href="https://yash0.in" target="_blank" rel="noopener">yash0.in</a></span>
+    <span id="foot-updated"></span>
+  </footer>
+</div>
+
+<footer class="ticker" aria-label="Recent updates">
+  <div class="ticker-track" id="ticker"></div>
+  <div class="ticker-edge l"></div>
+  <div class="ticker-edge r"></div>
+</footer>
+
+<script>
+/* ════════════════ CONFIG ════════════════ */
+const CONFIG = {
+  name: 'yashas',
+  badge: 'leaderboard · live tracker',
+  title: 'the race',
+  dataUrl: 'https://portwatch-vi.xyz/data/tracker.json',
+  refreshMs: 60_000,
+  loopSeconds: 24,
+  defaultFilter: 'all',
+  defaultSort: 'score',
+  streamMode: false,
+  limit: 0,
+};
+
+const qs = new URLSearchParams(location.search);
+if (qs.has('name')) CONFIG.name = qs.get('name');
+if (qs.has('badge')) CONFIG.badge = qs.get('badge');
+if (qs.has('title')) CONFIG.title = qs.get('title');
+if (qs.has('filter')) CONFIG.defaultFilter = qs.get('filter');
+if (qs.has('sort')) CONFIG.defaultSort = qs.get('sort');
+if (qs.get('stream') === '1' || qs.has('stream')) CONFIG.streamMode = qs.get('stream') !== '0';
+if (qs.has('limit')) CONFIG.limit = Math.max(0, Number(qs.get('limit')) || 0);
+
+const $ = (id) => document.getElementById(id);
+$('brand-name').textContent = CONFIG.name;
+$('badge').textContent = CONFIG.badge;
+$('title').textContent = CONFIG.title;
+if (CONFIG.streamMode) document.body.classList.add('is-stream');
+
+/* ════════════════ PORTWATCH VI SCORING MODEL ════════════════ */
+const MILESTONES = [
+  { key: 'groundwork', label: 'Groundwork', at: 0 },
+  { key: 'loads', label: 'Exe runs', at: 25 },
+  { key: 'boots', label: 'First frame', at: 40 },
+  { key: 'menu', label: 'Main menu', at: 55 },
+  { key: 'ingame', label: 'In-game', at: 70 },
+  { key: 'fps30', label: '30 FPS', at: 85 },
+  { key: 'stable', label: 'Stable', at: 100 },
+];
+const GROUNDWORK = [
+  { key: 'loader', weight: 0.2 },
+  { key: 'shaders', weight: 0.28 },
+  { key: 'graphics', weight: 0.32 },
+  { key: 'proven', weight: 0.2 },
+];
+const STABILITY = { unknown: 0, constant: 0, often: 0.25, sometimes: 0.55, rarely: 0.8, stable: 1 };
+const LADDER = ['loads', 'boots', 'menu', 'ingame'];
+const TICK = Object.fromEntries(MILESTONES.map((m) => [m.key, m.at]));
+const clamp01 = (v) => (Number.isFinite(+v) ? Math.min(1, Math.max(0, +v)) : 0);
+const ladderValue = (v) => (v === true ? 1 : v === false || v == null ? 0 : clamp01(v));
+
+function scoreEffort(effort) {
+  const gw = GROUNDWORK.reduce((sum, g) => sum + g.weight * clamp01(effort.groundwork?.[g.key]), 0);
+  const gta = effort.gta || {};
+  let score = TICK.loads * gw;
+  let reached = 'groundwork';
+  let prevTick = score;
+
+  for (const key of LADDER) {
+    const v = ladderValue(gta[key]);
+    if (v >= 1) {
+      score = TICK[key];
+      prevTick = score;
+      reached = key;
+      continue;
+    }
+    if (v > 0) score = Math.max(score, prevTick + v * (TICK[key] - prevTick));
+    break;
+  }
+
+  if (reached === 'ingame') {
+    const fps = clamp01((+gta.fps || 0) / 30);
+    const stab = STABILITY[gta.stability] ?? 0;
+    score = TICK.ingame + fps * (TICK.fps30 - TICK.ingame) + stab * (TICK.stable - TICK.fps30);
+    if (fps >= 1) reached = 'fps30';
+    if (fps >= 1 && stab >= 1) reached = 'stable';
+  }
+
+  return {
+    score: Math.round(score * 10) / 10,
+    groundwork: gw,
+    reached,
+    reachedLabel: MILESTONES.find((m) => m.key === reached).label,
+  };
+}
+
+const byStars = (a, b) => (b.stats?.stars || 0) - (a.stats?.stars || 0);
+
+function computeOverall(efforts) {
+  const scored = efforts
+    .filter((e) => !e.nuked)
+    .map((e) => ({ effort: e, ...scoreEffort(e) }))
+    .sort((a, b) => b.score - a.score || byStars(a.effort, b.effort));
+  const top = scored.slice(0, 3);
+  const leader = scored[0] || null;
+  const furthestIdx = scored.reduce((best, s) => Math.max(best, MILESTONES.findIndex((m) => m.key === s.reached)), 0);
+  const bootCount = scored.filter((s) => ladderValue(s.effort.gta?.boots) >= 1).length;
+  return {
+    leader,
+    score: leader ? leader.score : 0,
+    top3: top.length ? Math.round((top.reduce((a, s) => a + s.score, 0) / top.length) * 10) / 10 : 0,
+    furthest: MILESTONES[furthestIdx],
+    bootCount,
+    totalCount: scored.length,
+    ranked: scored,
+  };
+}
+
+/* ════════════════ FALLBACK SNAPSHOT (offline safety net) ════════════════ */
+const FALLBACK_DATA = {
+  updated: '2026-11-24T13:29:54.857Z',
+  changes: [
+    { date: '2026-11-24', text: 'CGBJ reached In-game (72%, 4 FPS) — private build based on VIctory and XCL.' },
+    { date: '2026-11-24', text: 'VIctory reaches the world after ~50 s with first mission title card.' },
+    { date: '2026-11-24', text: 'XCL translates all 26,698 RDNA2 shaders and reaches world stream.' },
+    { date: '2026-11-24', text: 'TuxBox draws GTA VI player-selection prompt at 4K on Linux via Proton.' },
+  ],
+  efforts: [
+    {
+      id: 'cgbj', name: 'CGBJ', tier: 'tracked', approach: 'Compatibility layer', target: 'GTA VI only',
+      verification: 'self-reported', assessedAt: '2026-11-24', byline: 'Private code · based on VIctory and XCL',
+      link: 'news/2026-11-24-cgbj-in-game.html', repo: null, stats: {},
+      gta: { loads: 1, boots: 1, menu: 1, ingame: 1, fps: 4, stability: 'unknown' },
+      summary: 'A private build based on VIctory, using some of XCL\'s work. PortWatch verified it gets in game: a player moves and talks to NPCs, very slowly. A video shows the opening in flat, unlit colours. Code not public.',
+      highlights: ['A player moves with a controller, talks to NPCs and opens the in-game menu', 'A video on X shows the opening scenes in flat colours: a car, a street, a prison yard', 'Built on VIctory\'s runtime, with some of XCL\'s work added'],
+      blockers: ['No lighting yet, and the screen was black while a player walked around', 'Runs very slowly', 'Code is private, so nobody outside the group can test or reproduce it'],
+    },
+    {
+      id: 'marvis', name: 'VIctory', tier: 'tracked', approach: 'Compatibility layer', target: 'GTA VI only',
+      verification: 'self-reported', assessedAt: '2026-11-24', repo: 'Marvisak/VIctory',
+      stats: { stars: 8734, commits7d: 100, pushedAt: '2026-11-24T09:55:08Z' },
+      gta: { loads: 1, boots: 1, menu: 1, ingame: 0.8, fps: 0, stability: 'unknown' },
+      summary: 'Marvis\'s Rust layer runs GTA VI\'s own code natively. Boot screens, intro, start screen and saves run at 30 fps. In the world some lighting now renders and the first cinematic plays with sound.',
+      highlights: ['First-boot screens, intro video, start screen and saves working at 30 fps', 'In the world, some lighting renders and the first cinematic\'s audio plays', 'Reaches the world after about 50 s; the first mission\'s title card renders'],
+      blockers: ['Most of the scene is still missing, frames take seconds, and real GPUs can hang', 'Tested on one machine (AMD RX 6700 XT); not reproduced by others yet'],
+    },
+    {
+      id: 'xcl', name: 'XCL', tier: 'tracked', approach: 'Compatibility layer', target: 'Any Xbox Series game',
+      verification: 'self-reported', assessedAt: '2026-11-24', repo: 'ivall/xcl',
+      stats: { stars: 6633, commits7d: 100, pushedAt: '2026-11-24T11:03:43Z' },
+      groundwork: { graphics: 0.85, loader: 0.9, proven: 0.9, shaders: 0.9 },
+      gta: { loads: 1, boots: 1, menu: 1, ingame: 0.5, fps: 0, stability: 'unknown' },
+      summary: 'Wine-style layer running game code natively. On its main branch GTA VI gets past its menus into the world for several testers, but the screen stays on a loading spinner and a GPU watchdog ends the run.',
+      highlights: ['Several testers\' runs reach GTA VI\'s world: peds and vehicles spawned', 'Menus at 30 fps; past them the intro video plays and the world streams in', 'All 26,698 RDNA2 programs in GTA VI\'s shader pack become HLSL'],
+      blockers: ['In the world the screen stays on a loading spinner; no picture of gameplay yet', 'GPU watchdog ends each run 3 to 14 minutes in, on AMD and NVIDIA'],
+    },
+    {
+      id: 'tuxbox', name: 'TuxBox', tier: 'tracked', approach: 'Compatibility layer', target: 'Any Xbox Series game',
+      verification: 'self-reported', assessedAt: '2026-11-24', repo: 'brcly/TuxBox',
+      stats: { stars: 261, commits7d: 100, pushedAt: '2026-11-24T07:22:08Z' },
+      groundwork: { graphics: 0.5, loader: 0.6, proven: 0.6, shaders: 0.3 },
+      gta: { loads: 1, boots: 1, menu: 0, ingame: 0, fps: 0, stability: 'unknown' },
+      summary: 'Native-first layer for unpacked Xbox Series games, tested mostly on Linux through Proton. GTA VI\'s exe now draws its player-selection prompt at 4K.',
+      highlights: ['GTA VI 1.0.2.1 shows its player-selection prompt at 3840×2160 on stock Proton', 'The Matrix Awakens reached the highway chase and open city in Linux tests'],
+      blockers: ['No input sent to GTA VI yet; recorded run exits after about 97 s', 'Only 2,755 of 11,429 captured GTA VI shader requests compile so far'],
+    },
+    {
+      id: 'xbox-emulator', name: 'xbox-emulator', tier: 'tracked', approach: 'Compatibility runtime', target: 'Any Xbox Series game',
+      verification: 'self-reported', assessedAt: '2026-11-23', repo: 'omonkeyz/xbox-emulator',
+      stats: { stars: 1755, commits7d: 100, pushedAt: '2026-11-23T11:58:17Z' },
+      groundwork: { graphics: 0.7, loader: 0.85, proven: 0.8, shaders: 0.35 },
+      gta: { loads: 0, boots: 0, menu: 0, ingame: 0, fps: 0, stability: 'unknown' },
+      summary: 'Rust runtime that runs dumped Xbox Series builds as normal Windows processes, continuing the TomBox project.',
+      highlights: ['Reports Trackmania races driving at ~60 fps and Terraria reaching its world', 'Already examined GTA VI\'s 26,503 shaders'],
+      blockers: ['Mesh shaders need the executable\'s binding data', 'GTA VI not run yet'],
+    },
+  ],
+};
+
+/* ════════════════ STATE & RENDERING ════════════════ */
+const state = {
+  data: null,
+  filter: CONFIG.defaultFilter,
+  sort: CONFIG.defaultSort,
+  query: '',
+  expanded: new Set(),
+  initialisedExpand: false,
+  isLive: false,
+};
+
+const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const fmtNum = (n) => (n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : String(n));
+
+function timeAgo(iso) {
+  if (!iso) return '';
+  const diff = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function isGtaSpecific(e) {
+  return /gta/i.test(e.target || '');
+}
+
+function effortHref(e) {
+  if (e.repo) return `https://github.com/${e.repo}`;
+  if (e.link) return e.link.startsWith('http') ? e.link : `https://portwatch-vi.xyz/${e.link.replace(/^\//, '')}`;
+  return `https://portwatch-vi.xyz/#effort-${encodeURIComponent(e.id)}`;
+}
+
+function avatarHtml(e) {
+  const owner = e.repo ? e.repo.split('/')[0] : '';
+  const initials = (e.name || '?').replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '?';
+  if (owner) {
+    return `<img class="e-avatar" src="https://github.com/${encodeURIComponent(owner)}.png?size=88" alt="" loading="lazy" onerror="this.outerHTML='<div class=e-avatar-fallback>${esc(initials)}</div>'">`;
+  }
+  return `<div class="e-avatar-fallback">${esc(initials)}</div>`;
+}
+
+function renderLadder(effort, sc) {
+  const gta = effort.gta || {};
+  const reachedIdx = MILESTONES.findIndex((m) => m.key === sc.reached);
+  return MILESTONES.map((m, idx) => {
+    let cls = '';
+    let label = m.label;
+    if (m.key === 'fps30' && sc.reached === 'ingame' && (+gta.fps || 0) > 0) {
+      cls = 'is-partial';
+      label = `${Math.round(+gta.fps)} FPS`;
+    } else if (idx <= reachedIdx) {
+      cls = 'is-reached';
+    } else if (idx === reachedIdx + 1) {
+      const nextVal = ladderValue(gta[m.key]);
+      if (nextVal > 0 && nextVal < 1) cls = 'is-partial';
+    }
+    return `<span class="${cls}">${esc(label)}</span>`;
+  }).join('');
+}
+
+function renderAll() {
+  const data = state.data;
+  if (!data) return;
+
+  const allEfforts = data.efforts || [];
+  const tracked = allEfforts.filter((e) => !e.tier || e.tier === 'tracked');
+  const ov = computeOverall(allEfforts);
+
+  // Overview
+  $('ov-score').textContent = ov.score;
+  $('ov-furthest').textContent = ov.furthest.label;
+  $('ov-top3').textContent = `${ov.top3}%`;
+  $('ov-boot').textContent = `${ov.bootCount} / ${ov.totalCount}`;
+  $('ov-count').textContent = String(ov.totalCount);
+  $('ov-leader').innerHTML = ov.leader
+    ? `leader: <a href="#effort-${esc(ov.leader.effort.id)}">${esc(ov.leader.effort.name)}</a> · reached “${esc(ov.leader.reachedLabel)}”`
+    : 'no ranked efforts yet';
+
+  $('mega-fill').style.width = `${Math.min(100, Math.max(0, ov.score))}%`;
+
+  // Mega markers: prioritize highest-ranked contenders from right to left and skip collisions
+  const topContenders = ov.ranked.filter((s) => s.score >= 38).slice(0, 6);
+  const placed = [];
+  for (const s of topContenders) {
+    const pct = Math.min(94, Math.max(6, s.score));
+    if (placed.some((p) => Math.abs(p.pct - pct) < 13)) continue;
+    placed.push({ s, pct });
+  }
+  $('mega-markers').innerHTML = placed.reverse().map(({ s, pct }) => {
+    const isLead = ov.leader && s.effort.id === ov.leader.effort.id;
+    const shortName = s.effort.name.length > 14 ? s.effort.name.slice(0, 13) + '…' : s.effort.name;
+    return `<a class="mega-pin ${isLead ? 'is-lead' : ''}" href="#effort-${esc(s.effort.id)}" style="left:${pct.toFixed(1)}%" title="${esc(s.effort.name)} · ${s.score}%">${esc(shortName)} · ${s.score}%</a>`;
+  }).join('');
+
+  const furthestIdx = MILESTONES.findIndex((m) => m.key === ov.furthest.key);
+  $('mega-labels').innerHTML = MILESTONES.map((m, i) => `
+    <div class="${i <= furthestIdx ? 'is-hit' : ''} ${m.at === 0 ? 'at-0' : m.at === 100 ? 'at-100' : ''}" style="left:${m.at}%">
+      <span>${m.at}%</span>${esc(m.label)}
+    </div>
+  `).join('');
+
+  // Counts for chips
+  const activeTracked = tracked.filter((e) => !e.nuked);
+  $('cnt-all').textContent = activeTracked.length;
+  $('cnt-gta').textContent = activeTracked.filter(isGtaSpecific).length;
+  $('cnt-generic').textContent = activeTracked.filter((e) => !isGtaSpecific(e)).length;
+
+  // Score + filter + sort
+  let rows = tracked.map((e) => ({ effort: e, ...scoreEffort(e) }));
+  if (state.filter === 'gta') rows = rows.filter((r) => isGtaSpecific(r.effort));
+  else if (state.filter === 'generic') rows = rows.filter((r) => !isGtaSpecific(r.effort));
+
+  if (state.query.trim()) {
+    const q = state.query.trim().toLowerCase();
+    rows = rows.filter((r) =>
+      (r.effort.name || '').toLowerCase().includes(q) ||
+      (r.effort.repo || '').toLowerCase().includes(q) ||
+      (r.effort.summary || '').toLowerCase().includes(q)
+    );
+  }
+
+  const liveRows = rows.filter((r) => !r.effort.nuked);
+  const nukedRows = rows.filter((r) => r.effort.nuked);
+
+  if (state.sort === 'stars') {
+    liveRows.sort((a, b) => byStars(a.effort, b.effort) || b.score - a.score);
+  } else if (state.sort === 'active') {
+    liveRows.sort((a, b) => Date.parse(b.effort.stats?.pushedAt || b.effort.assessedAt || 0) - Date.parse(a.effort.stats?.pushedAt || a.effort.assessedAt || 0));
+  } else {
+    liveRows.sort((a, b) => b.score - a.score || byStars(a.effort, b.effort));
+  }
+
+  let ordered = [...liveRows, ...nukedRows];
+  if (CONFIG.limit > 0) ordered = ordered.slice(0, CONFIG.limit);
+
+  // Expand #1 by default on first load (unless streamMode)
+  if (!state.initialisedExpand && liveRows.length && !CONFIG.streamMode) {
+    state.expanded.add(liveRows[0].effort.id);
+    state.initialisedExpand = true;
+  }
+
+  $('empty-state').hidden = ordered.length > 0;
+
+  let rankCounter = 0;
+  $('race-list').innerHTML = ordered.map((row) => {
+    const e = row.effort;
+    const isNuked = !!e.nuked;
+    const rank = isNuked ? '—' : String(++rankCounter).padStart(2, '0');
+    const isTop = !isNuked && rankCounter <= 3;
+    const isFirst = !isNuked && rankCounter === 1;
+    const open = state.expanded.has(e.id);
+
+    const byParts = [];
+    if (e.repo) byParts.push(`<span>${esc(e.repo)}</span>`);
+    else if (e.byline) byParts.push(`<span>${esc(e.byline)}</span>`);
+    if (e.stats?.stars) byParts.push(`<span class="repo-stat">★ ${fmtNum(e.stats.stars)}</span>`);
+    if (e.stats?.commits7d) byParts.push(`<span class="repo-stat">${e.stats.commits7d} commits/7d</span>`);
+    if (e.stats?.pushedAt) byParts.push(`<span>pushed ${timeAgo(e.stats.pushedAt)}</span>`);
+
+    const verTag = e.verification === 'verified'
+      ? '<span class="tag tag-ver">Verified</span>'
+      : e.verification === 'self-reported'
+        ? '<span class="tag tag-self">Self-reported</span>'
+        : '';
+
+    const hasNotes = (e.highlights?.length || 0) + (e.blockers?.length || 0) > 0;
+
+    return `
+      <li class="effort ${isTop ? 'is-top' : ''} ${isFirst ? 'is-rank-1' : ''} ${isNuked ? 'is-nuked' : ''}" id="effort-${esc(e.id)}">
+        <div class="e-rank">
+          <span>${rank}</span>
+          ${isFirst ? '<small>lead</small>' : ''}
+        </div>
+        <div class="e-main">
+          <div class="e-top">
+            <div class="e-head-left">
+              ${avatarHtml(e)}
+              <div class="e-title">
+                <h3><a href="${esc(effortHref(e))}" target="_blank" rel="noopener">${esc(e.name)}</a></h3>
+                <div class="e-by">${byParts.join(' · ') || 'Community effort'}</div>
+              </div>
+            </div>
+            <div class="e-score">
+              <b>${row.score}<span>%</span></b>
+              <small>${esc(row.reachedLabel)}</small>
+            </div>
+          </div>
+
+          <div class="tags">
+            ${e.approach ? `<span class="tag">${esc(e.approach)}</span>` : ''}
+            ${e.target ? `<span class="tag ${isGtaSpecific(e) ? 'tag-gta' : ''}">${esc(e.target)}</span>` : ''}
+            ${verTag}
+            ${isNuked ? '<span class="tag tag-nuked">Taken down</span>' : ''}
+          </div>
+
+          ${e.summary ? `<p class="e-summary">${esc(e.summary)}</p>` : ''}
+
+          <div class="bar" aria-label="${esc(e.name)} progress ${row.score} percent">
+            <div class="bar-track">
+              <div class="bar-fill" style="width:${Math.min(100, Math.max(0, row.score))}%"></div>
+              <div class="bar-ticks"><i style="left:25%"></i><i style="left:40%"></i><i style="left:55%"></i><i style="left:70%"></i><i style="left:85%"></i></div>
+            </div>
+            <div class="ladder">${renderLadder(e, row)}</div>
+          </div>
+
+          ${hasNotes ? `
+            <div class="e-details" ${open ? '' : 'hidden'}>
+              <div class="notes">
+                <div class="works">
+                  <h4>What works</h4>
+                  <ul>${(e.highlights || []).map((h) => `<li>${esc(h)}</li>`).join('') || '<li>No verified milestones logged yet</li>'}</ul>
+                </div>
+                <div class="blocks">
+                  <h4>What's blocking</h4>
+                  <ul>${(e.blockers || []).map((b) => `<li>${esc(b)}</li>`).join('') || '<li>No blockers listed</li>'}</ul>
+                </div>
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="e-foot">
+            <div class="e-foot-left">
+              ${e.assessedAt ? `<span>reviewed ${esc(e.assessedAt)}</span>` : ''}
+              ${e.repo ? `<a href="https://github.com/${esc(e.repo)}" target="_blank" rel="noopener">github ↗</a>` : ''}
+            </div>
+            ${hasNotes ? `<button class="toggle" type="button" data-id="${esc(e.id)}" aria-expanded="${open}">${open ? 'Hide details' : 'Show details'}</button>` : ''}
+          </div>
+        </div>
+      </li>
+    `;
+  }).join('');
+
+  // Status & footer
+  const pill = $('status-pill');
+  pill.classList.toggle('is-stale', !state.isLive);
+  $('status-text').textContent = state.isLive
+    ? `live · updated ${timeAgo(data.updated) || 'just now'}`
+    : `snapshot · ${timeAgo(data.updated) || 'offline'}`;
+  $('foot-updated').textContent = data.updated ? `tracker timestamp: ${new Date(data.updated).toLocaleString()}` : '';
+
+  // Ticker items from recent changes
+  const items = (data.changes || []).slice(0, 10).map((c) => `${c.date ? c.date + ' · ' : ''}${c.text}`);
+  buildTicker(items.length ? items : ['portwatch vi live leaderboard', 'gta vi pc port tracker', 'yash0.in']);
+}
+
+/* ════════════════ LIVE FETCH ════════════════ */
+async function loadTracker() {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const res = await fetch(`${CONFIG.dataUrl}?ts=${Math.floor(Date.now() / 30000)}`, { cache: 'no-store', signal: ctrl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+    state.data = json;
+    state.isLive = true;
+    renderAll();
+  } catch {
+    if (!state.data) {
+      state.data = FALLBACK_DATA;
+      state.isLive = false;
+      renderAll();
+    } else {
+      state.isLive = false;
+      $('status-pill').classList.add('is-stale');
+      $('status-text').textContent = `cached · ${timeAgo(state.data.updated)}`;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ════════════════ INTERACTIONS ════════════════ */
+$('filter-chips').addEventListener('click', (ev) => {
+  const btn = ev.target.closest('.chip');
+  if (!btn) return;
+  state.filter = btn.dataset.filter;
+  document.querySelectorAll('#filter-chips .chip').forEach((c) => c.classList.toggle('is-on', c === btn));
+  renderAll();
+});
+
+$('sort').value = CONFIG.defaultSort;
+$('sort').addEventListener('change', (ev) => {
+  state.sort = ev.target.value;
+  renderAll();
+});
+
+$('search').addEventListener('input', (ev) => {
+  state.query = ev.target.value;
+  renderAll();
+});
+
+$('race-list').addEventListener('click', (ev) => {
+  const btn = ev.target.closest('.toggle');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  if (state.expanded.has(id)) state.expanded.delete(id);
+  else state.expanded.add(id);
+  renderAll();
+});
+
+$('btn-refresh').addEventListener('click', () => {
+  $('status-text').textContent = 'refreshing…';
+  loadTracker();
+});
+
+// Apply initial filter chip highlight
+document.querySelectorAll('#filter-chips .chip').forEach((c) => c.classList.toggle('is-on', c.dataset.filter === state.filter));
+
+/* ════════════════ TICKER + AMBIENT MOTION (from starting-soon) ════════════════ */
+const T = CONFIG.loopSeconds, TAU = Math.PI * 2;
+const wrap = (v, m) => ((v % m) + m) % m;
+function rng(seed) {
+  return () => {
+    seed |= 0; seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+let segW = 1200;
+function buildTicker(items) {
+  const seg = () => `<div class="ticker-seg">${items.map((s) => `<span>${esc(s)}</span>`).join('')}</div>`;
+  const el = $('ticker');
+  el.innerHTML = seg() + seg();
+  segW = Math.max(400, el.firstElementChild.offsetWidth || 1200);
+  const copies = Math.ceil(Math.max(innerWidth, 1920) / segW) + 2;
+  el.innerHTML = Array.from({ length: copies }, seg).join('');
+}
+
+const GLYPHS = 'abcdefghijklmnopqrstuvwxyz#%&/<>_=+*01';
+const GLITCHES = [6.0, 15.5];
+function titleAt(t) {
+  const src = CONFIG.title;
+  for (const g0 of GLITCHES) {
+    const u = t - g0;
+    if (u >= 0 && u < 0.65) {
+      const r = rng(Math.floor(t * 24) + 99);
+      let out = '';
+      for (let i = 0; i < src.length; i++) {
+        const settle = 0.14 + (i / src.length) * 0.46;
+        out += src[i] === ' ' || u > settle ? src[i] : GLYPHS[Math.floor(r() * GLYPHS.length)];
+      }
+      return { text: out, amt: 1 - u / 0.65 };
+    }
+  }
+  return { text: src, amt: 0 };
+}
+
+const glow = $('glow'), sweep = $('sweep'), ribs = $('ribs'),
+  titleEl = $('title'), cursor = $('cursor'), dotEl = $('status-dot'), tickerEl = $('ticker');
+let lastTitle = '';
+
+const t0 = performance.now();
+function tick(now) {
+  const time = (now - t0) / 1000;
+  const t = wrap(time / 2, T), p = t / T;
+
+  // fluted glass field
+  glow.style.transform = `translate3d(${(3 * Math.sin(TAU * p)).toFixed(3)}%,${(-1.5 + 1.5 * Math.cos(TAU * p)).toFixed(3)}%,0) scale(${(1.05 + 0.03 * Math.sin(TAU * 2 * p)).toFixed(4)})`;
+  glow.style.opacity = (0.72 + 0.08 * Math.sin(TAU * 3 * p)).toFixed(3);
+  ribs.style.transform = `translateX(${((p * 40 * 6) % 40).toFixed(2)}px)`;
+  const q = wrap(p * 2, 1);
+  sweep.style.transform = `translateX(${(-600 + q * (innerWidth + 1200)).toFixed(1)}px)`;
+  sweep.style.opacity = (0.5 * Math.sin(Math.PI * q)).toFixed(3);
+
+  // title glitch + blinking cursor
+  const tt = titleAt(t);
+  if (tt.text !== lastTitle) { titleEl.textContent = tt.text; lastTitle = tt.text; }
+  const o = (tt.amt * 5).toFixed(1);
+  titleEl.style.textShadow = tt.amt ? `${o}px 0 #ef5a00, -${o}px 0 #3fd0ff99` : 'none';
+  cursor.style.opacity = wrap(t, 1) < 0.55 ? 1 : 0;
+
+  // live dot pulse
+  const pu = wrap(t / 2, 1);
+  dotEl.style.setProperty('--ring', `${(pu * 10).toFixed(2)}px`);
+  dotEl.style.setProperty('--ringo', (1 - pu).toFixed(3));
+
+  // bottom ticker (~55px/s)
+  tickerEl.style.transform = `translate3d(${(-wrap(time * 55, segW)).toFixed(2)}px,0,0)`;
+
+  requestAnimationFrame(tick);
+}
+
+// Start immediately with fallback so first paint is instant, then hydrate live
+state.data = FALLBACK_DATA;
+renderAll();
+loadTracker();
+setInterval(loadTracker, CONFIG.refreshMs);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

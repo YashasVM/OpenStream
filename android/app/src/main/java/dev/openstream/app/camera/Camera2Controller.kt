@@ -169,6 +169,7 @@ class Camera2Controller(
     }
 
     fun focusAtPreview(x: Float, y: Float, displayRotationDegrees: Int = 0, previewAspectRatio: Float = 16f / 9f): Boolean = synchronized(lifecycleLock) {
+        if (session == null || exclusiveStreamingOutput) return@synchronized false
         val (sx, sy) = previewFocusPoint(x, y, sensorOrientation, displayRotationDegrees, frontFacing)
             ?: return@synchronized false
         val sensor = sensorRect ?: return@synchronized false
@@ -240,10 +241,7 @@ class Camera2Controller(
         return longFocalLength / shortFocalLength > BACK_DUAL_FOCAL_RATIO_THRESHOLD
     }
 
-    /**
-     * Query available lenses on this device.
-     * Returns only CameraLens values that have a matching physical camera.
-     */
+    /** Query the logical camera's presets or the directly accessible cameras. */
     fun availableLenses(): List<CameraLens> {
         val result = mutableListOf<CameraLens>()
         val manager = cameraManager ?: run {
@@ -268,14 +266,14 @@ class Camera2Controller(
         }
 
         // Collect all back-facing cameras with their focal lengths
-        data class CamInfo(val id: String, val focalLength: Float, val facing: Int)
+        data class CamInfo(val id: String, val characteristics: CameraCharacteristics, val focalLength: Float, val facing: Int)
         val cameras = cameraIds.mapNotNull { id ->
             try {
                 val chars = manager.getCameraCharacteristics(id)
                 val facing = chars.get(CameraCharacteristics.LENS_FACING) ?: return@mapNotNull null
                 val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
                 val focal = focalLengths?.firstOrNull() ?: 0f
-                CamInfo(id, focal, facing)
+                CamInfo(id, chars, focal, facing)
             } catch (error: CameraAccessException) {
                 Log.w(TAG, "Skipping camera $id during enumeration", error)
                 null
@@ -292,7 +290,25 @@ class Camera2Controller(
             .sortedBy { it.focalLength }
         val frontCams = cameras.filter { it.facing == CameraCharacteristics.LENS_FACING_FRONT }
 
-        if (backCams.size >= 3) {
+        val logical = logicalBackCamera(backCams.map { it.id to it.characteristics })
+        if (logical != null) {
+            val (id, characteristics, range) = logical
+            val ratios = logicalLensZoomRatios(
+                focalScale(characteristics),
+                characteristics.physicalCameraIds.mapNotNull { physicalId ->
+                    runCatching { focalScale(manager.getCameraCharacteristics(physicalId)) }
+                        .onFailure { Log.w(TAG, "Skipping physical camera $physicalId on $id", it) }
+                        .getOrNull()
+                },
+                range,
+            )
+            result += ratios.map { ratio ->
+                if (ratio == 1f) CameraLens.Back else {
+                    val label = "${String.format(java.util.Locale.ROOT, "%.1f", ratio).trimEnd('0').trimEnd('.')}×"
+                    CameraLens("$label camera", label, CameraLens.Back.facing, cameraId = id, zoomRatio = ratio)
+                }
+            }.distinctBy { it.shortLabel }
+        } else if (backCams.size >= 3) {
             result.add(CameraLens.BackUltrawide)
             result.add(CameraLens.Back)
             result.add(CameraLens.BackTelephoto)
@@ -313,6 +329,24 @@ class Camera2Controller(
         }
 
         return result.ifEmpty { listOf(CameraLens.Back) }
+    }
+
+    private fun logicalBackCamera(
+        cameras: List<Pair<String, CameraCharacteristics>>,
+    ): Triple<String, CameraCharacteristics, ClosedFloatingPointRange<Float>>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return cameras.mapNotNull { (id, chars) ->
+            if (chars.physicalCameraIds.size < 2) return@mapNotNull null
+            val range = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: return@mapNotNull null
+            if (range.lower > 1f || range.upper < 1f) return@mapNotNull null
+            Triple(id, chars, range.lower..range.upper)
+        }.maxByOrNull { it.second.physicalCameraIds.size }
+    }
+
+    private fun focalScale(chars: CameraCharacteristics): Float {
+        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return 0f
+        val width = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: return 0f
+        return if (width > 0f) focal / width else 0f
     }
 
     @SuppressLint("MissingPermission")
@@ -446,16 +480,24 @@ class Camera2Controller(
                 Log.w(TAG, "Cannot switch to lens $lens: no camera available", error)
                 return
             }
-            if (newId == activeCameraId) return
+            if (newId == activeCameraId && camera != null) {
+                activeLens = lens
+                setZoom(lens.zoomRatio)
+                return
+            }
 
             activeLens = lens
             activeCameraId = newId
-            currentZoomRatio = 1.0f
+            currentZoomRatio = lens.zoomRatio
             torchEnabled = false
 
             closeCamera()
             startPreview()
         }
+    }
+
+    fun canSwitchLensInSession(lens: CameraLens): Boolean = synchronized(lifecycleLock) {
+        camera != null && runCatching { selectCameraId(lens) == activeCameraId }.getOrDefault(false)
     }
 
     fun startStreaming(encodedSurface: Surface, hdr: Boolean = false, exclusiveOutput: Boolean = false) {
@@ -694,6 +736,7 @@ class Camera2Controller(
                 supportsZoomRatioKey = true
                 minZoomRatio = range.lower
                 maxZoomRatio = range.upper
+                currentZoomRatio = currentZoomRatio.coerceIn(minZoomRatio, maxZoomRatio)
                 return
             }
         }
@@ -702,6 +745,7 @@ class Camera2Controller(
         val maxDigitalZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f
         minZoomRatio = 1.0f
         maxZoomRatio = maxDigitalZoom
+        currentZoomRatio = currentZoomRatio.coerceIn(minZoomRatio, maxZoomRatio)
     }
 
     private fun createSession() {
@@ -944,6 +988,7 @@ class Camera2Controller(
     }
 
     private fun selectCameraId(lens: CameraLens): String {
+        lens.cameraId?.let { return it }
         val manager = cameraManager ?: run {
             return activeCameraId
                 ?: throw IllegalStateException("No cameras available on this device")
@@ -989,12 +1034,12 @@ class Camera2Controller(
         }
         if (candidates.size == 1 || lens.isFrontFacing) return candidates.first()
 
-        data class CamCandidate(val id: String, val focalLength: Float)
+        data class CamCandidate(val id: String, val characteristics: CameraCharacteristics, val focalLength: Float)
         val sorted = candidates.mapNotNull { id ->
             try {
                 val chars = manager.getCameraCharacteristics(id)
                 val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
-                CamCandidate(id, focal)
+                CamCandidate(id, chars, focal)
             } catch (error: CameraAccessException) {
                 Log.w(TAG, "Skipping camera $id while selecting lens $lens", error)
                 null
@@ -1008,6 +1053,9 @@ class Camera2Controller(
         }.sortedBy { it.focalLength }
         if (sorted.isEmpty()) {
             return activeCameraId ?: candidates.first()
+        }
+        if (lens == CameraLens.Back) {
+            logicalBackCamera(sorted.map { it.id to it.characteristics })?.let { return it.first }
         }
 
         return when (lens.focalHint) {
