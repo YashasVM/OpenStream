@@ -42,6 +42,9 @@ import android.widget.Toast
 import dev.openstream.studio.audio.AudioMixerPanelView
 import dev.openstream.studio.chat.ChatSetupPanelView
 import dev.openstream.studio.irl.LivePlatform
+import dev.openstream.studio.irl.LiveHud
+import dev.openstream.studio.irl.SenderHealth
+import dev.openstream.studio.irl.senderHealth
 import dev.openstream.studio.irl.LiveQuality
 import dev.openstream.studio.irl.LiveSettings
 import dev.openstream.studio.irl.LiveStatus
@@ -57,6 +60,7 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var preview: SurfaceView
     private lateinit var controls: FrameLayout
     private lateinit var statusPill: LinearLayout
+    private lateinit var streamStats: TextView
     private lateinit var statusDot: View
     private lateinit var status: TextView
     private lateinit var streamButton: LinearLayout
@@ -288,7 +292,19 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             }
             addView(status)
         }
-        addView(statusPill, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL))
+        val leftBubbles = LinearLayout(this@StudioActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(statusPill, LinearLayout.LayoutParams(-2, dp(38)))
+            streamStats = TextView(this@StudioActivity).apply {
+                textSize = 12f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setPadding(dp(11), dp(7), dp(13), dp(7))
+                background = pillDrawable(0x9E0E121B.toInt(), 0x2EFFFFFF)
+                visibility = View.GONE
+            }
+            addView(streamStats, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(4) })
+        }
+        addView(leftBubbles, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.TOP))
 
         val rightBubbles = LinearLayout(this@StudioActivity).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -329,7 +345,7 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             }
             addView(streamButton)
         }
-        addView(rightBubbles, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
+        addView(rightBubbles, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.TOP))
     }
 
     // ─── Lens & Zoom Bar ─────────────────────────────────────────────────────────
@@ -580,7 +596,8 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun showStatus(update: LiveStatus, warning: String) {
+    private fun showStatus(hud: LiveHud, warning: String) {
+        val update = hud.status
         live = update is LiveStatus.Live || update is LiveStatus.Connecting || update is LiveStatus.Reconnecting
         streamLabel.text = if (live) "Stop" else "Go Live"
         streamDot.background = circleDrawable(if (live) 0xFFFFFFFF.toInt() else 0xE6FFFFFF.toInt())
@@ -593,7 +610,8 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             is LiveStatus.Reconnecting -> "Reconnecting ${update.retryInSeconds}s"
             is LiveStatus.Error -> update.message
         }
-        val combined = listOf(label, warning).filter { it.isNotBlank() }.joinToString(" · ")
+        val thermal = if (hud.thermalWarning && live) "Thermal warning" else ""
+        val combined = listOf(label, warning, thermal).filter { it.isNotBlank() }.joinToString(" · ")
         if (combined.isBlank()) {
             statusPill.visibility = View.GONE
         } else {
@@ -606,7 +624,31 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             }
             statusDot.background = circleDrawable(dotColor)
         }
+        streamStats.visibility = if (live) View.VISIBLE else View.GONE
+        if (!live) return
+        val health = hud.senderHealth()
+        streamStats.setTextColor(when (health) {
+            SenderHealth.WAITING -> Color.WHITE
+            SenderHealth.OK -> 0xFF86EFAC.toInt()
+            SenderHealth.CONGESTED -> 0xFFFCD34D.toInt()
+            SenderHealth.LAGGING -> 0xFFFCA5A5.toInt()
+        })
+        val upload = if (hud.statsSampled) mbps(hud.sentBitrate) else "—"
+        val fps = if (hud.statsSampled) hud.fps.toString() else "—"
+        streamStats.text = buildString {
+            append("Upload $upload / ${mbps(hud.targetBitrate.toLong())} Mbps")
+            if (hud.currentBitrate != hud.targetBitrate) {
+                append("\nEncoder ${mbps(hud.currentBitrate.toLong())} Mbps")
+            }
+            append("\nSender ${health.label}")
+            if (hud.droppedFrames > 0) append(" · Drop ${hud.droppedFrames}")
+            if (hud.queuedFrames > 0) append(" · Q ${hud.queuedFrames}")
+            append("\n${hud.height}p · $fps/${hud.targetFps} fps · ${hud.network}")
+        }
     }
+
+    private fun mbps(bitsPerSecond: Long) =
+        String.format(java.util.Locale.getDefault(), "%.1f", bitsPerSecond / 1_000_000.0)
 
     // ─── Touch: Drag/Pinch Sources OR Pinch-to-Zoom Camera ──────────────────────
 

@@ -51,7 +51,7 @@ class MediaCodecVideoEncoder(
     private val fps: Int,
     private val bitrate: Int,
     private val keyframeIntervalSeconds: Int,
-    /** Optional MediaCodecInfo.CodecProfileLevel AVC profile, applied only with optional tuning. */
+    /** Preferred AVC profile. Unsupported profiles fall back during configuration. */
     private val avcProfile: Int? = null,
     private val onEncodedAccessUnit: (EncodedAccessUnit) -> Unit,
 ) {
@@ -236,20 +236,20 @@ class MediaCodecVideoEncoder(
         repeatPreviousFrameAfterUs: Long?,
     ): MediaCodec {
         var firstError: Throwable? = null
-        for (applyOptionalTuning in listOf(true, false)) {
+        for ((profile, applyOptionalTuning) in videoEncoderTuningAttempts(avcProfile)) {
             val encoder = MediaCodec.createByCodecName(codecName)
             try {
                 encoder.configure(
-                    createVideoFormat(applyOptionalTuning, bitrateMode, repeatPreviousFrameAfterUs),
+                    createVideoFormat(profile, applyOptionalTuning, bitrateMode, repeatPreviousFrameAfterUs),
                     null,
                     null,
                     MediaCodec.CONFIGURE_FLAG_ENCODE,
                 )
                 surface = encoder.createInputSurface()
-                if (!applyOptionalTuning && firstError != null) {
+                if (firstError != null) {
                     Log.w(
                         "shinEncoder",
-                        "Encoder rejected optional low-latency hints; using core profile",
+                        "Encoder accepted fallback configuration (AVC profile=$profile, tuning=$applyOptionalTuning)",
                         firstError,
                     )
                 }
@@ -258,17 +258,18 @@ class MediaCodecVideoEncoder(
                 runCatching { surface?.release() }
                 surface = null
                 runCatching { encoder.release() }
-                if (!applyOptionalTuning) {
+                if (profile == null && !applyOptionalTuning) {
                     firstError?.let { error.addSuppressed(it) }
                     throw error
                 }
-                firstError = error
+                if (firstError == null) firstError = error
             }
         }
         error("Encoder configuration retry exhausted")
     }
 
     private fun createVideoFormat(
+        profile: Int?,
         applyOptionalTuning: Boolean,
         bitrateMode: Int,
         repeatPreviousFrameAfterUs: Long?,
@@ -298,8 +299,8 @@ class MediaCodecVideoEncoder(
             if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             }
-            if (applyOptionalTuning && avcProfile != null) {
-                setInteger(MediaFormat.KEY_PROFILE, avcProfile)
+            if (profile != null) {
+                setInteger(MediaFormat.KEY_PROFILE, profile)
             }
         }
     }
@@ -403,6 +404,15 @@ class MediaCodecVideoEncoder(
     companion object {
         private const val CALLBACK_THREAD_JOIN_TIMEOUT_MS = 500L
     }
+}
+
+internal fun videoEncoderTuningAttempts(avcProfile: Int?): List<Pair<Int?, Boolean>> = buildList {
+    add(avcProfile to true)
+    if (avcProfile != null) add(avcProfile to false)
+    if (avcProfile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh) {
+        add(MediaCodecInfo.CodecProfileLevel.AVCProfileMain to false)
+    }
+    add(null to false)
 }
 
 internal fun supportsMain10(profiles: List<Int>): Boolean =

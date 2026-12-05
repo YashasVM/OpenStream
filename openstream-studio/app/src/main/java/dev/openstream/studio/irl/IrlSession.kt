@@ -44,7 +44,7 @@ interface IrlMediaPipeline {
     ): LiveAudioParams?
 
     fun stop()
-    fun setVideoBitrate(bitrate: Int)
+    fun setVideoBitrate(bitrate: Int): Boolean
     fun requestKeyframe()
     fun setMuted(muted: Boolean)
 }
@@ -182,7 +182,13 @@ class IrlSession(
                 currentBitrate = video.bitrate,
                 sentBitrate = 0,
                 fps = 0,
+                height = video.height,
+                targetFps = video.fps,
                 droppedFrames = 0,
+                queuedFrames = 0,
+                congested = false,
+                droppedThisSample = 0,
+                statsSampled = false,
             ),
         )
         val mediaGen = ++mediaGeneration
@@ -221,7 +227,7 @@ class IrlSession(
     /** Tears down, publishes the final [status] and reports the end of the active run. */
     private fun end(status: LiveStatus) {
         teardown()
-        publish(hud.copy(status = status, sentBitrate = 0, fps = 0))
+        publish(hud.withoutTransportStats(status).copy(fps = 0))
         val ended = run
         run = NO_RUN
         if (ended != NO_RUN) onRunEnded(ended)
@@ -289,6 +295,7 @@ class IrlSession(
         val connected = transport ?: return
         cancelConnectTimeout?.invoke(); cancelConnectTimeout = null
         reconnect.reset()
+        bitrate?.resetObservations()
         // Transports may drop units sent before they connect (SRT), so replay.
         replayConfig(connected)
         // Every connection starts its own timeline at the next keyframe.
@@ -303,7 +310,8 @@ class IrlSession(
         val delay = reconnect.next(failure) ?: return fail(failure)
         dropTransport()
         val label = if (hud.status is LiveStatus.Live) "Connection lost" else "Connection failed"
-        publish(hud.copy(status = LiveStatus.Reconnecting(reconnect.remainingSeconds(), if (networkKnown && networkId == null) "No network" else label)))
+        val reason = if (networkKnown && networkId == null) "No network" else label
+        publish(hud.withoutTransportStats(LiveStatus.Reconnecting(reconnect.remainingSeconds(), reason)))
         cancelRetry = scheduler.schedule(delay) {
             cancelRetry = null
             if (active && hud.status is LiveStatus.Reconnecting) connect()
@@ -323,7 +331,7 @@ class IrlSession(
     private fun reconnectNow(reason: String) {
         reconnect.reset()
         dropTransport()
-        publish(hud.copy(status = LiveStatus.Reconnecting(0, reason)))
+        publish(hud.withoutTransportStats(LiveStatus.Reconnecting(0, reason)))
         connect()
     }
 
@@ -417,27 +425,31 @@ class IrlSession(
         lastTickMs = now
         var next = hud.copy(fps = fps)
         val live = liveTransport
-        if (live != null) {
+        if (live != null && hud.status is LiveStatus.Live) {
             val stats = runCatching { live.stats() }.getOrNull()
             if (stats != null) {
                 val newDrops = (stats.droppedVideoFrames - lastDropped).coerceAtLeast(0)
                 lastDropped = stats.droppedVideoFrames
-                val policy = bitrate
-                if (policy != null) {
-                    val target = policy.sample(stats.congested, stats.queuedFrames, newDrops)
-                    if (target != appliedBitrate) {
-                        appliedBitrate = target
-                        media.setVideoBitrate(target)
-                    }
+                bitrate?.let { policy ->
+                    appliedBitrate = policy.sample(
+                        stats.congested, stats.queuedFrames, newDrops, media::setVideoBitrate,
+                    )
                 }
                 next = next.copy(
                     sentBitrate = stats.sentBitrate,
+                    queuedFrames = stats.queuedFrames,
+                    congested = stats.congested,
+                    droppedThisSample = newDrops,
+                    statsSampled = true,
                     droppedFrames = next.droppedFrames + newDrops,
                     currentBitrate = appliedBitrate,
                 )
+            } else {
+                next = next.withoutTransportStats()
+                bitrate?.resetObservations()
             }
         } else {
-            next = next.copy(sentBitrate = 0)
+            next = next.withoutTransportStats()
         }
         val status = next.status
         if (status is LiveStatus.Reconnecting && cancelRetry != null) {
@@ -445,6 +457,11 @@ class IrlSession(
         }
         publish(next)
     }
+
+    private fun LiveHud.withoutTransportStats(status: LiveStatus = this.status) = copy(
+        status = status, sentBitrate = 0, queuedFrames = 0, congested = false,
+        droppedThisSample = 0, statsSampled = false,
+    )
 
     private fun publish(next: LiveHud) {
         hud = next

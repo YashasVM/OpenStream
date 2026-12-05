@@ -65,12 +65,29 @@ data class LiveHud(
     val currentBitrate: Int = 0,
     val sentBitrate: Long = 0,
     val fps: Int = 0,
+    val targetFps: Int = 0,
+    val height: Int = 0,
+    val queuedFrames: Int = 0,
+    val congested: Boolean = false,
+    val droppedThisSample: Long = 0,
+    val statsSampled: Boolean = false,
     val droppedFrames: Long = 0,
     val network: String = "",
     val thermalWarning: Boolean = false,
     val muted: Boolean = false,
     val lens: CameraLens? = null,
 )
+
+internal enum class SenderHealth(val label: String) {
+    WAITING("Waiting"), OK("OK"), CONGESTED("Congested"), LAGGING("Lagging"),
+}
+
+internal fun LiveHud.senderHealth(): SenderHealth = when {
+    status !is LiveStatus.Live || !statsSampled -> SenderHealth.WAITING
+    droppedThisSample > 0 || fps < targetFps * 0.85 || sentBitrate == 0L -> SenderHealth.LAGGING
+    congested || currentBitrate < targetBitrate -> SenderHealth.CONGESTED
+    else -> SenderHealth.OK
+}
 
 /** Local-binder API exposed by IrlStreamService to IrlActivity. */
 interface IrlServiceApi {

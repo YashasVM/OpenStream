@@ -27,8 +27,8 @@ import dev.openstream.studio.irl.ExecutorSessionScheduler
 import dev.openstream.studio.irl.IrlMediaPipeline
 import dev.openstream.studio.irl.IrlSession
 import dev.openstream.studio.irl.LiveAudioParams
+import dev.openstream.studio.irl.LiveHud
 import dev.openstream.studio.irl.LiveSettings
-import dev.openstream.studio.irl.LiveStatus
 import dev.openstream.studio.irl.LiveTransports
 import dev.openstream.studio.irl.LiveVideoParams
 import dev.openstream.studio.irl.MediaClockSample
@@ -49,11 +49,14 @@ class StudioService : Service(), AudioPipelineHook {
     private lateinit var session: IrlSession
     private lateinit var network: NetworkMonitor
     private lateinit var power: PowerManager
-    private val thermal = PowerManager.OnThermalStatusChangedListener { canvas.thermal(it) }
+    private val thermal = PowerManager.OnThermalStatusChangedListener {
+        session.setThermalWarning(ThermalPolicy.at(it).warning)
+        canvas.thermal(it)
+    }
     private var run = 0L
-    private var status: LiveStatus = LiveStatus.Idle
+    private var liveHud = LiveHud()
     private var warning = ""
-    private var listener: ((LiveStatus, String) -> Unit)? = null
+    private var listener: ((LiveHud, String) -> Unit)? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -63,7 +66,7 @@ class StudioService : Service(), AudioPipelineHook {
         canvas = StudioCanvas(this) { message ->
             mainExecutor.execute {
                 warning = message
-                listener?.invoke(status, warning)
+                listener?.invoke(liveHud, warning)
             }
         }
         canvas.chat {
@@ -78,8 +81,8 @@ class StudioService : Service(), AudioPipelineHook {
             { MediaClockSample(System.nanoTime() / 1000, SystemClock.elapsedRealtimeNanos() / 1000) },
             { hud ->
                 mainExecutor.execute {
-                    status = hud.status
-                    listener?.invoke(status, warning)
+                    liveHud = hud
+                    listener?.invoke(liveHud, warning)
                 }
             },
             { ended ->
@@ -111,9 +114,9 @@ class StudioService : Service(), AudioPipelineHook {
         return START_NOT_STICKY
     }
 
-    fun observe(callback: ((LiveStatus, String) -> Unit)?) {
+    fun observe(callback: ((LiveHud, String) -> Unit)?) {
         listener = callback
-        callback?.invoke(status, warning)
+        callback?.invoke(liveHud, warning)
     }
 
     fun startStream(settings: LiveSettings) {
@@ -208,7 +211,7 @@ class StudioService : Service(), AudioPipelineHook {
             val encoder = MediaCodecVideoEncoder(
                 preference = CodecPreference.ForceAvc, width = video.width, height = video.height,
                 fps = video.fps, bitrate = video.bitrate, keyframeIntervalSeconds = video.keyframeIntervalSeconds,
-                avcProfile = MediaCodecInfo.CodecProfileLevel.AVCProfileMain, onEncodedAccessUnit = onVideo,
+                avcProfile = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, onEncodedAccessUnit = onVideo,
             )
             videoEncoder = encoder
             encoder.start()
@@ -244,7 +247,7 @@ class StudioService : Service(), AudioPipelineHook {
                 }
             }
         }
-        override fun setVideoBitrate(bitrate: Int) { videoEncoder?.setBitrate(bitrate) }
+        override fun setVideoBitrate(bitrate: Int): Boolean = videoEncoder?.setBitrate(bitrate) == true
         override fun requestKeyframe() { videoEncoder?.requestKeyframe() }
         override fun setMuted(muted: Boolean) = this@StudioService.setMuted(muted)
     }

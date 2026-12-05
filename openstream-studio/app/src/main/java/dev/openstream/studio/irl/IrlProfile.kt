@@ -20,7 +20,10 @@ enum class LiveQuality(val label: String, val width: Int, val height: Int, val f
     P720_60("720p60", 1280, 720, 60, 5500),
     P1080("1080p30", 1920, 1080, 30, 6500);
 
-    fun bitrate(platform: LivePlatform): Int = minOf(kbps, platform.ceilingKbps) * 1000
+    fun bitrate(platform: LivePlatform): Int {
+        val targetKbps = if (this == P1080 && platform == LivePlatform.YOUTUBE) 8_000 else kbps
+        return minOf(targetKbps, platform.ceilingKbps) * 1000
+    }
 }
 
 data class LiveSettings(

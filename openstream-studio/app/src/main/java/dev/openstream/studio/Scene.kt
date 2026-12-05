@@ -110,7 +110,7 @@ fun concurrentPair(groups: Set<Set<String>>, backs: List<String>, fronts: List<S
 
 data class ThermalPolicy(val secondaryHeight: Int?, val renderFps: Int, val warning: Boolean) {
     val primaryHeight get() = when {
-        !warning -> STUDIO_HEIGHT
+        secondaryHeight != null -> STUDIO_HEIGHT
         renderFps == 15 -> 480
         else -> 720
     }

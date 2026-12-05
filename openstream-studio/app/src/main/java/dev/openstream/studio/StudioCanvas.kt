@@ -236,9 +236,11 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
     }
 
     private var scheduled = false
+    private val framePacer = StudioFramePacer()
     private val frame = Runnable {
         scheduled = false
         val begin = System.nanoTime()
+        val timestamp = framePacer.frameAt(begin, policy.frameRate(streamFps))
         safely {
             val engine = gl ?: return@safely
             chatSlot = chat?.frame()?.takeUnless { it.bitmap.isRecycled }
@@ -246,15 +248,15 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
             editable = withChat(effective)
             val current = animation
             if (current == null) {
-                engine.draw(emptyList(), editable, Effect.Cut, 1f, null, begin, cleanCamera())
+                engine.draw(emptyList(), editable, Effect.Cut, 1f, null, timestamp, cleanCamera())
             } else {
-                drawTransition(engine, current, begin)
+                drawTransition(engine, current, begin, timestamp)
             }
         }
-        schedule((1000L / policy.frameRate(streamFps)) - (System.nanoTime() - begin) / 1_000_000)
+        schedule(framePacer.delayMillis(System.nanoTime()))
     }
 
-    private fun drawTransition(engine: StudioGl, current: Animation, now: Long) {
+    private fun drawTransition(engine: StudioGl, current: Animation, now: Long, timestamp: Long) {
         val stinger = current.stinger
         if (stinger != null) {
             val phase = if (current.start == 0L) {
@@ -267,14 +269,14 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
             }
             val layers = if (phase == StingerPhase.BeforeCut) withChat(current.from) else editable
             engine.draw(emptyList(), layers, Effect.Cut, 1f,
-                stinger.matte.takeIf { phase != StingerPhase.Complete && current.start != 0L }, now, cleanCamera(), current.start)
+                stinger.matte.takeIf { phase != StingerPhase.Complete && current.start != 0L }, timestamp, cleanCamera(), current.start)
         } else {
             val progress = ((now - current.start) / 520_000_000f).coerceIn(0f, 1f)
             if (progress >= 1f) animation = null
             if (current.effect == Effect.Move) {
                 current.moved = smoothMove(current.from, effective, progress)
-                engine.draw(emptyList(), withChat(current.moved), Effect.Cut, 1f, null, now, cleanCamera())
-            } else engine.draw(withChat(current.from), editable, current.effect, easeOut(progress), null, now, cleanCamera())
+                engine.draw(emptyList(), withChat(current.moved), Effect.Cut, 1f, null, timestamp, cleanCamera())
+            } else engine.draw(withChat(current.from), editable, current.effect, easeOut(progress), null, timestamp, cleanCamera())
         }
     }
 

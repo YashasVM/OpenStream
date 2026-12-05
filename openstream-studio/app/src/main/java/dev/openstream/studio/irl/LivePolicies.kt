@@ -40,24 +40,34 @@ class ReconnectPolicy(
 class AdaptiveBitratePolicy(val target: Int, private val clock: () -> Long = System::currentTimeMillis) {
     var current: Int = target
         private set
-    private val minimum = minOf(600_000, target)
-    private var healthySince = clock()
-    private var lastDrop = Long.MIN_VALUE / 2
-    private var previousQueue = 0
+    private val minimum = target / 2
+    private var healthySince: Long? = null
+    private var lastAttempt: Long? = null
+    private var congestedSamples = 0
 
-    fun sample(congested: Boolean, queuedFrames: Int, newDrops: Long): Int {
+    fun resetObservations() {
+        healthySince = null
+        lastAttempt = null
+        congestedSamples = 0
+    }
+
+    fun sample(congested: Boolean, queuedFrames: Int, newDrops: Long, apply: (Int) -> Boolean): Int {
         val now = clock()
-        val growing = queuedFrames > previousQueue + 5
-        previousQueue = queuedFrames
-        if (congested || growing || newDrops > 0) {
-            healthySince = now
-            if (now - lastDrop >= 2000) {
-                current = (current * 7L / 10).toInt().coerceAtLeast(minimum)
-                lastDrop = now
-            }
-        } else if (now - healthySince >= 15_000 && queuedFrames <= 5) {
-            current = (current + maxOf(100_000, target / 20)).coerceAtMost(target)
-            healthySince = now
+        val pressured = congested || newDrops > 0
+        congestedSamples = if (pressured) (congestedSamples + 1).coerceAtMost(2) else 0
+        if (pressured || queuedFrames > 5) healthySince = null
+        else if (healthySince == null) healthySince = now
+
+        val next = when {
+            congestedSamples >= 2 ->
+                (current * 85L / 100).toInt().coerceAtLeast(minimum)
+            healthySince?.let { now - it >= 5_000 } == true ->
+                (current + target / 10).coerceAtMost(target)
+            else -> current
+        }
+        if (next != current && lastAttempt?.let { now - it < 3_000 } != true) {
+            lastAttempt = now
+            if (apply(next)) current = next
         }
         return current
     }

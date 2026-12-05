@@ -15,7 +15,7 @@ class RtmpLiveTransport : LiveTransport {
     override fun connect(publishUrl: String, video: LiveVideoParams, audio: LiveAudioParams, listener: LiveTransportListener) {
         synchronized(lock) {
             if (disconnected || session != null) return
-            val current = Session(publishUrl, listener)
+            val current = Session(publishUrl, listener, rtmpQueueThreshold(video.fps, audio))
             session = current
             current.client = RtmpClient(object : ConnectChecker {
                 override fun onConnectionStarted(url: String) = Unit
@@ -48,6 +48,8 @@ class RtmpLiveTransport : LiveTransport {
                 tlsHostVerification = true
                 setReTries(0)
                 setLogs(false)
+                // Allow brief jitter while bounding queued media to about two seconds.
+                resizeCache(current.congestionThreshold * 8)
                 setVideoResolution(video.width, video.height)
                 setFps(video.fps)
                 setAudioInfo(audio.sampleRate, audio.channelCount > 1)
@@ -99,12 +101,13 @@ class RtmpLiveTransport : LiveTransport {
     override fun stats(): LiveTransportStats = synchronized(lock) {
         val current = session ?: return LiveTransportStats()
         if (!current.gate.isConnected) return LiveTransportStats()
+        val queued = current.client.getItemsInCache()
         LiveTransportStats(
             sentBitrate = current.gate.sentBitrate,
             // cacheSize is the capacity; getItemsInCache is the current queue depth.
-            queuedFrames = current.client.getItemsInCache(),
+            queuedFrames = queued,
             droppedVideoFrames = current.client.droppedVideoFrames,
-            congested = current.client.hasCongestion(),
+            congested = queued >= minOf(current.congestionThreshold, current.client.cacheSize),
         )
     }
 
@@ -131,10 +134,20 @@ class RtmpLiveTransport : LiveTransport {
         listener.onFailed(rtmpFailureMessage(failure), failure)
     }
 
-    private class Session(var publishUrl: String?, val listener: LiveTransportListener) {
+    private class Session(
+        var publishUrl: String?,
+        val listener: LiveTransportListener,
+        val congestionThreshold: Int,
+    ) {
         val gate = RtmpPublishGate()
         lateinit var client: RtmpClient
     }
+}
+
+// The sender queue includes AAC and video. Flag about a quarter second of backlog.
+internal fun rtmpQueueThreshold(fps: Int, audio: LiveAudioParams): Int {
+    val audioFps = if (audio.enabled) audio.sampleRate / 1024.0 else 0.0
+    return kotlin.math.ceil((fps + audioFps) / 4).toInt()
 }
 
 /** Android-free decisions; the transport holds its lock for every access to this state. */

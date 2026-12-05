@@ -13,7 +13,7 @@ class StudioVideoGeometryTest {
         assertEquals(1920, quality.width)
         assertEquals(1080, quality.height)
         assertEquals(30, quality.fps)
-        assertEquals(6_500_000, quality.bitrate(LivePlatform.YOUTUBE))
+        assertEquals(8_000_000, quality.bitrate(LivePlatform.YOUTUBE))
         assertEquals(quality.width, STUDIO_WIDTH)
         assertEquals(quality.height, STUDIO_HEIGHT)
     }
