@@ -16,5 +16,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "openstream-studio"
-include(":app")
+include(":app", ":audio-chat:lib")
 

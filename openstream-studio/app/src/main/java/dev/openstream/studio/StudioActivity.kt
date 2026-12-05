@@ -26,9 +26,12 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import dev.openstream.studio.audio.AudioMixerPanelView
+import dev.openstream.studio.chat.ChatSetupPanelView
 import dev.openstream.studio.irl.LivePlatform
 import dev.openstream.studio.irl.LiveSettings
 import dev.openstream.studio.irl.LiveStatus
@@ -182,6 +185,8 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         addView(muteButton)
+        addView(button("Audio") { openAudioMixer() })
+        addView(button("Chat") { openChatSetup() })
         addView(button("Clean view") { setClean(true) })
         streamButton = button("Go live") {
             if (live) studio?.stopStream() else destination()
@@ -288,6 +293,31 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
 
     private fun span(event: MotionEvent) =
         hypot(event.getX(0) - event.getX(1), event.getY(0) - event.getY(1))
+
+    private fun openAudioMixer() {
+        val service = studio ?: return
+        val panel = AudioMixerPanelView(this, service.audioProcessor)
+        val container = ScrollView(this).apply { addView(panel) }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Audio mixer")
+            .setView(container)
+            .setPositiveButton("Done", null)
+            .setOnDismissListener {
+                muteButton.text = if (service.controls().muted) "Unmute" else "Mute"
+            }
+            .show()
+    }
+
+    private fun openChatSetup() {
+        val service = studio ?: return
+        val panel = ChatSetupPanelView(this, service.liveChat)
+        val container = ScrollView(this).apply { addView(panel) }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Live chat burn-in")
+            .setView(container)
+            .setPositiveButton("Done", null)
+            .show()
+    }
 
     private fun destination() {
         if (studio == null) {

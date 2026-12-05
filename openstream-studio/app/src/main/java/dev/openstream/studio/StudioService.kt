@@ -15,9 +15,13 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Surface
+import dev.openstream.studio.audio.AudioMixerSettingsStore
+import dev.openstream.studio.audio.StudioAudioEncoder
+import dev.openstream.studio.audio.StudioAudioProcessor
+import dev.openstream.studio.chat.ChatBurnInRenderer
+import dev.openstream.studio.chat.StudioLiveChat
 import dev.openstream.studio.encoder.CodecPreference
 import dev.openstream.studio.encoder.EncodedAccessUnit
-import dev.openstream.studio.encoder.MediaCodecAudioEncoder
 import dev.openstream.studio.encoder.MediaCodecVideoEncoder
 import dev.openstream.studio.irl.ExecutorSessionScheduler
 import dev.openstream.studio.irl.IrlMediaPipeline
@@ -30,13 +34,17 @@ import dev.openstream.studio.irl.LiveVideoParams
 import dev.openstream.studio.irl.MediaClockSample
 import dev.openstream.studio.irl.NetworkMonitor
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
 class StudioService : Service(), AudioPipelineHook {
     inner class LocalBinder : Binder() { val studio get() = this@StudioService }
 
     private val executor = Executors.newSingleThreadScheduledExecutor()
-    private val audioControls = AtomicReference(AudioControls())
+    val audioProcessor = StudioAudioProcessor()
+    private lateinit var audioStore: AudioMixerSettingsStore
+    val chatRenderer = ChatBurnInRenderer()
+    lateinit var liveChat: StudioLiveChat
+        private set
     private lateinit var canvas: StudioCanvas
     private lateinit var session: IrlSession
     private lateinit var network: NetworkMonitor
@@ -49,11 +57,21 @@ class StudioService : Service(), AudioPipelineHook {
 
     override fun onCreate() {
         super.onCreate()
+        audioStore = AudioMixerSettingsStore(this)
+        audioProcessor.settings = audioStore.load()
+        liveChat = StudioLiveChat(chatRenderer)
         canvas = StudioCanvas(this) { message ->
             mainExecutor.execute {
                 warning = message
                 listener?.invoke(status, warning)
             }
+        }
+        canvas.chat {
+            val snap = chatRenderer.snapshot()
+            val bmp = snap.bitmap ?: return@chat null
+            val widthNorm = 0.36f
+            val heightNorm = (widthNorm * STUDIO_WIDTH * bmp.height / bmp.width / STUDIO_HEIGHT).coerceIn(0.12f, 0.72f)
+            BitmapOverlaySlot(SourceRect(0.03f, (0.94f - heightNorm).coerceAtLeast(0.04f), widthNorm, heightNorm), bmp, snap.version)
         }
         session = IrlSession(LiveTransports::forSettings, Pipeline(), ExecutorSessionScheduler(executor),
             SystemClock::elapsedRealtime,
@@ -123,18 +141,31 @@ class StudioService : Service(), AudioPipelineHook {
     fun swapPip() = canvas.swapPip()
     fun setChatOverlay(renderer: ChatOverlayRenderer?) = canvas.chat(renderer)
 
-    override fun setMuted(muted: Boolean) { audioControls.updateAndGet { it.copy(muted = muted) } }
+    override fun setMuted(muted: Boolean) {
+        val next = audioProcessor.settings.copy(muted = muted)
+        audioProcessor.settings = next
+        audioStore.save(next)
+    }
+
     override fun setGain(gain: Float) {
         require(gain.isFinite() && gain in 0f..4f)
-        audioControls.updateAndGet { it.copy(gain = gain) }
+        val next = audioProcessor.settings.copy(gainPercent = (gain * 100f).roundToInt().coerceIn(0, 200))
+        audioProcessor.settings = next
+        audioStore.save(next)
     }
-    override fun controls(): AudioControls = audioControls.get()
+
+    override fun controls(): AudioControls {
+        val current = audioProcessor.settings
+        return AudioControls(muted = current.muted, gain = current.gainPercent / 100f)
+    }
 
     override fun onDestroy() {
         listener = null
         power.removeThermalStatusListener(thermal)
         network.stop()
         session.stop()
+        runCatching { liveChat.close() }
+        runCatching { chatRenderer.close() }
         executor.execute { canvas.close() }
         executor.shutdown()
         super.onDestroy()
@@ -156,7 +187,7 @@ class StudioService : Service(), AudioPipelineHook {
 
     private inner class Pipeline : IrlMediaPipeline {
         private var videoEncoder: MediaCodecVideoEncoder? = null
-        private var audioEncoder: MediaCodecAudioEncoder? = null
+        private var audioEncoder: StudioAudioEncoder? = null
 
         override fun start(
             video: LiveVideoParams, audio: LiveAudioParams,
@@ -171,16 +202,23 @@ class StudioService : Service(), AudioPipelineHook {
             encoder.start()
             canvas.encoder(encoder.inputSurface())
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return null
-            for (channels in listOf(audio.channelCount, 1).distinct()) {
-                val params = audio.copy(channelCount = channels)
-                val mic = MediaCodecAudioEncoder(this@StudioService, params.sampleRate, channels, params.bitrate, onAudio)
-                mic.processPcm = { data, size -> controls().applyToPcm16(data, size) }
-                if (runCatching { mic.start() }.isSuccess) {
-                    audioEncoder = mic
-                    return params
-                }
-                runCatching { mic.stop() }
+            val params = audio.copy(sampleRate = audioProcessor.sampleRate, channelCount = audioProcessor.channels)
+            val mic = StudioAudioEncoder(
+                context = this@StudioService,
+                processor = audioProcessor,
+                bitrate = params.bitrate,
+                onError = { onAudio(EncodedAccessUnit(ByteArray(0), 0L, 0, encoderFailure = true)) },
+                onAccessUnit = { buffer, ptsUs, flags ->
+                    val bytes = ByteArray(buffer.remaining())
+                    buffer.get(bytes)
+                    onAudio(EncodedAccessUnit(bytes, ptsUs, flags))
+                },
+            )
+            if (runCatching { mic.start() }.isSuccess) {
+                audioEncoder = mic
+                return params
             }
+            runCatching { mic.close() }
             return null
         }
 
@@ -190,7 +228,7 @@ class StudioService : Service(), AudioPipelineHook {
                     videoEncoder = null
                     val mic = audioEncoder
                     audioEncoder = null
-                    mic?.stop()
+                    mic?.close()
                 }
             }
         }

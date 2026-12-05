@@ -66,6 +66,7 @@ androidComponents {
 }
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 dependencies {
+    implementation(project(":audio-chat:lib"))
     implementation("com.github.pedroSG94.RootEncoder:rtmp:2.8.1")
     testImplementation("junit:junit:4.13.2")
 }
