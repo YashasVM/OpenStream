@@ -238,7 +238,10 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
     }
 
     private fun safely(block: () -> Unit) {
-        try { block() } catch (_: Exception) { report("Studio could not render the current input.") }
+        try { block() } catch (t: Throwable) {
+            android.util.Log.e("StudioCanvas", "Render/camera error", t)
+            report("Studio render error: ${t.javaClass.simpleName}: ${t.message ?: ""}".trim())
+        }
     }
 
     fun close() {

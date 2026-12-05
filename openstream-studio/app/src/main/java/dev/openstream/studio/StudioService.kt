@@ -58,7 +58,7 @@ class StudioService : Service(), AudioPipelineHook {
     override fun onCreate() {
         super.onCreate()
         audioStore = AudioMixerSettingsStore(this)
-        audioProcessor.settings = audioStore.load()
+        runCatching { audioProcessor.settings = audioStore.load() }
         liveChat = StudioLiveChat(chatRenderer)
         canvas = StudioCanvas(this) { message ->
             mainExecutor.execute {
@@ -93,11 +93,15 @@ class StudioService : Service(), AudioPipelineHook {
             })
         network = NetworkMonitor(this, session::onNetworkChanged).also { it.start() }
         power = getSystemService(PowerManager::class.java)
-        power.addThermalStatusListener(mainExecutor, thermal)
-        thermal.onThermalStatusChanged(power.currentThermalStatus)
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, "Studio streaming", NotificationManager.IMPORTANCE_LOW)
-        )
+        runCatching {
+            power.addThermalStatusListener(mainExecutor, thermal)
+            thermal.onThermalStatusChanged(power.currentThermalStatus)
+        }
+        runCatching {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(CHANNEL, "Studio streaming", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
     }
 
     override fun onBind(intent: Intent): IBinder = LocalBinder()

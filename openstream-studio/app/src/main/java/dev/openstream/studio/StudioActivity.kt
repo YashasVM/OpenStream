@@ -84,8 +84,8 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashRecorder()
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        fullscreen()
         loadStingers()
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         preview = SurfaceView(this).apply {
@@ -97,7 +97,11 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         root.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
             val width = min(r - l, (b - t) * STUDIO_WIDTH / STUDIO_HEIGHT)
             if (width > 0 && preview.layoutParams.width != width) {
-                preview.layoutParams = FrameLayout.LayoutParams(width, width * STUDIO_HEIGHT / STUDIO_WIDTH, Gravity.CENTER)
+                preview.post {
+                    if (preview.layoutParams.width != width) {
+                        preview.layoutParams = FrameLayout.LayoutParams(width, width * STUDIO_HEIGHT / STUDIO_WIDTH, Gravity.CENTER)
+                    }
+                }
             }
         }
         controls = FrameLayout(this)
@@ -105,6 +109,36 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         controls.addView(topBar(), FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
         controls.addView(sceneBar(), FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         setContentView(root)
+        root.post { fullscreen() }
+        showLastCrashIfAny()
+    }
+
+    private fun installCrashRecorder() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val trace = android.util.Log.getStackTraceString(throwable)
+                getSharedPreferences("studio_crash", MODE_PRIVATE).edit()
+                    .putString("last_trace", "Thread: ${thread.name}\n$trace").commit()
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun showLastCrashIfAny() {
+        val prefs = getSharedPreferences("studio_crash", MODE_PRIVATE)
+        val trace = prefs.getString("last_trace", null) ?: return
+        prefs.edit().remove("last_trace").apply()
+        AlertDialog.Builder(this)
+            .setTitle("Previous crash report")
+            .setMessage(trace.take(3000))
+            .setPositiveButton("Copy") { _, _ ->
+                getSystemService(android.content.ClipboardManager::class.java)
+                    ?.setPrimaryClip(android.content.ClipData.newPlainText("crash", trace))
+                toast("Crash log copied")
+            }
+            .setNegativeButton("Dismiss", null)
+            .show()
     }
 
     override fun onStart() {
@@ -135,7 +169,7 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
     private fun allowed(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
     @Suppress("DEPRECATION")
-    private fun fullscreen() {
+    private fun fullscreen() = runCatching {
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false)
             window.insetsController?.apply {
@@ -143,7 +177,6 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
                 hide(WindowInsets.Type.systemBars())
             }
         } else {
-            @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility = 5894
         }
     }
@@ -161,7 +194,9 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
     override fun surfaceDestroyed(holder: SurfaceHolder) { studio?.preview(null, displayRotation()) }
 
     @Suppress("DEPRECATION")
-    private fun displayRotation() = windowManager.defaultDisplay.rotation
+    private fun displayRotation(): Int =
+        if (Build.VERSION.SDK_INT >= 30) runCatching { display?.rotation }.getOrNull() ?: android.view.Surface.ROTATION_90
+        else windowManager.defaultDisplay.rotation
 
     private fun attachPreview() {
         studio?.preview(preview.holder.surface.takeIf { it.isValid }, displayRotation())
