@@ -1,0 +1,402 @@
+package dev.openstream.studio
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14.*
+import android.opengl.EGLConfig
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES
+import android.opengl.GLES30.*
+import android.opengl.GLUtils
+import android.opengl.Matrix
+import android.os.Handler
+import android.view.Surface
+
+const val STUDIO_WIDTH = 1280
+const val STUDIO_HEIGHT = 720
+
+data class BitmapOverlaySlot(val rect: SourceRect, val bitmap: Bitmap, val revision: Long)
+fun interface ChatOverlayRenderer {
+    /** Increment revision after changing pixels. Keep the published bitmap readable and stable. */
+    fun frame(): BitmapOverlaySlot?
+}
+
+internal class ExternalInput(val name: Int, handler: Handler) {
+    val texture = SurfaceTexture(name)
+    val matrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    var dirty = false
+        private set
+    var ready = false
+        private set
+    var width = 1
+    var height = 1
+    var rotation = 0
+    var front = false
+
+    init { texture.setOnFrameAvailableListener({ dirty = true }, handler) }
+
+    fun configure(width: Int, height: Int, rotation: Int, front: Boolean) {
+        this.width = width
+        this.height = height
+        this.rotation = rotation
+        this.front = front
+        texture.setDefaultBufferSize(width, height)
+    }
+
+    fun latch() {
+        if (!dirty) return
+        texture.updateTexImage()
+        texture.getTransformMatrix(matrix)
+        dirty = false
+        ready = true
+    }
+
+    fun reset() {
+        dirty = false
+        ready = false
+    }
+}
+
+internal class StudioGl(handler: Handler) {
+    private val display = eglGetDisplay(EGL_DEFAULT_DISPLAY)
+    private val config: EGLConfig
+    private val context: android.opengl.EGLContext
+    private val anchor: EGLSurface
+    private var preview = EGL_NO_SURFACE
+    private var encoder = EGL_NO_SURFACE
+    private var mirror = false
+    private var rotation = Surface.ROTATION_90
+    private val dimensions = IntArray(2)
+    private val program: Int
+    private val outputs = IntArray(2)
+    private val framebuffer: Int
+    private val names = IntArray(5)
+    val back: ExternalInput
+    val front: ExternalInput
+    val stinger: ExternalInput
+    private val uniforms = mutableMapOf<String, Int>()
+    private val drawBuffers = intArrayOf(GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1)
+    private val rects = FloatArray(16)
+    private val crops = FloatArray(16)
+    private val styles = FloatArray(16)
+    private var chatRevision: Long? = null
+    private var chatBitmap: Bitmap? = null
+
+    init {
+        check(eglInitialize(display, null, 0, null, 0))
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val count = IntArray(1)
+        check(eglChooseConfig(display, intArrayOf(
+            EGL_RENDERABLE_TYPE, 0x40, EGL_SURFACE_TYPE, EGL_WINDOW_BIT or EGL_PBUFFER_BIT,
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_SAMPLE_BUFFERS, 0,
+            0x3142, 1, EGL_NONE
+        ), 0, configs, 0, 1, count, 0) && count[0] == 1)
+        config = checkNotNull(configs[0])
+        context = eglCreateContext(display, config, EGL_NO_CONTEXT, intArrayOf(EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE), 0)
+        check(context != EGL_NO_CONTEXT)
+        anchor = eglCreatePbufferSurface(display, config, intArrayOf(EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE), 0)
+        makeCurrent(anchor)
+        glGenTextures(names.size, names, 0)
+        names.forEachIndexed { index, name -> bindTexture(index, name, target(index)) }
+        back = ExternalInput(names[0], handler)
+        front = ExternalInput(names[1], handler)
+        stinger = ExternalInput(names[4], handler)
+        val slate = pauseSlate()
+        upload(2, slate)
+        slate.recycle()
+        framebuffer = IntArray(1).also { glGenFramebuffers(1, it, 0) }[0]
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer)
+        glGenTextures(outputs.size, outputs, 0)
+        outputs.forEachIndexed { index, name ->
+            bindTexture(5, name, GL_TEXTURE_2D)
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, STUDIO_WIDTH, STUDIO_HEIGHT)
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + index, GL_TEXTURE_2D, name, 0)
+        }
+        check(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+        program = glCreateProgram()
+        val vertex = compile(GL_VERTEX_SHADER, VERTEX)
+        val fragment = compile(GL_FRAGMENT_SHADER, FRAGMENT)
+        glAttachShader(program, vertex)
+        glAttachShader(program, fragment)
+        glLinkProgram(program)
+        val linked = IntArray(1)
+        glGetProgramiv(program, GL_LINK_STATUS, linked, 0)
+        check(linked[0] == GL_TRUE) { glGetProgramInfoLog(program) }
+        glDeleteShader(vertex)
+        glDeleteShader(fragment)
+        glUseProgram(program)
+        listOf("backTex", "frontTex", "slateTex", "chatTex", "stingerTex").forEachIndexed { i, uniform ->
+            glUniform1i(location(uniform), i)
+        }
+    }
+
+    private fun target(index: Int) = if (index == 2 || index == 3) GL_TEXTURE_2D else GL_TEXTURE_EXTERNAL_OES
+    private fun bindTexture(index: Int, name: Int, target: Int) {
+        glActiveTexture(GL_TEXTURE0 + index)
+        glBindTexture(target, name)
+        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+    }
+
+    private fun upload(index: Int, bitmap: Bitmap) {
+        glActiveTexture(GL_TEXTURE0 + index)
+        glBindTexture(GL_TEXTURE_2D, names[index])
+        GLUtils.texImage2D(GL_TEXTURE_2D, 0, bitmap, 0)
+    }
+
+    fun updateChat(slot: BitmapOverlaySlot?) {
+        if (slot == null || slot.bitmap.isRecycled) {
+            chatRevision = null
+            chatBitmap = null
+        } else if (chatRevision != slot.revision || chatBitmap !== slot.bitmap) {
+            upload(3, slot.bitmap)
+            chatRevision = slot.revision
+            chatBitmap = slot.bitmap
+        }
+    }
+
+    fun preview(surface: Surface?, mirror: Boolean, rotation: Int) {
+        this.mirror = mirror
+        this.rotation = rotation
+        preview = replace(preview, surface)
+    }
+
+    fun mirror(enabled: Boolean) { mirror = enabled }
+
+    fun encode(surface: Surface?) {
+        encoder = replace(encoder, surface)
+        check(surface == null || encoder != EGL_NO_SURFACE) { "Could not attach the hardware encoder EGL surface" }
+    }
+
+    private fun replace(old: EGLSurface, surface: Surface?): EGLSurface {
+        makeCurrent(anchor)
+        if (old != EGL_NO_SURFACE) eglDestroySurface(display, old)
+        if (surface?.isValid != true) return EGL_NO_SURFACE
+        return eglCreateWindowSurface(display, config, surface, intArrayOf(EGL_NONE), 0)
+    }
+
+    private fun makeCurrent(surface: EGLSurface) {
+        check(surface != EGL_NO_SURFACE && eglMakeCurrent(display, surface, surface, context))
+    }
+
+    fun draw(a: List<Source>, b: List<Source>, effect: Effect, progress: Float, matte: Matte?, now: Long, cameraOnly: SourceId?, stingerStart: Long = 0) {
+        for (input in listOf(back, front, stinger)) input.latch()
+        if (preview == EGL_NO_SURFACE && encoder == EGL_NO_SURFACE) return
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer)
+        glViewport(0, 0, STUDIO_WIDTH, STUDIO_HEIGHT)
+        glUseProgram(program)
+        layers("a", a)
+        layers("b", b)
+        camera("back", back)
+        camera("front", front)
+        glUniformMatrix4fv(location("stingerMatrix"), 1, false, stinger.matrix, 0)
+        val clean = mirror && preview != EGL_NO_SURFACE
+        glDrawBuffers(if (clean) 2 else 1, drawBuffers, 0)
+        glUniform1i(location("cleanSource"), if (clean) cameraOnly?.ordinal ?: -1 else -1)
+        glUniform1i(location("effect"), effect.ordinal)
+        glUniform1f(location("progress"), progress)
+        glUniform1i(location("matte"), if (stinger.ready && stinger.texture.timestamp >= stingerStart) matte?.ordinal ?: -1 else -1)
+        glDrawArrays(GL_TRIANGLES, 0, 3)
+        encoder = output(encoder, now, false)
+        preview = output(preview, null, mirror)
+    }
+
+    private fun layers(prefix: String, sources: List<Source>) {
+        sources.forEachIndexed { index, source ->
+            val i = index * 4
+            val r = source.rect
+            val c = source.crop
+            rects[i] = r.x
+            rects[i + 1] = r.y
+            rects[i + 2] = r.w
+            rects[i + 3] = r.h
+            crops[i] = c.x
+            crops[i + 1] = c.y
+            crops[i + 2] = c.w
+            crops[i + 3] = c.h
+            styles[i] = source.id.ordinal.toFloat()
+            styles[i + 1] = source.radius
+            styles[i + 2] = source.alpha
+        }
+        glUniform1i(location(prefix + "Count"), sources.size)
+        glUniform4fv(location(prefix + "Rects[0]"), 4, rects, 0)
+        glUniform4fv(location(prefix + "Crops[0]"), 4, crops, 0)
+        glUniform4fv(location(prefix + "Styles[0]"), 4, styles, 0)
+    }
+
+    private fun camera(prefix: String, input: ExternalInput) {
+        val degrees = when (rotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val angle = (input.rotation + (if (input.front) degrees else -degrees) + 360) % 360 / 90
+        glUniformMatrix4fv(location(prefix + "Matrix"), 1, false, input.matrix, 0)
+        val aspect = input.width.toFloat() / input.height
+        glUniform3f(location(prefix + "Info"), angle.toFloat(),
+            if (angle % 2 == 0) aspect else 1f / aspect, if (input.ready) 1f else 0f)
+    }
+
+    private fun output(window: EGLSurface, timestamp: Long?, flipped: Boolean): EGLSurface {
+        if (window == EGL_NO_SURFACE) return window
+        if (!eglMakeCurrent(display, window, window, context)) {
+            eglDestroySurface(display, window)
+            return EGL_NO_SURFACE
+        }
+        eglQuerySurface(display, window, EGL_WIDTH, dimensions, 0)
+        eglQuerySurface(display, window, EGL_HEIGHT, dimensions, 1)
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer)
+        glReadBuffer(if (flipped) GL_COLOR_ATTACHMENT1 else GL_COLOR_ATTACHMENT0)
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0)
+        glBlitFramebuffer(
+            if (flipped) STUDIO_WIDTH else 0, 0, if (flipped) 0 else STUDIO_WIDTH, STUDIO_HEIGHT,
+            0, 0, dimensions[0], dimensions[1], GL_COLOR_BUFFER_BIT, GL_LINEAR
+        )
+        if (timestamp != null) EGLExt.eglPresentationTimeANDROID(display, window, timestamp)
+        val swapped = eglSwapBuffers(display, window)
+        makeCurrent(anchor)
+        if (swapped) return window
+        eglDestroySurface(display, window)
+        return EGL_NO_SURFACE
+    }
+
+    fun close() {
+        preview(null, false, rotation)
+        encode(null)
+        listOf(back, front, stinger).forEach { it.texture.release() }
+        eglDestroySurface(display, anchor)
+        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)
+        eglDestroyContext(display, context)
+        eglReleaseThread()
+        eglTerminate(display)
+    }
+
+    private fun location(name: String) = uniforms.getOrPut(name) { glGetUniformLocation(program, name) }
+
+    private fun compile(kind: Int, source: String): Int {
+        val shader = glCreateShader(kind)
+        glShaderSource(shader, source)
+        glCompileShader(shader)
+        val compiled = IntArray(1)
+        glGetShaderiv(shader, GL_COMPILE_STATUS, compiled, 0)
+        check(compiled[0] == GL_TRUE) { glGetShaderInfoLog(shader) }
+        return shader
+    }
+
+    private fun pauseSlate() = Bitmap.createBitmap(STUDIO_WIDTH, STUDIO_HEIGHT, Bitmap.Config.ARGB_8888).apply {
+        val canvas = Canvas(this)
+        canvas.drawColor(Color.rgb(18, 21, 33))
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 72f
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawText("Be right back", width / 2f, height / 2f, paint)
+    }
+
+    private companion object {
+        const val VERTEX = """#version 300 es
+            out vec2 uv;
+            void main() {
+                vec2 corner = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+                gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+                uv = vec2(corner.x, 1.0 - corner.y);
+            }
+        """
+        const val FRAGMENT = """#version 300 es
+            #extension GL_OES_EGL_image_external_essl3 : require
+            precision highp float;
+            uniform samplerExternalOES backTex, frontTex, stingerTex;
+            uniform sampler2D slateTex, chatTex;
+            uniform mat4 backMatrix, frontMatrix, stingerMatrix;
+            uniform vec3 backInfo, frontInfo;
+            uniform int aCount, bCount, effect, matte;
+            uniform float progress;
+            uniform vec4 aRects[4], aCrops[4], aStyles[4];
+            uniform vec4 bRects[4], bCrops[4], bStyles[4];
+            in vec2 uv;
+            uniform int cleanSource;
+            layout(location = 0) out vec4 pixel;
+            layout(location = 1) out vec4 cleanPixel;
+
+            vec2 cameraUv(vec2 p, float boxAspect, vec3 info, mat4 matrix) {
+                vec2 scale = vec2(min(1.0, boxAspect/info.y), min(1.0, info.y/boxAspect));
+                p = (p - 0.5) * scale + 0.5;
+                if (info.x == 1.0) p = vec2(p.y, 1.0 - p.x);
+                if (info.x == 2.0) p = 1.0 - p;
+                if (info.x == 3.0) p = vec2(1.0 - p.y, p.x);
+                return (matrix * vec4(p.x, 1.0 - p.y, 0.0, 1.0)).xy;
+            }
+
+            vec3 scene(int count, vec4 rects[4], vec4 crops[4], vec4 styles[4]) {
+                vec3 color = vec3(0.035, 0.045, 0.075);
+                for (int i = 0; i < count; i++) {
+                    vec2 p = (uv - rects[i].xy) / rects[i].zw;
+                    if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) continue;
+                    float radius = styles[i].y;
+                    vec2 box = vec2(rects[i].z * 1.7777778, rects[i].w);
+                    vec2 q = abs(p - 0.5) * box / min(box.x, box.y);
+                    q -= 0.5 * box / min(box.x, box.y) - radius;
+                    float edge = radius - length(max(q, 0.0));
+                    if (radius > 0.0 && edge < -0.003) continue;
+                    float coverage = radius == 0.0 ? 1.0 : smoothstep(-0.003, 0.003, edge);
+                    p = crops[i].xy + p * crops[i].zw;
+                    float id = styles[i].x;
+                    vec4 layer = vec4(0.0);
+                    if (id == 0.0 && backInfo.z > 0.0) {
+                        layer = texture(backTex, cameraUv(p, box.x/box.y, backInfo, backMatrix));
+                    } else if (id == 1.0 && frontInfo.z > 0.0) {
+                        layer = texture(frontTex, cameraUv(p, box.x/box.y, frontInfo, frontMatrix));
+                    } else if (id == 2.0) {
+                        layer = texture(slateTex, p);
+                    } else if (id == 3.0) {
+                        layer = texture(chatTex, p);
+                    }
+                    float opacity = styles[i].z * coverage;
+                    color = color * (1.0 - layer.a * opacity) + layer.rgb * opacity;
+                }
+                return color;
+            }
+
+            vec4 stinger(vec2 p) {
+                return texture(stingerTex, (stingerMatrix * vec4(p.x, 1.0 - p.y, 0.0, 1.0)).xy);
+            }
+
+            void main() {
+                vec3 color;
+                if (effect == 1) {
+                    color = mix(scene(aCount, aRects, aCrops, aStyles),
+                        scene(bCount, bRects, bCrops, bStyles), progress);
+                } else if (effect == 2 && uv.x > progress) {
+                    color = scene(aCount, aRects, aCrops, aStyles);
+                } else {
+                    color = scene(bCount, bRects, bCrops, bStyles);
+                }
+                if (matte >= 0) {
+                    vec4 clip = stinger(matte == 3 ? vec2(uv.x * 0.5, uv.y) : uv);
+                    vec3 weights = vec3(0.2126, 0.7152, 0.0722);
+                    float alpha = clip.a;
+                    if (matte == 0) alpha = dot(clip.rgb, weights);
+                    if (matte == 1) alpha = 1.0 - smoothstep(0.08, 0.32, clip.g - max(clip.r, clip.b));
+                    if (matte == 3) alpha = dot(stinger(vec2(0.5 + uv.x * 0.5, uv.y)).rgb, weights);
+                    color = mix(color, clip.rgb, alpha);
+                }
+                pixel = vec4(color, 1.0);
+                if (cleanSource == 1 && frontInfo.z > 0.0) {
+                    cleanPixel = texture(frontTex, cameraUv(uv, 1.7777778, frontInfo, frontMatrix));
+                } else if (cleanSource == 0 && backInfo.z > 0.0) {
+                    cleanPixel = texture(backTex, cameraUv(uv, 1.7777778, backInfo, backMatrix));
+                } else {
+                    cleanPixel = vec4(0.035, 0.045, 0.075, 1.0);
+                }
+            }
+        """
+    }
+}

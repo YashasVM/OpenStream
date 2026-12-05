@@ -1,0 +1,254 @@
+package dev.openstream.studio
+
+import android.content.Context
+import android.hardware.camera2.CameraManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.PowerManager
+import android.view.Surface
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import kotlin.math.max
+
+internal class StudioCanvas(context: Context, private val report: (String) -> Unit) {
+    private val thread = HandlerThread("Studio GPU").apply { start() }
+    private val handler = Handler(thread.looper)
+    private val manager = context.getSystemService(CameraManager::class.java)
+    private val decoder = StingerDecoder(context)
+    private var gl: StudioGl? = null
+    private var cameras: StudioCameras? = null
+    private var policy = ThermalPolicy.at(PowerManager.THERMAL_STATUS_NONE)
+    private var previewing = false
+    private var encoding = false
+    private var mirror = false
+    private var rotation = Surface.ROTATION_90
+    private var scene = Scene.Main
+    private var displayedScene = scene
+    private var concurrentFailure = false
+    private val layouts = Scene.entries.associateWith(::starterScene).toMutableMap()
+    private var animation: Animation? = null
+    private var chat: ChatOverlayRenderer? = null
+    private var chatPlacement: SourceRect? = null
+    private var chatSlot: BitmapOverlaySlot? = null
+    private var effective = starterScene(scene)
+    @Volatile var editable = effective
+        private set
+
+    private data class Animation(
+        val from: List<Source>,
+        val effect: Effect,
+        val stinger: Stinger?,
+        val deadline: Long,
+        var start: Long,
+        var moved: List<Source> = from,
+    )
+
+    private fun ensureGl(): StudioGl = gl ?: StudioGl(handler).also { engine ->
+        gl = engine
+        cameras = StudioCameras(manager, handler,
+            mapOf(SourceId.Back to engine.back, SourceId.Front to engine.front), report) {
+            if (scene.dual) {
+                concurrentFailure = true
+                report("Could not start both cameras. Continuing with a single camera.")
+                updateSources()
+            }
+        }
+    }
+
+    fun preview(surface: Surface?, displayRotation: Int) {
+        handler.post {
+            safely {
+                rotation = displayRotation
+                previewing = surface?.isValid == true
+                if (previewing) ensureGl().preview(surface, mirror, rotation)
+                else gl?.preview(null, mirror, rotation)
+                updateSources()
+                schedule()
+            }
+        }
+    }
+
+    fun mirror(value: Boolean) { handler.post { mirror = value; gl?.mirror(value) } }
+
+    fun encoder(surface: Surface?) {
+        // Attach/detach before the session thread starts using or releases the codec surface.
+        val task = FutureTask {
+            if (surface == null) gl?.encode(null) else ensureGl().encode(surface)
+            encoding = surface != null
+            updateSources()
+            schedule()
+        }
+        check(handler.post(task))
+        try {
+            task.get(5, TimeUnit.SECONDS)
+        } catch (error: TimeoutException) {
+            task.cancel(false)
+            throw error
+        }
+    }
+
+    fun thermal(status: Int) {
+        handler.post {
+            policy = ThermalPolicy.at(status)
+            if (policy.warning) report("Device is warm. Reducing camera and render load as needed.")
+            else report("")
+            updateSources()
+        }
+    }
+
+    fun chat(renderer: ChatOverlayRenderer?) {
+        handler.post {
+            chat = renderer
+            chatPlacement = null
+        }
+    }
+
+    fun select(target: Scene, effect: Effect, stinger: Stinger?) {
+        handler.post {
+            safely {
+                val previous = animation?.takeIf { it.effect == Effect.Move }?.moved ?: effective
+                decoder.cancel()
+                animation = null
+                scene = target
+                concurrentFailure = false
+                updateSources()
+                val engine = gl
+                val now = System.nanoTime()
+                if (engine != null && (stinger != null || effect != Effect.Cut)) {
+                    val next = Animation(previous, effect, stinger, now + 5_000_000_000L,
+                        if (stinger == null) now else 0)
+                    animation = next
+                    if (stinger != null) {
+                        engine.stinger.latch()
+                        engine.stinger.reset()
+                        decoder.play(stinger, Surface(engine.stinger.texture), { start ->
+                            handler.post { if (animation === next) next.start = start }
+                        }, {
+                            handler.post {
+                                if (animation === next) {
+                                    animation = null
+                                    report("This stinger could not be played by a hardware decoder.")
+                                }
+                            }
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    fun edit(id: SourceId, rect: SourceRect) {
+        handler.post {
+            if (id == SourceId.Chat) chatPlacement = rect
+            else layouts[displayedScene] = layouts.getValue(displayedScene).map { if (it.id == id) it.copy(rect = rect) else it }
+            updateSources()
+        }
+    }
+
+    fun swapPip() {
+        handler.post {
+            if (displayedScene == Scene.Pip && effective.count { it.id == SourceId.Front || it.id == SourceId.Back } == 2) {
+                layouts[Scene.Pip] = layouts.getValue(Scene.Pip).map {
+                    it.copy(id = if (it.id == SourceId.Back) SourceId.Front else SourceId.Back)
+                }
+                updateSources()
+            }
+        }
+    }
+
+    private fun updateSources() {
+        val camera = cameras ?: return
+        val dual = camera.supportsDual && policy.secondaryHeight != null && !concurrentFailure
+        displayedScene = if (scene.dual && !dual) {
+            if (layouts.getValue(scene).first().id == SourceId.Front) Scene.Front else Scene.Main
+        } else scene
+        val sources = layouts.getValue(displayedScene)
+            .filter { camera.available(it.id) }
+            .ifEmpty { starterScene(Scene.Pause) }
+        effective = sources
+        editable = withChat(sources)
+        camera.use(if (previewing || encoding) sources else emptyList(), policy)
+        if (scene.dual && !camera.supportsDual) report("Concurrent front and back cameras are unavailable on this device.")
+    }
+
+    private fun cleanCamera(): SourceId? {
+        val ids = effective.map { it.id }
+        return when {
+            SourceId.Front in ids && gl?.front?.ready == true -> SourceId.Front
+            SourceId.Back in ids -> SourceId.Back
+            else -> null
+        }
+    }
+
+    private fun withChat(sources: List<Source>): List<Source> {
+        val slot = chatSlot ?: return sources
+        if (sources.any { it.id == SourceId.Slate }) return sources
+        return sources + Source(SourceId.Chat, chatPlacement ?: slot.rect)
+    }
+
+    private var scheduled = false
+    private val frame = Runnable {
+        scheduled = false
+        val begin = System.nanoTime()
+        safely {
+            val engine = gl ?: return@safely
+            chatSlot = chat?.frame()?.takeUnless { it.bitmap.isRecycled }
+            engine.updateChat(chatSlot)
+            editable = withChat(effective)
+            val current = animation
+            if (current == null) {
+                engine.draw(emptyList(), editable, Effect.Cut, 1f, null, begin, cleanCamera())
+            } else {
+                drawTransition(engine, current, begin)
+            }
+        }
+        schedule((1000L / policy.renderFps) - (System.nanoTime() - begin) / 1_000_000)
+    }
+
+    private fun drawTransition(engine: StudioGl, current: Animation, now: Long) {
+        val stinger = current.stinger
+        if (stinger != null) {
+            val phase = if (current.start == 0L) {
+                if (now >= current.deadline) StingerPhase.Complete else StingerPhase.BeforeCut
+            } else stinger.timing.at(max(0, now - current.start) / 1_000_000)
+            if (phase == StingerPhase.Complete) {
+                if (current.start == 0L) report("Timed out while opening the stinger.")
+                animation = null
+                decoder.cancel()
+            }
+            val layers = if (phase == StingerPhase.BeforeCut) withChat(current.from) else editable
+            engine.draw(emptyList(), layers, Effect.Cut, 1f,
+                stinger.matte.takeIf { phase != StingerPhase.Complete && current.start != 0L }, now, cleanCamera(), current.start)
+        } else {
+            val progress = ((now - current.start) / 420_000_000f).coerceIn(0f, 1f)
+            if (progress >= 1f) animation = null
+            if (current.effect == Effect.Move) {
+                current.moved = smoothMove(current.from, effective, progress)
+                engine.draw(emptyList(), withChat(current.moved), Effect.Cut, 1f, null, now, cleanCamera())
+            } else engine.draw(withChat(current.from), editable, current.effect, easeOut(progress), null, now, cleanCamera())
+        }
+    }
+
+    private fun schedule(delayMs: Long = 0L) {
+        if (!scheduled && (previewing || encoding)) {
+            scheduled = true
+            handler.postDelayed(frame, max(0L, delayMs))
+        }
+    }
+
+    private fun safely(block: () -> Unit) {
+        try { block() } catch (_: Exception) { report("Studio could not render the current input.") }
+    }
+
+    fun close() {
+        handler.post {
+            handler.removeCallbacks(frame)
+            decoder.close()
+            val finish: () -> Unit = {
+                try { gl?.close() } finally { thread.quitSafely() }
+            }
+            cameras?.close(finish) ?: finish()
+        }
+    }
+}
