@@ -138,6 +138,7 @@ class StudioService : Service(), AudioPipelineHook {
     }
 
     fun preview(surface: Surface?, rotation: Int) = canvas.preview(surface, rotation)
+    fun rotate(rotation: Int) = canvas.rotate(rotation)
     fun mirror(enabled: Boolean) = canvas.mirror(enabled)
     fun select(scene: Scene, effect: Effect, stinger: Stinger?) = canvas.select(scene, effect, stinger)
     fun sources(): List<Source> = canvas.editable
@@ -204,7 +205,7 @@ class StudioService : Service(), AudioPipelineHook {
             )
             videoEncoder = encoder
             encoder.start()
-            canvas.encoder(encoder.inputSurface())
+            canvas.encoder(encoder.inputSurface(), video.fps)
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return null
             val params = audio.copy(sampleRate = audioProcessor.sampleRate, channelCount = audioProcessor.channels)
             val mic = StudioAudioEncoder(

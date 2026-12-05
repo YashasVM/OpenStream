@@ -27,7 +27,7 @@ data class LiveSettings(
     val platform: LivePlatform = LivePlatform.TWITCH,
     val server: String = LivePlatform.TWITCH.server,
     val key: String = "",
-    val quality: LiveQuality = LiveQuality.P720,
+    val quality: LiveQuality = LiveQuality.P1080,
 ) {
     fun publishUrl(): String = if (platform == LivePlatform.CUSTOM_SRT) {
         require(key.isBlank()) { "Put SRT credentials in the server URL; leave stream key empty." }

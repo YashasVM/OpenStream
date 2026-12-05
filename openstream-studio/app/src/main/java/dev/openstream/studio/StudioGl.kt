@@ -16,9 +16,6 @@ import android.opengl.Matrix
 import android.os.Handler
 import android.view.Surface
 
-const val STUDIO_WIDTH = 1280
-const val STUDIO_HEIGHT = 720
-
 data class BitmapOverlaySlot(val rect: SourceRect, val bitmap: Bitmap, val revision: Long)
 fun interface ChatOverlayRenderer {
     /** Increment revision after changing pixels. Keep the published bitmap readable and stable. */
@@ -28,6 +25,7 @@ fun interface ChatOverlayRenderer {
 internal class ExternalInput(val name: Int, handler: Handler) {
     val texture = SurfaceTexture(name)
     val matrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    val cameraMatrix = FloatArray(9)
     var dirty = false
         private set
     var ready = false
@@ -40,6 +38,7 @@ internal class ExternalInput(val name: Int, handler: Handler) {
     init { texture.setOnFrameAvailableListener({ dirty = true }, handler) }
 
     fun configure(width: Int, height: Int, rotation: Int, front: Boolean) {
+        reset()
         this.width = width
         this.height = height
         this.rotation = rotation
@@ -167,6 +166,8 @@ internal class StudioGl(handler: Handler) {
         preview = replace(preview, surface)
     }
 
+    fun rotate(rotation: Int) { this.rotation = rotation }
+
     fun mirror(enabled: Boolean) { mirror = enabled }
 
     fun encode(surface: Surface?) {
@@ -237,11 +238,11 @@ internal class StudioGl(handler: Handler) {
             Surface.ROTATION_270 -> 270
             else -> 0
         }
-        val angle = (input.rotation + (if (input.front) degrees else -degrees) + 360) % 360 / 90
-        glUniformMatrix4fv(location(prefix + "Matrix"), 1, false, input.matrix, 0)
-        val aspect = input.width.toFloat() / input.height
-        glUniform3f(location(prefix + "Info"), angle.toFloat(),
-            if (angle % 2 == 0) aspect else 1f / aspect, if (input.ready) 1f else 0f)
+        val turns = cameraQuarterTurns(input.rotation, degrees, input.front)
+        cameraUvMatrix(input.matrix, turns, input.cameraMatrix)
+        glUniformMatrix3fv(location(prefix + "Matrix"), 1, false, input.cameraMatrix, 0)
+        glUniform2f(location(prefix + "Info"), orientedCameraAspect(input.width, input.height, turns),
+            if (input.ready) 1f else 0f)
     }
 
     private fun output(window: EGLSurface, timestamp: Long?, flipped: Boolean): EGLSurface {
@@ -250,14 +251,32 @@ internal class StudioGl(handler: Handler) {
             eglDestroySurface(display, window)
             return EGL_NO_SURFACE
         }
-        eglQuerySurface(display, window, EGL_WIDTH, dimensions, 0)
-        eglQuerySurface(display, window, EGL_HEIGHT, dimensions, 1)
+        if (!eglQuerySurface(display, window, EGL_WIDTH, dimensions, 0) ||
+            !eglQuerySurface(display, window, EGL_HEIGHT, dimensions, 1)
+        ) {
+            makeCurrent(anchor)
+            eglDestroySurface(display, window)
+            return EGL_NO_SURFACE
+        }
+        val (width, height) = dimensions
+        if (width <= 0 || height <= 0) {
+            makeCurrent(anchor)
+            return window
+        }
+        // Preview windows can briefly report an intermediate size during relayout.
+        val size = if (timestamp == null) studioFit(width, height) else FrameSize(width, height)
+        val left = (width - size.width) / 2
+        val bottom = (height - size.height) / 2
         glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer)
         glReadBuffer(if (flipped) GL_COLOR_ATTACHMENT1 else GL_COLOR_ATTACHMENT0)
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0)
+        if (size.width != width || size.height != height) {
+            glClearColor(0f, 0f, 0f, 1f)
+            glClear(GL_COLOR_BUFFER_BIT)
+        }
         glBlitFramebuffer(
             if (flipped) STUDIO_WIDTH else 0, 0, if (flipped) 0 else STUDIO_WIDTH, STUDIO_HEIGHT,
-            0, 0, dimensions[0], dimensions[1], GL_COLOR_BUFFER_BIT, GL_LINEAR
+            left, bottom, left + size.width, bottom + size.height, GL_COLOR_BUFFER_BIT, GL_LINEAR
         )
         if (timestamp != null) EGLExt.eglPresentationTimeANDROID(display, window, timestamp)
         val swapped = eglSwapBuffers(display, window)
@@ -315,8 +334,10 @@ internal class StudioGl(handler: Handler) {
             precision highp float;
             uniform samplerExternalOES backTex, frontTex, stingerTex;
             uniform sampler2D slateTex, chatTex;
-            uniform mat4 backMatrix, frontMatrix, stingerMatrix;
-            uniform vec3 backInfo, frontInfo;
+            uniform mat3 backMatrix, frontMatrix;
+            uniform mat4 stingerMatrix;
+            uniform vec2 backInfo, frontInfo;
+            const float canvasAspect = $STUDIO_ASPECT;
             uniform int aCount, bCount, effect, matte;
             uniform float progress;
             uniform vec4 aRects[4], aCrops[4], aStyles[4];
@@ -326,13 +347,22 @@ internal class StudioGl(handler: Handler) {
             layout(location = 0) out vec4 pixel;
             layout(location = 1) out vec4 cleanPixel;
 
-            vec2 cameraUv(vec2 p, float boxAspect, vec3 info, mat4 matrix) {
-                vec2 scale = vec2(min(1.0, boxAspect/info.y), min(1.0, info.y/boxAspect));
-                p = (p - 0.5) * scale + 0.5;
-                if (info.x == 1.0) p = vec2(p.y, 1.0 - p.x);
-                if (info.x == 2.0) p = 1.0 - p;
-                if (info.x == 3.0) p = vec2(1.0 - p.y, p.x);
-                return (matrix * vec4(p.x, 1.0 - p.y, 0.0, 1.0)).xy;
+            vec2 cameraUv(vec2 p, float boxAspect, float cameraAspect, bool fit) {
+                // Fit a full-frame camera. PiP and split panes use a centered cover crop.
+                float ratio = boxAspect / cameraAspect;
+                if (abs(ratio - 1.0) < 0.002) return p;
+                vec2 scale = fit ? max(vec2(ratio, 1.0 / ratio), 1.0)
+                                 : min(vec2(ratio, 1.0 / ratio), 1.0);
+                return (p - 0.5) * scale + 0.5;
+            }
+
+            vec4 cameraSample(samplerExternalOES tex, vec2 p, float boxAspect, float cameraAspect,
+                              bool fit, mat3 matrix) {
+                vec2 sampleUv = cameraUv(p, boxAspect, cameraAspect, fit);
+                if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0)))) {
+                    return vec4(0.0);
+                }
+                return texture(tex, (matrix * vec3(sampleUv, 1.0)).xy);
             }
 
             vec3 scene(int count, vec4 rects[4], vec4 crops[4], vec4 styles[4]) {
@@ -341,19 +371,20 @@ internal class StudioGl(handler: Handler) {
                     vec2 p = (uv - rects[i].xy) / rects[i].zw;
                     if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) continue;
                     float radius = styles[i].y;
-                    vec2 box = vec2(rects[i].z * 1.7777778, rects[i].w);
+                    vec2 box = vec2(rects[i].z * canvasAspect, rects[i].w);
                     vec2 q = abs(p - 0.5) * box / min(box.x, box.y);
                     q -= 0.5 * box / min(box.x, box.y) - radius;
                     float edge = radius - length(max(q, 0.0));
                     if (radius > 0.0 && edge < -0.003) continue;
                     float coverage = radius == 0.0 ? 1.0 : smoothstep(-0.003, 0.003, edge);
                     p = crops[i].xy + p * crops[i].zw;
+                    bool fit = all(equal(rects[i], vec4(0.0, 0.0, 1.0, 1.0)));
                     float id = styles[i].x;
                     vec4 layer = vec4(0.0);
-                    if (id == 0.0 && backInfo.z > 0.0) {
-                        layer = texture(backTex, cameraUv(p, box.x/box.y, backInfo, backMatrix));
-                    } else if (id == 1.0 && frontInfo.z > 0.0) {
-                        layer = texture(frontTex, cameraUv(p, box.x/box.y, frontInfo, frontMatrix));
+                    if (id == 0.0 && backInfo.y > 0.0) {
+                        layer = cameraSample(backTex, p, box.x/box.y, backInfo.x, fit, backMatrix);
+                    } else if (id == 1.0 && frontInfo.y > 0.0) {
+                        layer = cameraSample(frontTex, p, box.x/box.y, frontInfo.x, fit, frontMatrix);
                     } else if (id == 2.0) {
                         layer = texture(slateTex, p);
                     } else if (id == 3.0) {
@@ -389,10 +420,10 @@ internal class StudioGl(handler: Handler) {
                     color = mix(color, clip.rgb, alpha);
                 }
                 pixel = vec4(color, 1.0);
-                if (cleanSource == 1 && frontInfo.z > 0.0) {
-                    cleanPixel = texture(frontTex, cameraUv(uv, 1.7777778, frontInfo, frontMatrix));
-                } else if (cleanSource == 0 && backInfo.z > 0.0) {
-                    cleanPixel = texture(backTex, cameraUv(uv, 1.7777778, backInfo, backMatrix));
+                if (cleanSource == 1 && frontInfo.y > 0.0) {
+                    cleanPixel = cameraSample(frontTex, uv, canvasAspect, frontInfo.x, true, frontMatrix);
+                } else if (cleanSource == 0 && backInfo.y > 0.0) {
+                    cleanPixel = cameraSample(backTex, uv, canvasAspect, backInfo.x, true, backMatrix);
                 } else {
                     cleanPixel = vec4(0.035, 0.045, 0.075, 1.0);
                 }

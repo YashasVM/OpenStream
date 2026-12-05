@@ -8,6 +8,9 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -22,7 +25,6 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.ArrayAdapter
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -33,6 +35,7 @@ import android.widget.Toast
 import dev.openstream.studio.audio.AudioMixerPanelView
 import dev.openstream.studio.chat.ChatSetupPanelView
 import dev.openstream.studio.irl.LivePlatform
+import dev.openstream.studio.irl.LiveQuality
 import dev.openstream.studio.irl.LiveSettings
 import dev.openstream.studio.irl.LiveStatus
 import org.json.JSONArray
@@ -45,10 +48,13 @@ import kotlin.math.min
 class StudioActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var preview: SurfaceView
     private lateinit var controls: FrameLayout
+    private lateinit var statusPill: LinearLayout
+    private lateinit var statusDot: View
     private lateinit var status: TextView
-    private lateinit var streamButton: Button
-    private lateinit var muteButton: Button
-    private lateinit var transitionButton: Button
+    private lateinit var streamButton: TextView
+    private lateinit var muteButton: TextView
+    private lateinit var transitionButton: TextView
+    private val scenePills = mutableListOf<TextView>()
     private var studio: StudioService? = null
     private var bound = false
     private var clean = false
@@ -58,6 +64,15 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
     private var selectedStinger: Stinger? = null
     private val stingers = mutableListOf<Stinger>()
     private val preferences by lazy { getSharedPreferences("studio_transitions", MODE_PRIVATE) }
+    private val streamPreferences by lazy { getSharedPreferences("studio_stream", MODE_PRIVATE) }
+    private val displayManager by lazy { getSystemService(DisplayManager::class.java) }
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (preview.display?.displayId == displayId) studio?.rotate(displayRotation())
+        }
+    }
     private var gesture: Gesture? = null
 
     private data class Gesture(val source: Source, val x: Float, val y: Float) {
@@ -71,7 +86,7 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             val service = (binder as StudioService.LocalBinder).studio
             studio = service
-            muteButton.text = if (service.controls().muted) "Unmute" else "Mute"
+            updateMuteBubble(service.controls().muted)
             service.observe(::showStatus)
             service.mirror(clean)
             attachPreview()
@@ -88,26 +103,27 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         loadStingers()
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        preview = SurfaceView(this).apply {
+        preview = object : SurfaceView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val fitted = studioFit(View.MeasureSpec.getSize(widthMeasureSpec), View.MeasureSpec.getSize(heightMeasureSpec))
+                setMeasuredDimension(fitted.width, fitted.height)
+            }
+        }.apply {
             holder.addCallback(this@StudioActivity)
             setOnTouchListener { view, event -> touch(view, event) }
             contentDescription = "Live preview. Drag or pinch a source to reposition it."
         }
-        root.addView(preview, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
-        root.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
-            val width = min(r - l, (b - t) * STUDIO_WIDTH / STUDIO_HEIGHT)
-            if (width > 0 && preview.layoutParams.width != width) {
-                preview.post {
-                    if (preview.layoutParams.width != width) {
-                        preview.layoutParams = FrameLayout.LayoutParams(width, width * STUDIO_HEIGHT / STUDIO_WIDTH, Gravity.CENTER)
-                    }
-                }
-            }
+        root.addView(preview, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        controls = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
         }
-        controls = FrameLayout(this)
         root.addView(controls, FrameLayout.LayoutParams(-1, -1))
-        controls.addView(topBar(), FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-        controls.addView(sceneBar(), FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        controls.addView(topOverlay(), FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
+            setMargins(dp(14), dp(12), dp(14), 0)
+        })
+        controls.addView(bottomDock(), FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            setMargins(dp(14), 0, dp(14), dp(12))
+        })
         setContentView(root)
         root.post { fullscreen() }
         showLastCrashIfAny()
@@ -143,6 +159,7 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onStart() {
         super.onStart()
+        displayManager.registerDisplayListener(displayListener, null)
         if (!allowed(Manifest.permission.CAMERA)) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO), PERMISSIONS)
         } else bindStudio()
@@ -153,6 +170,7 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onStop() {
+        displayManager.unregisterDisplayListener(displayListener)
         studio?.preview(null, displayRotation())
         studio?.observe(null)
         studio = null
@@ -183,69 +201,111 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
 
     private fun setClean(value: Boolean) {
         clean = value
-        controls.visibility = if (clean) View.GONE else View.VISIBLE
+        controls.animate().cancel()
+        if (clean) {
+            controls.animate().alpha(0f).setDuration(160).withEndAction {
+                if (clean) controls.visibility = View.GONE
+            }.start()
+        } else {
+            controls.alpha = 0f
+            controls.visibility = View.VISIBLE
+            controls.animate().alpha(1f).setDuration(180).start()
+        }
         preview.contentDescription = if (clean) "Mirrored clean preview. Tap to restore controls." else "Live preview"
         studio?.mirror(clean)
         fullscreen()
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) = attachPreview()
+    override fun surfaceCreated(holder: SurfaceHolder) = Unit
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = attachPreview()
     override fun surfaceDestroyed(holder: SurfaceHolder) { studio?.preview(null, displayRotation()) }
 
     @Suppress("DEPRECATION")
     private fun displayRotation(): Int =
-        if (Build.VERSION.SDK_INT >= 30) runCatching { display?.rotation }.getOrNull() ?: android.view.Surface.ROTATION_90
-        else windowManager.defaultDisplay.rotation
+        preview.display?.rotation ?: windowManager.defaultDisplay.rotation
 
     private fun attachPreview() {
         studio?.preview(preview.holder.surface.takeIf { it.isValid }, displayRotation())
     }
 
-    private fun topBar() = LinearLayout(this).apply {
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(12), dp(4), dp(12), dp(4))
-        setBackgroundColor(0xe6151925.toInt())
-        status = TextView(this@StudioActivity).apply {
-            text = "OpenStream Studio"
-            setTextColor(Color.WHITE)
-            textSize = 14f
-        }
-        addView(status, LinearLayout.LayoutParams(0, -2, 1f))
-        muteButton = button("Mute") {
-            studio?.let {
-                val muted = !it.controls().muted
-                it.setMuted(muted)
-                muteButton.text = if (muted) "Unmute" else "Mute"
+    private fun topOverlay() = FrameLayout(this).apply {
+        statusPill = LinearLayout(this@StudioActivity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(11), dp(7), dp(13), dp(7))
+            background = pillDrawable(0x9910141E.toInt(), 0x2EFFFFFF)
+            visibility = View.GONE
+            statusDot = View(this@StudioActivity).apply {
+                background = circleDrawable(0xFFEF4444.toInt())
             }
+            addView(statusDot, LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                marginEnd = dp(7)
+            })
+            status = TextView(this@StudioActivity).apply {
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                maxWidth = dp(240)
+            }
+            addView(status)
         }
-        addView(muteButton)
-        addView(button("Audio") { openAudioMixer() })
-        addView(button("Chat") { openChatSetup() })
-        addView(button("Clean view") { setClean(true) })
-        streamButton = button("Go live") {
-            if (live) studio?.stopStream() else destination()
+        addView(statusPill, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL))
+
+        val rightBubbles = LinearLayout(this@StudioActivity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            muteButton = bubble("Mic") {
+                studio?.let {
+                    val muted = !it.controls().muted
+                    it.setMuted(muted)
+                    updateMuteBubble(muted)
+                }
+            }
+            addView(muteButton, bubbleMargins())
+            addView(bubble("Mix") { openAudioMixer() }, bubbleMargins())
+            addView(bubble("Chat") { openChatSetup() }, bubbleMargins())
+            addView(bubble("Clean") { setClean(true) }, bubbleMargins())
+            streamButton = bubble("Go Live", fill = 0xE6E11D48.toInt(), stroke = 0x44FFFFFF, bold = true) {
+                if (live) studio?.stopStream() else destination()
+            }
+            addView(streamButton)
         }
-        addView(streamButton)
+        addView(rightBubbles, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
     }
 
-    private fun sceneBar() = LinearLayout(this).apply {
+    private fun bottomDock() = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(8), dp(3), dp(8), dp(3))
-        setBackgroundColor(0xe6151925.toInt())
-        val sceneButtons = mutableListOf<Button>()
-        Scene.entries.forEach { target ->
-            val control = button(target.label) {
-                scene = target
-                studio?.select(target, effect, selectedStinger)
-                sceneButtons.forEachIndexed { i, b -> tint(b, Scene.entries[i] == target) }
+        val sceneCapsule = LinearLayout(this@StudioActivity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = pillDrawable(0x9410141E.toInt(), 0x28FFFFFF)
+            scenePills.clear()
+            Scene.entries.forEach { target ->
+                val pill = TextView(this@StudioActivity).apply {
+                    text = shortSceneLabel(target)
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(13), dp(7), dp(13), dp(7))
+                    attachPressFeedback(this)
+                    setOnClickListener {
+                        scene = target
+                        studio?.select(target, effect, selectedStinger)
+                        updateScenePills()
+                    }
+                }
+                scenePills.add(pill)
+                addView(pill, LinearLayout.LayoutParams(-2, -2).apply {
+                    if (target != Scene.entries.last()) marginEnd = dp(2)
+                })
             }
-            tint(control, target == scene)
-            sceneButtons.add(control)
-            addView(control, LinearLayout.LayoutParams(0, -2, 1f))
+            updateScenePills()
         }
-        transitionButton = button(selectedStinger?.name ?: effect.label, ::transitions).apply {
-            maxWidth = dp(165)
+        addView(sceneCapsule, LinearLayout.LayoutParams(-2, -2).apply {
+            marginEnd = dp(8)
+        })
+
+        transitionButton = bubble("✦ ${selectedStinger?.name ?: shortEffectLabel(effect)}") { transitions() }.apply {
+            maxWidth = dp(148)
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             contentDescription = "Choose scene transition"
@@ -253,31 +313,106 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         addView(transitionButton)
     }
 
-    private fun button(label: String, action: () -> Unit) = Button(this).apply {
+    private fun shortSceneLabel(target: Scene) = when (target) {
+        Scene.Main -> "Main"
+        Scene.Front -> "Front"
+        Scene.Pip -> "PiP"
+        Scene.Split -> "Split"
+        Scene.Pause -> "BRB"
+    }
+
+    private fun shortEffectLabel(target: Effect) = when (target) {
+        Effect.Cut -> "Cut"
+        Effect.Fade -> "Fade"
+        Effect.Wipe -> "Slide"
+        Effect.Move -> "Move"
+    }
+
+    private fun updateScenePills() {
+        scenePills.forEachIndexed { index, pill ->
+            val active = Scene.entries[index] == scene
+            pill.background = if (active) pillDrawable(0xF2F8FAFC.toInt(), 0x00000000) else null
+            pill.setTextColor(if (active) 0xFF0B0F17.toInt() else 0xD8FFFFFF.toInt())
+            pill.typeface = Typeface.create("sans-serif-medium", if (active) Typeface.BOLD else Typeface.NORMAL)
+        }
+    }
+
+    private fun updateMuteBubble(muted: Boolean) {
+        muteButton.text = if (muted) "Muted" else "Mic"
+        muteButton.background = if (muted) pillDrawable(0xD9DC2626.toInt(), 0x44FFFFFF)
+        else pillDrawable(0x9410141E.toInt(), 0x28FFFFFF)
+        muteButton.setTextColor(Color.WHITE)
+    }
+
+    private fun bubble(
+        label: String,
+        fill: Int = 0x9410141E.toInt(),
+        stroke: Int = 0x28FFFFFF,
+        bold: Boolean = false,
+        action: () -> Unit,
+    ) = TextView(this).apply {
         text = label
         textSize = 12f
-        isAllCaps = false
-        minWidth = 0
-        minimumWidth = 0
-        setPadding(dp(7), 0, dp(7), 0)
+        gravity = Gravity.CENTER
+        setTextColor(Color.WHITE)
+        typeface = Typeface.create("sans-serif-medium", if (bold) Typeface.BOLD else Typeface.NORMAL)
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+        background = pillDrawable(fill, stroke)
+        attachPressFeedback(this)
         setOnClickListener { action() }
     }
 
-    private fun tint(button: Button, active: Boolean) {
-        button.setTextColor(if (active) 0xff96d9ff.toInt() else Color.WHITE)
+    private fun bubbleMargins() = LinearLayout.LayoutParams(-2, -2).apply {
+        marginEnd = dp(7)
+    }
+
+    private fun pillDrawable(fill: Int, stroke: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(999).toFloat()
+        setColor(fill)
+        if (stroke != 0) setStroke(dp(1), stroke)
+    }
+
+    private fun circleDrawable(fill: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(fill)
+    }
+
+    private fun attachPressFeedback(view: View) {
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.93f).scaleY(0.93f).setDuration(80).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+            }
+            false
+        }
     }
 
     private fun showStatus(update: LiveStatus, warning: String) {
         live = update is LiveStatus.Live || update is LiveStatus.Connecting || update is LiveStatus.Reconnecting
-        streamButton.text = if (live) "Stop" else "Go live"
+        streamButton.text = if (live) "Stop" else "Go Live"
+        streamButton.background = if (live) pillDrawable(0xE6EF4444.toInt(), 0x55FFFFFF)
+        else pillDrawable(0xE6E11D48.toInt(), 0x44FFFFFF)
         val label = when (update) {
-            LiveStatus.Idle -> "OpenStream Studio"
-            LiveStatus.Connecting -> "Connecting"
-            is LiveStatus.Live -> "Live"
-            is LiveStatus.Reconnecting -> "Reconnecting in ${update.retryInSeconds}s"
+            LiveStatus.Idle -> ""
+            LiveStatus.Connecting -> "Connecting…"
+            is LiveStatus.Live -> "LIVE"
+            is LiveStatus.Reconnecting -> "Reconnecting ${update.retryInSeconds}s"
             is LiveStatus.Error -> update.message
         }
-        status.text = listOf(label, warning).filter { it.isNotBlank() }.joinToString(" · ")
+        val combined = listOf(label, warning).filter { it.isNotBlank() }.joinToString(" · ")
+        if (combined.isBlank()) {
+            statusPill.visibility = View.GONE
+        } else {
+            statusPill.visibility = View.VISIBLE
+            status.text = combined
+            val dotColor = when {
+                update is LiveStatus.Live && warning.isBlank() -> 0xFFEF4444.toInt()
+                update is LiveStatus.Error -> 0xFFF97316.toInt()
+                else -> 0xFFFACC15.toInt()
+            }
+            statusDot.background = circleDrawable(dotColor)
+        }
     }
 
     private fun touch(view: View, event: MotionEvent): Boolean {
@@ -338,7 +473,7 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             .setView(container)
             .setPositiveButton("Done", null)
             .setOnDismissListener {
-                muteButton.text = if (service.controls().muted) "Unmute" else "Mute"
+                updateMuteBubble(service.controls().muted)
             }
             .show()
     }
@@ -361,6 +496,11 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         }
         val platforms = listOf(LivePlatform.YOUTUBE, LivePlatform.TWITCH, LivePlatform.CUSTOM_RTMP, LivePlatform.CUSTOM_SRT)
         val platform = spinner(platforms.map { it.label })
+        val qualities = listOf(LiveQuality.P1080, LiveQuality.P720_60, LiveQuality.P720, LiveQuality.P480)
+        val savedQuality = streamPreferences.getString("quality", LiveSettings().quality.name)
+        val quality = spinner(qualities.map { it.label }).apply {
+            setSelection(qualities.indexOfFirst { it.name == savedQuality }.coerceAtLeast(0))
+        }
         val server = input("Server URL", platforms.first().server, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         val key = input("Stream key", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         platform.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
@@ -371,15 +511,19 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             }
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
         }
-        val dialog = AlertDialog.Builder(this).setTitle("Stream destination").setView(form(platform, server, key))
-            .setNegativeButton("Cancel", null).setPositiveButton("Start", null).create()
+        val fields = ScrollView(this).apply { addView(form(platform, server, key, labeled("Quality", quality))) }
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Stream destination").setView(fields)
+            .setNegativeButton("Cancel", null).setPositiveButton("Go Live", null).create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val selected = platforms[platform.selectedItemPosition]
                 val settings = LiveSettings(selected, server.text.toString(),
-                    if (selected == LivePlatform.CUSTOM_SRT) "" else key.text.toString())
+                    if (selected == LivePlatform.CUSTOM_SRT) "" else key.text.toString(),
+                    qualities[quality.selectedItemPosition])
                 try {
                     checkNotNull(studio) { "Studio is still opening." }.startStream(settings)
+                    streamPreferences.edit().putString("quality", settings.quality.name).apply()
                     dialog.dismiss()
                 } catch (error: IllegalArgumentException) {
                     server.error = error.message
@@ -393,12 +537,13 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
 
     private fun transitions() {
         val options = Effect.entries.map { it.label } + stingers.map { it.name } + "Import stinger"
-        AlertDialog.Builder(this).setTitle("Scene transition").setItems(options.toTypedArray()) { _, index ->
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Scene transition").setItems(options.toTypedArray()) { _, index ->
             when {
                 index < Effect.entries.size -> {
                     effect = Effect.entries[index]
                     selectedStinger = null
-                    transitionButton.text = effect.label
+                    transitionButton.text = "✦ ${shortEffectLabel(effect)}"
                     saveStingers()
                 }
                 index < options.lastIndex -> configureStinger(stingers[index - Effect.entries.size], false)
@@ -458,10 +603,10 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         val matte = spinner(Matte.entries.map { it.label }).apply { setSelection(stinger.matte.ordinal) }
         val select = { item: Stinger ->
             selectedStinger = item
-            transitionButton.text = item.name
+            transitionButton.text = "✦ ${item.name}"
             saveStingers()
         }
-        val builder = AlertDialog.Builder(this).setTitle("Stinger settings")
+        val builder = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Stinger settings")
             .setView(form(labeled("Name", name), labeled("Duration (ms)", duration),
                 labeled("Cut point (ms or %)", cut), labeled("Blend mode", matte)))
             .setNegativeButton("Cancel", null).setPositiveButton("Save and select", null)

@@ -21,11 +21,13 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
     private var policy = ThermalPolicy.at(PowerManager.THERMAL_STATUS_NONE)
     private var previewing = false
     private var encoding = false
+    private var streamFps = 30
     private var mirror = false
     private var rotation = Surface.ROTATION_90
     private var scene = Scene.Main
     private var displayedScene = scene
     private var concurrentFailure = false
+    private var concurrentPrimaryLimit = STUDIO_HEIGHT
     private val layouts = Scene.entries.associateWith(::starterScene).toMutableMap()
     private var animation: Animation? = null
     private var chat: ChatOverlayRenderer? = null
@@ -47,10 +49,15 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
     private fun ensureGl(): StudioGl = gl ?: StudioGl(handler).also { engine ->
         gl = engine
         cameras = StudioCameras(manager, handler,
-            mapOf(SourceId.Back to engine.back, SourceId.Front to engine.front), report) {
+            mapOf(SourceId.Back to engine.back, SourceId.Front to engine.front), report) { failedPrimaryHeight ->
             if (scene.dual) {
-                concurrentFailure = true
-                report("Could not start both cameras. Continuing with a single camera.")
+                if (failedPrimaryHeight > 720) {
+                    concurrentPrimaryLimit = 720
+                    report("Retrying dual cameras with 720p primary capture.")
+                } else {
+                    concurrentFailure = true
+                    report("Could not start both cameras. Continuing with a single camera.")
+                }
                 updateSources()
             }
         }
@@ -69,13 +76,21 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
         }
     }
 
+    fun rotate(displayRotation: Int) {
+        handler.post {
+            rotation = displayRotation
+            gl?.rotate(rotation)
+        }
+    }
+
     fun mirror(value: Boolean) { handler.post { mirror = value; gl?.mirror(value) } }
 
-    fun encoder(surface: Surface?) {
+    fun encoder(surface: Surface?, fps: Int = 30) {
         // Attach/detach before the session thread starts using or releases the codec surface.
         val task = FutureTask {
             if (surface == null) gl?.encode(null) else ensureGl().encode(surface)
             encoding = surface != null
+            streamFps = fps
             updateSources()
             schedule()
         }
@@ -112,6 +127,7 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
                 animation = null
                 scene = target
                 concurrentFailure = false
+                concurrentPrimaryLimit = STUDIO_HEIGHT
                 updateSources()
                 val engine = gl
                 val now = System.nanoTime()
@@ -168,7 +184,8 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
             .ifEmpty { starterScene(Scene.Pause) }
         effective = sources
         editable = withChat(sources)
-        camera.use(if (previewing || encoding) sources else emptyList(), policy)
+        camera.use(if (previewing || encoding) sources else emptyList(), policy,
+            policy.frameRate(streamFps), concurrentPrimaryLimit)
         if (scene.dual && !camera.supportsDual) report("Concurrent front and back cameras are unavailable on this device.")
     }
 
@@ -203,7 +220,7 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
                 drawTransition(engine, current, begin)
             }
         }
-        schedule((1000L / policy.renderFps) - (System.nanoTime() - begin) / 1_000_000)
+        schedule((1000L / policy.frameRate(streamFps)) - (System.nanoTime() - begin) / 1_000_000)
     }
 
     private fun drawTransition(engine: StudioGl, current: Animation, now: Long) {
