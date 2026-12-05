@@ -4,12 +4,17 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import dev.openstream.studio.ui.configureDarkPanel
+import dev.openstream.studio.ui.dp
 import dev.openstream.studio.ui.label
+import dev.openstream.studio.ui.roundedBox
+import dev.openstream.studio.ui.sectionCard
 import dev.openstream.studio.ui.slider
+import dev.openstream.studio.ui.toggleRow
 import java.util.Locale
 import kotlin.math.log10
 
@@ -32,7 +37,7 @@ class AudioMixerPanelView(
         override fun run() {
             if (!isAttachedToWindow) return
             meter.refresh()
-            postDelayed(this, 56)
+            postDelayed(this, 50)
         }
     }
 
@@ -40,42 +45,58 @@ class AudioMixerPanelView(
         configureDarkPanel()
         val initial = store.load()
         processor.settings = initial
-        label("Microphone")
-        addView(meter, LayoutParams(LayoutParams.MATCH_PARENT, (22 * resources.displayMetrics.density).toInt()))
-        slider("Gain", 200, initial.gainPercent, ::gainLabel) { update(processor.settings.copy(gainPercent = it)) }
-        addView(ToggleButton(context).apply {
-            textOn = "Mic muted"
-            textOff = "Mute mic"
-            isChecked = initial.muted
-            setOnCheckedChangeListener { _, muted -> update(processor.settings.copy(muted = muted)) }
-        })
-        addView(CheckBox(context).apply {
-            text = "Noise gate"
-            setTextColor(Color.WHITE)
-            isChecked = initial.gateEnabled
-            setOnCheckedChangeListener { _, enabled -> update(processor.settings.copy(gateEnabled = enabled)) }
-        })
-        slider("Gate threshold", 96, initial.gateThresholdDb + 96, { "${it - 96} dBFS" }) {
-            update(processor.settings.copy(gateThresholdDb = it - 96))
+
+        sectionCard {
+            label("LIVE LEVEL")
+            addView(meter, LayoutParams(LayoutParams.MATCH_PARENT, dp(16)).apply { bottomMargin = dp(12) })
+            slider("Mic Gain", 200, initial.gainPercent, ::gainLabel) { update(processor.settings.copy(gainPercent = it)) }
+            toggleRow(
+                title = "Mute Microphone",
+                subtitle = "Clickless silent feed",
+                checked = initial.muted,
+                activeColor = 0xFFEF4444.toInt(),
+            ) { muted -> update(processor.settings.copy(muted = muted)) }
         }
-        label("Input device")
-        val inputs = AudioInputDevices(context).available().toList()
-        val labels = listOf("Phone mic") + inputs.map { it.productName.toString() }
-        addView(Spinner(context).apply {
-            contentDescription = "Microphone input device"
-            adapter = object : ArrayAdapter<String>(context, android.R.layout.simple_spinner_dropdown_item, labels) {
-                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
-                    super.getView(position, convertView, parent).also { (it as? TextView)?.setTextColor(Color.WHITE) }
+
+        sectionCard {
+            label("DYNAMICS")
+            toggleRow(
+                title = "Noise Gate",
+                subtitle = "Reduces wind & background noise",
+                checked = initial.gateEnabled,
+            ) { enabled -> update(processor.settings.copy(gateEnabled = enabled)) }
+            slider("Gate Threshold", 96, initial.gateThresholdDb + 96, { "${it - 96} dBFS" }) {
+                update(processor.settings.copy(gateThresholdDb = it - 96))
             }
-            setSelection(inputs.indexOfFirst { it.id == initial.inputDeviceId } + 1)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    val input = inputs.getOrNull(position - 1)?.id
-                    if (input != processor.settings.inputDeviceId) update(processor.settings.copy(inputDeviceId = input))
+        }
+
+        sectionCard {
+            label("INPUT SOURCE")
+            val inputs = AudioInputDevices(context).available().toList()
+            val labels = listOf("Phone Mic (Default)") + inputs.map { it.productName.toString() }
+            addView(Spinner(context).apply {
+                contentDescription = "Microphone input device"
+                background = roundedBox(0xFF10131A.toInt(), 10, 0x22FFFFFF)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                adapter = object : ArrayAdapter<String>(context, android.R.layout.simple_spinner_dropdown_item, labels) {
+                    override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+                        super.getView(position, convertView, parent).also {
+                            (it as? TextView)?.apply {
+                                setTextColor(Color.WHITE)
+                                textSize = 13f
+                            }
+                        }
                 }
-            }
-        })
+                setSelection(inputs.indexOfFirst { it.id == initial.inputDeviceId } + 1)
+                onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                    override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                        val input = inputs.getOrNull(position - 1)?.id
+                        if (input != processor.settings.inputDeviceId) update(processor.settings.copy(inputDeviceId = input))
+                    }
+                }
+            }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
     }
 
     override fun onAttachedToWindow() {
@@ -99,7 +120,8 @@ class AudioMixerPanelView(
         String.format(Locale.ROOT, "%d%% (%+.1f dB)", percent, 20 * log10(percent / 100.0))
 
     private inner class Meter(context: Context) : View(context) {
-        private val paint = Paint()
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val rect = RectF()
         private var shownRms = -96f
         private var shownPeak = -96f
         private var shownHold = -96f
@@ -118,22 +140,31 @@ class AudioMixerPanelView(
         private fun x(db: Float) = width * ((db + 60f) / 60f).coerceIn(0f, 1f)
 
         override fun onDraw(canvas: Canvas) {
-            paint.color = 0xff343942.toInt()
-            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+            val r = height / 2f
+            paint.color = 0xFF262C38.toInt()
+            rect.set(0f, 0f, width.toFloat(), height.toFloat())
+            canvas.drawRoundRect(rect, r, r, paint)
             val end = x(shownRms)
-            segment(canvas, 0f, minOf(end, x(-18f)), 0xff48b86f.toInt())
-            segment(canvas, x(-18f), minOf(end, x(-6f)), 0xffffd05b.toInt())
-            segment(canvas, x(-6f), end, 0xffff6565.toInt())
-            paint.color = 0xffb5c0ce.toInt()
-            if (shownPeak > -60f) canvas.drawLine(x(shownPeak) - 1, height / 2f, x(shownPeak) - 1, height.toFloat(), paint)
+            segment(canvas, 0f, minOf(end, x(-18f)), 0xFF22C55E.toInt(), r)
+            segment(canvas, x(-18f), minOf(end, x(-6f)), 0xFFFACC15.toInt(), 0f)
+            segment(canvas, x(-6f), end, 0xFFEF4444.toInt(), 0f)
+            paint.color = 0xCCFFFFFF.toInt()
+            if (shownPeak > -60f) {
+                val px = x(shownPeak)
+                canvas.drawRect(px - 2f, height * 0.2f, px, height * 0.8f, paint)
+            }
             paint.color = Color.WHITE
-            if (shownHold > -60f) canvas.drawLine(x(shownHold) - 1, 0f, x(shownHold) - 1, height.toFloat(), paint)
+            if (shownHold > -60f) {
+                val hx = x(shownHold)
+                canvas.drawRect(hx - 2.5f, 0f, hx, height.toFloat(), paint)
+            }
         }
 
-        private fun segment(canvas: Canvas, start: Float, end: Float, color: Int) {
+        private fun segment(canvas: Canvas, start: Float, end: Float, color: Int, radius: Float) {
             if (end <= start) return
             paint.color = color
-            canvas.drawRect(start, 0f, end, height.toFloat(), paint)
+            rect.set(start, 0f, end, height.toFloat())
+            canvas.drawRoundRect(rect, radius, radius, paint)
         }
     }
 }

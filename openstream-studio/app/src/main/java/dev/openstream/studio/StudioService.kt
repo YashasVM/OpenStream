@@ -144,6 +144,13 @@ class StudioService : Service(), AudioPipelineHook {
     fun sources(): List<Source> = canvas.editable
     fun edit(id: SourceId, rect: SourceRect) = canvas.edit(id, rect)
     fun swapPip() = canvas.swapPip()
+    fun backLenses(): List<StudioLensOption> = canvas.backLenses
+    fun zoomRange(): ClosedFloatingPointRange<Float> = canvas.zoomRange
+    fun currentZoom(): Float = canvas.currentZoom
+    fun selectLens(option: StudioLensOption, onApplied: ((Float) -> Unit)? = null) =
+        canvas.selectLens(option) { z -> mainExecutor.execute { onApplied?.invoke(z) } }
+    fun setZoom(ratio: Float, onApplied: ((Float) -> Unit)? = null) =
+        canvas.setZoom(ratio) { z -> mainExecutor.execute { onApplied?.invoke(z) } }
     fun setChatOverlay(renderer: ChatOverlayRenderer?) = canvas.chat(renderer)
 
     override fun setMuted(muted: Boolean) {

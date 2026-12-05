@@ -36,6 +36,12 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
     private var effective = starterScene(scene)
     @Volatile var editable = effective
         private set
+    @Volatile var backLenses: List<StudioLensOption> = emptyList()
+        private set
+    @Volatile var currentZoom: Float = 1f
+        private set
+    @Volatile var zoomRange: ClosedFloatingPointRange<Float> = 1f..4f
+        private set
 
     private data class Animation(
         val from: List<Source>,
@@ -60,6 +66,9 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
                 }
                 updateSources()
             }
+        }.also { cam ->
+            backLenses = cam.backLenses
+            zoomRange = cam.zoomRangeFor(SourceId.Back)
         }
     }
 
@@ -162,13 +171,35 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
         }
     }
 
+    fun selectLens(option: StudioLensOption, onApplied: ((Float) -> Unit)? = null) {
+        handler.post {
+            val cam = cameras ?: return@post
+            currentZoom = cam.selectBackLens(option)
+            zoomRange = cam.zoomRangeFor(SourceId.Back)
+            updateSources()
+            onApplied?.invoke(currentZoom)
+        }
+    }
+
+    fun setZoom(ratio: Float, onApplied: ((Float) -> Unit)? = null) {
+        handler.post {
+            val cam = cameras ?: return@post
+            currentZoom = cam.setZoom(ratio, SourceId.Back)
+            zoomRange = cam.zoomRangeFor(SourceId.Back)
+            onApplied?.invoke(currentZoom)
+        }
+    }
+
     fun swapPip() {
         handler.post {
             if (displayedScene == Scene.Pip && effective.count { it.id == SourceId.Front || it.id == SourceId.Back } == 2) {
+                val previous = effective
                 layouts[Scene.Pip] = layouts.getValue(Scene.Pip).map {
                     it.copy(id = if (it.id == SourceId.Back) SourceId.Front else SourceId.Back)
                 }
                 updateSources()
+                val now = System.nanoTime()
+                animation = Animation(previous, Effect.Move, null, now + 5_000_000_000L, now)
             }
         }
     }
@@ -238,7 +269,7 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
             engine.draw(emptyList(), layers, Effect.Cut, 1f,
                 stinger.matte.takeIf { phase != StingerPhase.Complete && current.start != 0L }, now, cleanCamera(), current.start)
         } else {
-            val progress = ((now - current.start) / 420_000_000f).coerceIn(0f, 1f)
+            val progress = ((now - current.start) / 520_000_000f).coerceIn(0f, 1f)
             if (progress >= 1f) animation = null
             if (current.effect == Effect.Move) {
                 current.moved = smoothMove(current.from, effective, progress)

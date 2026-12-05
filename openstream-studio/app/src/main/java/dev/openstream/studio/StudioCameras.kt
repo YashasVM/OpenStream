@@ -1,6 +1,7 @@
 package dev.openstream.studio
 
 import android.annotation.SuppressLint
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -11,6 +12,10 @@ import android.os.Build
 import android.os.Handler
 import android.util.Range
 import android.view.Surface
+import dev.openstream.studio.camera.logicalLensZoomRatios
+import kotlin.math.roundToInt
+
+data class StudioLensOption(val label: String, val cameraId: String, val zoomRatio: Float)
 
 /** All callbacks and scene changes are serialized on the compositor handler. */
 internal class StudioCameras(
@@ -29,11 +34,15 @@ internal class StudioCameras(
     private val fronts = facing(CameraCharacteristics.LENS_FACING_FRONT)
     private val pair = if (Build.VERSION.SDK_INT >= 30) concurrentPair(manager.concurrentCameraIds, backs, fronts) else null
     val supportsDual get() = pair != null
+    private var selectedBackCamera: String? = backs.firstOrNull()
+    private var zoomRatio = 1f
+    val backLenses: List<StudioLensOption> = buildBackLenses()
 
     private data class Target(val source: SourceId, val camera: String, val height: Int, val fps: Int)
     private class Open(val target: Target, val surface: Surface) {
         var device: CameraDevice? = null
         var session: CameraCaptureSession? = null
+        var fpsRange: Range<Int>? = null
         var cancelled = false
         var configuring = false
     }
@@ -57,7 +66,7 @@ internal class StudioCameras(
             Target(id, if (id == SourceId.Back) pair.back else pair.front,
                 if (index == 0) minOf(policy.primaryHeight, concurrentPrimaryLimit) else checkNotNull(policy.secondaryHeight), minOf(fps, 30))
         } else listOfNotNull(primary?.let { id ->
-            (if (id == SourceId.Back) backs.firstOrNull() else fronts.firstOrNull())?.let {
+            (if (id == SourceId.Back) (selectedBackCamera ?: backs.firstOrNull()) else fronts.firstOrNull())?.let {
                 Target(id, it, if (fps > 30) minOf(policy.primaryHeight, 720) else policy.primaryHeight, fps)
             }
         })
@@ -65,6 +74,84 @@ internal class StudioCameras(
         targetRevision++
         wanted = targets
         reconcile()
+    }
+
+    fun zoomRangeFor(source: SourceId): ClosedFloatingPointRange<Float> {
+        val camId = open[source]?.target?.camera
+            ?: if (source == SourceId.Front) fronts.firstOrNull() else (selectedBackCamera ?: backs.firstOrNull())
+        val info = camId?.let { characteristics[it] } ?: return 1f..4f
+        if (Build.VERSION.SDK_INT >= 30) {
+            val range = info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            if (range != null && range.upper > range.lower) {
+                return range.lower..minOf(range.upper, 10f)
+            }
+        }
+        val maxZoom = (info.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceIn(1f, 10f)
+        return 1f..maxZoom
+    }
+
+    fun setZoom(ratio: Float, source: SourceId = SourceId.Back): Float {
+        val range = zoomRangeFor(source)
+        val clamped = ratio.coerceIn(range.start, range.endInclusive)
+        zoomRatio = clamped
+        open[source]?.let { state ->
+            val device = state.device
+            val session = state.session
+            val fps = state.fpsRange
+            val info = characteristics[state.target.camera]
+            if (device != null && session != null && fps != null && info != null && !state.cancelled) {
+                runCatching { applyRepeating(state, device, session, info, fps) }
+            }
+        }
+        return clamped
+    }
+
+    fun selectBackLens(option: StudioLensOption): Float {
+        selectedBackCamera = option.cameraId
+        return setZoom(option.zoomRatio, SourceId.Back)
+    }
+
+    private fun buildBackLenses(): List<StudioLensOption> {
+        val primaryId = backs.firstOrNull() ?: return emptyList()
+        val primaryInfo = characteristics[primaryId] ?: return emptyList()
+        val zoomRange = zoomRangeFor(SourceId.Back)
+        val mainScale = focalScale(primaryInfo)
+        val physicalScales = if (Build.VERSION.SDK_INT >= 28) {
+            primaryInfo.physicalCameraIds.mapNotNull { pid ->
+                runCatching { manager.getCameraCharacteristics(pid) }.getOrNull()?.let(::focalScale)
+            }
+        } else emptyList()
+        val presets = logicalLensZoomRatios(mainScale, physicalScales, zoomRange)
+            .filter { it <= 10f }
+            .ifEmpty { listOf(1f) }
+        val options = presets.map { ratio ->
+            val label = if (ratio < 1f) String.format(java.util.Locale.ROOT, "%.1f×", ratio)
+            else if (ratio == ratio.roundToInt().toFloat()) "${ratio.roundToInt()}×"
+            else String.format(java.util.Locale.ROOT, "%.1f×", ratio)
+            StudioLensOption(label, primaryId, ratio)
+        }.toMutableList()
+        // If device exposes extra standalone back cameras with distinct focal lengths and no zoom-out preset
+        if (options.size == 1 && backs.size > 1) {
+            backs.drop(1).forEachIndexed { idx, camId ->
+                val info = characteristics[camId] ?: return@forEachIndexed
+                val scale = focalScale(info)
+                val label = when {
+                    scale > 0f && mainScale > 0f && scale < mainScale * 0.8f -> "0.6×"
+                    scale > 0f && mainScale > 0f && scale > mainScale * 1.4f -> "${(scale / mainScale).roundToInt().coerceAtLeast(2)}×"
+                    else -> "Cam ${idx + 2}"
+                }
+                if (options.none { it.label == label }) {
+                    options.add(StudioLensOption(label, camId, 1f))
+                }
+            }
+        }
+        return options.sortedBy { if (it.cameraId == primaryId) it.zoomRatio else if (it.label.startsWith("0.")) 0.5f else 99f }
+    }
+
+    private fun focalScale(info: CameraCharacteristics): Float {
+        val focal = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return 0f
+        val sensorW = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: return 0f
+        return if (sensorW > 0f) focal / sensorW else 0f
     }
 
     fun close(onClosed: () -> Unit) {
@@ -159,17 +246,8 @@ internal class StudioCameras(
                         val fps = capped.maxWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
                             ?: ranges.filter { it.upper <= 30 }.minByOrNull { it.upper }
                             ?: error("No supported capture rate")
-                        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                            addTarget(state.surface)
-                            if (Build.VERSION.SDK_INT >= 31 &&
-                                info.get(CameraCharacteristics.SCALER_AVAILABLE_ROTATE_AND_CROP_MODES)
-                                    ?.contains(CaptureRequest.SCALER_ROTATE_AND_CROP_NONE) == true
-                            ) {
-                                set(CaptureRequest.SCALER_ROTATE_AND_CROP, CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
-                            }
-                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
-                        }
-                        session.setRepeatingRequest(request.build(), null, handler)
+                        state.fpsRange = fps
+                        applyRepeating(state, device, session, info, fps)
                     } catch (_: Exception) {
                         fail(state, device)
                     }
@@ -183,6 +261,42 @@ internal class StudioCameras(
         } catch (_: Exception) {
             fail(state, device)
         }
+    }
+
+    private fun applyRepeating(
+        state: Open,
+        device: CameraDevice,
+        session: CameraCaptureSession,
+        info: CameraCharacteristics,
+        fps: Range<Int>,
+    ) {
+        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            addTarget(state.surface)
+            if (Build.VERSION.SDK_INT >= 31 &&
+                info.get(CameraCharacteristics.SCALER_AVAILABLE_ROTATE_AND_CROP_MODES)
+                    ?.contains(CaptureRequest.SCALER_ROTATE_AND_CROP_NONE) == true
+            ) {
+                set(CaptureRequest.SCALER_ROTATE_AND_CROP, CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
+            }
+            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
+            if (state.target.source == SourceId.Back) {
+                val range = zoomRangeFor(SourceId.Back)
+                val z = zoomRatio.coerceIn(range.start, range.endInclusive)
+                if (Build.VERSION.SDK_INT >= 30 && info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null) {
+                    set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
+                } else if (z > 1f) {
+                    val active = info.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                    if (active != null) {
+                        val cw = (active.width() / z).roundToInt().coerceAtLeast(1)
+                        val ch = (active.height() / z).roundToInt().coerceAtLeast(1)
+                        val cx = active.left + (active.width() - cw) / 2
+                        val cy = active.top + (active.height() - ch) / 2
+                        set(CaptureRequest.SCALER_CROP_REGION, Rect(cx, cy, cx + cw, cy + ch))
+                    }
+                }
+            }
+        }
+        session.setRepeatingRequest(request.build(), null, handler)
     }
 
     private fun fail(state: Open, device: CameraDevice) {

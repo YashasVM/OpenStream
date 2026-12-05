@@ -275,7 +275,7 @@ internal class StudioGl(handler: Handler) {
             glClear(GL_COLOR_BUFFER_BIT)
         }
         glBlitFramebuffer(
-            if (flipped) STUDIO_WIDTH else 0, 0, if (flipped) 0 else STUDIO_WIDTH, STUDIO_HEIGHT,
+            0, 0, STUDIO_WIDTH, STUDIO_HEIGHT,
             left, bottom, left + size.width, bottom + size.height, GL_COLOR_BUFFER_BIT, GL_LINEAR
         )
         if (timestamp != null) EGLExt.eglPresentationTimeANDROID(display, window, timestamp)
@@ -372,10 +372,10 @@ internal class StudioGl(handler: Handler) {
                 return texture(frontTex, (frontMatrix * vec3(sampleUv, 1.0)).xy);
             }
 
-            vec3 scene(int count, vec4 rects[4], vec4 crops[4], vec4 styles[4]) {
+            vec3 sceneAt(vec2 samplePos, int count, vec4 rects[4], vec4 crops[4], vec4 styles[4]) {
                 vec3 color = vec3(0.035, 0.045, 0.075);
                 for (int i = 0; i < count; i++) {
-                    vec2 p = (uv - rects[i].xy) / rects[i].zw;
+                    vec2 p = (samplePos - rects[i].xy) / rects[i].zw;
                     if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) continue;
                     float radius = styles[i].y;
                     vec2 box = vec2(rects[i].z * canvasAspect, rects[i].w);
@@ -410,12 +410,19 @@ internal class StudioGl(handler: Handler) {
             void main() {
                 vec3 color;
                 if (effect == 1) {
-                    color = mix(scene(aCount, aRects, aCrops, aStyles),
-                        scene(bCount, bRects, bCrops, bStyles), progress);
-                } else if (effect == 2 && uv.x > progress) {
-                    color = scene(aCount, aRects, aCrops, aStyles);
+                    float t = smoothstep(0.0, 1.0, progress);
+                    color = mix(sceneAt(uv, aCount, aRects, aCrops, aStyles),
+                        sceneAt(uv, bCount, bRects, bCrops, bStyles), t);
+                } else if (effect == 2) {
+                    if (uv.x < progress) {
+                        vec2 inUv = vec2(uv.x + (1.0 - progress), uv.y);
+                        color = sceneAt(inUv, bCount, bRects, bCrops, bStyles);
+                    } else {
+                        vec2 outUv = vec2(uv.x - progress, uv.y);
+                        color = sceneAt(outUv, aCount, aRects, aCrops, aStyles);
+                    }
                 } else {
-                    color = scene(bCount, bRects, bCrops, bStyles);
+                    color = sceneAt(uv, bCount, bRects, bCrops, bStyles);
                 }
                 if (matte >= 0) {
                     vec4 clip = stinger(matte == 3 ? vec2(uv.x * 0.5, uv.y) : uv);
