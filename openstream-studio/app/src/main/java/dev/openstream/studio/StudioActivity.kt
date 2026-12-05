@@ -476,6 +476,12 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         alpha = 0.86f
+        setPadding(dp(6), dp(4), dp(4), dp(4))
+        setOnClickListener { view ->
+            view.animate().alpha(0f).setDuration(150).withEndAction {
+                view.visibility = View.GONE
+            }.start()
+        }
         addView(ImageView(this@StudioActivity).apply {
             setImageResource(R.drawable.ic_openstream_mark)
         }, LinearLayout.LayoutParams(dp(22), dp(15)).apply { marginEnd = dp(5) })

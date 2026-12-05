@@ -36,7 +36,6 @@ internal class StudioCameras(
     val supportsDual get() = pair != null
     private var selectedBackCamera: String? = backs.firstOrNull()
     private var zoomRatio = 1f
-    val backLenses: List<StudioLensOption> = buildBackLenses()
 
     private data class Target(val source: SourceId, val camera: String, val height: Int, val fps: Int)
     private class Open(val target: Target, val surface: Surface) {
@@ -47,6 +46,7 @@ internal class StudioCameras(
         var configuring = false
     }
     private val open = mutableMapOf<SourceId, Open>()
+    val backLenses: List<StudioLensOption> = runCatching { buildBackLenses() }.getOrDefault(emptyList())
     private var wanted = emptyList<Target>()
     private var targetRevision = 0
     private var closed = false
