@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- OpenStream viewfinder corner brackets -->
+    <path
+        android:pathData="M31,43V34C31,32.3 32.3,31 34,31H43M65,31H74C75.7,31 77,32.3 77,34V43M77,65V74C77,75.7 75.7,77 74,77H65M43,77H34C32.3,77 31,75.7 31,74V65"
+        android:strokeColor="#F2F1EC"
+        android:strokeAlpha="0.86"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Soft IRL broadcast outer ring -->
+    <path
+        android:fillColor="#EF4444"
+        android:fillAlpha="0.22"
+        android:pathData="M54,54m-17,0a17,17 0,1 1,34 0a17,17 0,1 1,-34 0" />
+    <!-- IRL broadcast live circle (distinct from main OpenStream orange square) -->
+    <path
+        android:fillColor="#EF4444"
+        android:pathData="M54,54m-10,0a10,10 0,1 1,20 0a10,10 0,1 1,-20 0" />
+    <!-- Crisp inner live dot -->
+    <path
+        android:fillColor="#FFF5F5"
+        android:fillAlpha="0.9"
+        android:pathData="M54,54m-3.2,0a3.2,3.2 0,1 1,6.4 0a3.2,3.2 0,1 1,-6.4 0" />
+</vector>

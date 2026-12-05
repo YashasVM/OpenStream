@@ -8,7 +8,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
-    <application android:label="OpenStream Studio" android:allowBackup="false"
+    <application android:label="OpenStream Studio" android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round" android:allowBackup="false"
         android:theme="@android:style/Theme.Material.NoActionBar" android:usesCleartextTraffic="true">
         <activity android:name=".StudioActivity" android:screenOrientation="userLandscape" android:exported="true">
             <intent-filter>

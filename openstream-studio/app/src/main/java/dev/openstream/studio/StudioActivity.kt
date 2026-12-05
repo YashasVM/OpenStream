@@ -27,6 +27,7 @@ import android.view.WindowInsetsController
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -60,7 +61,7 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
     private var clean = false
     private var live = false
     private var scene = Scene.Main
-    private var effect = Effect.Cut
+    private var effect = Effect.Move
     private var selectedStinger: Stinger? = null
     private val stingers = mutableListOf<Stinger>()
     private val preferences by lazy { getSharedPreferences("studio_transitions", MODE_PRIVATE) }
@@ -120,6 +121,9 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         root.addView(controls, FrameLayout.LayoutParams(-1, -1))
         controls.addView(topOverlay(), FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
             setMargins(dp(14), dp(12), dp(14), 0)
+        })
+        controls.addView(bottomLogo(), FrameLayout.LayoutParams(dp(34), dp(34), Gravity.BOTTOM or Gravity.START).apply {
+            setMargins(dp(14), 0, 0, dp(13))
         })
         controls.addView(bottomDock(), FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             setMargins(dp(14), 0, dp(14), dp(12))
@@ -271,6 +275,14 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             addView(streamButton)
         }
         addView(rightBubbles, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
+    }
+
+    private fun bottomLogo() = ImageView(this).apply {
+        setImageResource(R.drawable.ic_openstream_mark)
+        setPadding(dp(6), dp(6), dp(6), dp(6))
+        background = pillDrawable(0x8810141E.toInt(), 0x24FFFFFF)
+        alpha = 0.88f
+        contentDescription = "OpenStream Studio"
     }
 
     private fun bottomDock() = LinearLayout(this).apply {
@@ -646,7 +658,7 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
                     StingerTiming(json.getLong("duration"), json.getLong("cut")), Matte.valueOf(json.getString("matte"))))
             }
             selectedStinger = stingers.firstOrNull { it.uri.toString() == preferences.getString("selected", null) }
-            effect = Effect.valueOf(preferences.getString("effect", Effect.Cut.name) ?: Effect.Cut.name)
+            effect = Effect.valueOf(preferences.getString("effect", Effect.Move.name) ?: Effect.Move.name)
         }
     }
 

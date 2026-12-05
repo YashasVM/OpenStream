@@ -351,18 +351,25 @@ internal class StudioGl(handler: Handler) {
                 // Fit a full-frame camera. PiP and split panes use a centered cover crop.
                 float ratio = boxAspect / cameraAspect;
                 if (abs(ratio - 1.0) < 0.002) return p;
-                vec2 scale = fit ? max(vec2(ratio, 1.0 / ratio), 1.0)
-                                 : min(vec2(ratio, 1.0 / ratio), 1.0);
+                vec2 scale = fit ? max(vec2(ratio, 1.0 / ratio), vec2(1.0))
+                                 : min(vec2(ratio, 1.0 / ratio), vec2(1.0));
                 return (p - 0.5) * scale + 0.5;
             }
 
-            vec4 cameraSample(samplerExternalOES tex, vec2 p, float boxAspect, float cameraAspect,
-                              bool fit, mat3 matrix) {
-                vec2 sampleUv = cameraUv(p, boxAspect, cameraAspect, fit);
+            vec4 sampleBack(vec2 p, float boxAspect, bool fit) {
+                vec2 sampleUv = cameraUv(p, boxAspect, backInfo.x, fit);
                 if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0)))) {
                     return vec4(0.0);
                 }
-                return texture(tex, (matrix * vec3(sampleUv, 1.0)).xy);
+                return texture(backTex, (backMatrix * vec3(sampleUv, 1.0)).xy);
+            }
+
+            vec4 sampleFront(vec2 p, float boxAspect, bool fit) {
+                vec2 sampleUv = cameraUv(p, boxAspect, frontInfo.x, fit);
+                if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0)))) {
+                    return vec4(0.0);
+                }
+                return texture(frontTex, (frontMatrix * vec3(sampleUv, 1.0)).xy);
             }
 
             vec3 scene(int count, vec4 rects[4], vec4 crops[4], vec4 styles[4]) {
@@ -382,9 +389,9 @@ internal class StudioGl(handler: Handler) {
                     float id = styles[i].x;
                     vec4 layer = vec4(0.0);
                     if (id == 0.0 && backInfo.y > 0.0) {
-                        layer = cameraSample(backTex, p, box.x/box.y, backInfo.x, fit, backMatrix);
+                        layer = sampleBack(p, box.x / box.y, fit);
                     } else if (id == 1.0 && frontInfo.y > 0.0) {
-                        layer = cameraSample(frontTex, p, box.x/box.y, frontInfo.x, fit, frontMatrix);
+                        layer = sampleFront(p, box.x / box.y, fit);
                     } else if (id == 2.0) {
                         layer = texture(slateTex, p);
                     } else if (id == 3.0) {
@@ -421,9 +428,9 @@ internal class StudioGl(handler: Handler) {
                 }
                 pixel = vec4(color, 1.0);
                 if (cleanSource == 1 && frontInfo.y > 0.0) {
-                    cleanPixel = cameraSample(frontTex, uv, canvasAspect, frontInfo.x, true, frontMatrix);
+                    cleanPixel = sampleFront(uv, canvasAspect, true);
                 } else if (cleanSource == 0 && backInfo.y > 0.0) {
-                    cleanPixel = cameraSample(backTex, uv, canvasAspect, backInfo.x, true, backMatrix);
+                    cleanPixel = sampleBack(uv, canvasAspect, true);
                 } else {
                     cleanPixel = vec4(0.035, 0.045, 0.075, 1.0);
                 }
