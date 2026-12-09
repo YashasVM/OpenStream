@@ -11,13 +11,17 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.max
 import kotlin.math.min
@@ -73,6 +77,7 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
     private var onSkip: (() -> Unit)? = null
 
     private val tooltipCard: LinearLayout
+    private val bodyScroll: ScrollView
     private val badgeText: TextView
     private val skipBtn: TextView
     private val titleText: TextView
@@ -87,6 +92,7 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
         setLayerType(LAYER_TYPE_HARDWARE, null)
         isClickable = true
         isFocusable = true
+        isFocusableInTouchMode = true
 
         val monoFont = resources.getFont(R.font.geist_mono)
         val sansFont = resources.getFont(R.font.geist_sans)
@@ -140,6 +146,12 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
         topRow.addView(skipBtn)
         tooltipCard.addView(topRow)
 
+        // Scrollable body (title + description) so Skip and Next stay pinned and reachable
+        // even on compact windows, split-screen, or 200% accessibility font scale.
+        val bodyContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
         // Title
         titleText = TextView(context).apply {
             typeface = pixelFont
@@ -151,7 +163,7 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
                 LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(12) }
         }
-        tooltipCard.addView(titleText)
+        bodyContainer.addView(titleText)
 
         // Description
         descText = TextView(context).apply {
@@ -164,7 +176,21 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
                 LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(6) }
         }
-        tooltipCard.addView(descText)
+        bodyContainer.addView(descText)
+
+        bodyScroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(
+                bodyContainer,
+                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT,
+            )
+        }
+        tooltipCard.addView(bodyScroll)
 
         // Bottom row: dots + Back + Next
         val bottomRow = LinearLayout(context).apply {
@@ -262,9 +288,52 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
         if (parent != null) (parent as ViewGroup).removeView(this)
         alpha = 0f
         root.addView(this, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        requestFocus()
         animate().alpha(1f).setDuration(220L).setInterpolator(smoothOut).start()
 
         post { renderStep(animated = false) }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+            if (currentIndex > 0) {
+                currentIndex--
+                renderStep(animated = true)
+            } else {
+                dismiss(skipped = true)
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun safeInsets(): IntArray {
+        val insets = rootWindowInsets
+        if (insets == null) {
+            return intArrayOf(dp(16), dp(48), dp(16), dp(40))
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bars = insets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+            )
+            return intArrayOf(
+                bars.left + dp(16),
+                bars.top + dp(12),
+                bars.right + dp(16),
+                bars.bottom + dp(12),
+            )
+        }
+        @Suppress("DEPRECATION")
+        val cutout = insets.displayCutout
+        @Suppress("DEPRECATION")
+        val left = max(insets.systemWindowInsetLeft, cutout?.safeInsetLeft ?: 0) + dp(16)
+        @Suppress("DEPRECATION")
+        val top = max(insets.systemWindowInsetTop, cutout?.safeInsetTop ?: 0) + dp(12)
+        @Suppress("DEPRECATION")
+        val right = max(insets.systemWindowInsetRight, cutout?.safeInsetRight ?: 0) + dp(16)
+        @Suppress("DEPRECATION")
+        val bottom = max(insets.systemWindowInsetBottom, cutout?.safeInsetBottom ?: 0) + dp(12)
+        return intArrayOf(left, top, right, bottom)
     }
 
     private fun buildDots(total: Int) {
@@ -353,19 +422,48 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
     }
 
     private fun positionTooltipCard(cutout: RectF?, animated: Boolean) {
-        val availWidth = width - dp(32)
+        val safe = safeInsets()
+        val safeLeft = safe[0]
+        val safeTop = safe[1].toFloat()
+        val safeRight = safe[2]
+        val safeBottom = (height - safe[3]).toFloat()
+        val availWidth = (width - safeLeft - safeRight).coerceAtLeast(dp(200))
+        val availHeight = (safeBottom - safeTop).toInt().coerceAtLeast(dp(160))
         if (availWidth <= 0) return
+
+        val lp = tooltipCard.layoutParams as LayoutParams
+        if (lp.leftMargin != safeLeft || lp.rightMargin != safeRight) {
+            lp.leftMargin = safeLeft
+            lp.rightMargin = safeRight
+            tooltipCard.layoutParams = lp
+        }
+
+        // Cap scrollable body height so header (Skip) and footer (Back/Next) always stay visible.
+        val bodyLp = bodyScroll.layoutParams as LinearLayout.LayoutParams
+        bodyLp.height = LayoutParams.WRAP_CONTENT
+        bodyScroll.layoutParams = bodyLp
         tooltipCard.measure(
             MeasureSpec.makeMeasureSpec(availWidth, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
         )
-        val cardH = tooltipCard.measuredHeight
-        val safeTop = dp(52).toFloat()
-        val safeBottom = (height - dp(48)).toFloat()
-        val gap = dp(14).toFloat()
+        val maxCardH = (availHeight * 0.62f).toInt().coerceAtLeast(dp(160))
+        if (tooltipCard.measuredHeight > maxCardH) {
+            val overflow = tooltipCard.measuredHeight - maxCardH
+            val cappedBodyH = (bodyScroll.measuredHeight - overflow).coerceAtLeast(dp(56))
+            bodyLp.height = cappedBodyH
+            bodyScroll.layoutParams = bodyLp
+            tooltipCard.measure(
+                MeasureSpec.makeMeasureSpec(availWidth, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(maxCardH, MeasureSpec.AT_MOST),
+            )
+        }
+        bodyScroll.scrollTo(0, 0)
+
+        val cardH = tooltipCard.measuredHeight.coerceAtMost(availHeight)
+        val gap = dp(12).toFloat()
 
         val targetY = if (cutout == null) {
-            (height - cardH) / 2f
+            safeTop + (availHeight - cardH) / 2f
         } else {
             val spaceBelow = safeBottom - cutout.bottom
             val spaceAbove = cutout.top - safeTop

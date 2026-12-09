@@ -26,6 +26,7 @@ class MediaCodecAudioEncoder(
     private val sampleRate: Int = 48_000,
     private val channelCount: Int = 1,
     private val bitrate: Int = 128_000,
+    private val onSilenceStateChanged: ((Boolean) -> Unit)? = null,
     private val onEncodedAccessUnit: (EncodedAccessUnit) -> Unit,
 ) {
     private val context = context.applicationContext
@@ -35,6 +36,7 @@ class MediaCodecAudioEncoder(
     @Volatile private var captureGeneration = 0L
     private val lifecycleLock = Any()
     private val deliveryLock = Any()
+    private var lastSelectedCodecName: String? = null
 
     /** When true, captured PCM is replaced with silence so the AAC stream stays continuous. */
     @Volatile var muted: Boolean = false
@@ -59,10 +61,8 @@ class MediaCodecAudioEncoder(
                 }
             }
 
-            val encoder = createAudioCodec(mime, format)
+            val encoder = startCompatibleAudioCodec(mime, format)
             codec = encoder
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            encoder.start()
 
             val channelConfig = if (channelCount == 2) {
                 AudioFormat.CHANNEL_IN_STEREO
@@ -102,6 +102,8 @@ class MediaCodecAudioEncoder(
                 // Timestamp math is intentionally unchanged here (out of scope).
                 val startPresentationTimeUs = System.nanoTime() / 1000
                 var droppedInputFrames = 0L
+                var silenceCheckCounter = 0
+                var lastSilenced = false
                 try {
                     while (captureGeneration == generation) {
                         val bytesRead = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -111,6 +113,17 @@ class MediaCodecAudioEncoder(
                             recorder.read(pcmBuffer, 0, pcmBuffer.size)
                         }
                         if (captureGeneration != generation) break
+                        if (++silenceCheckCounter >= 50) {
+                            silenceCheckCounter = 0
+                            val silencedNow = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                runCatching { recorder.activeRecordingConfiguration?.isClientSilenced == true }
+                                    .getOrDefault(false)
+                            } else false
+                            if (silencedNow != lastSilenced) {
+                                lastSilenced = silencedNow
+                                onSilenceStateChanged?.invoke(silencedNow)
+                            }
+                        }
                         if (bytesRead > 0 && muted) pcmBuffer.fill(0, 0, bytesRead)
                         if (bytesRead > 0) {
                             val samplesRead = bytesRead / bytesPerSampleFrame()
@@ -264,11 +277,55 @@ class MediaCodecAudioEncoder(
 
     private fun codecConfigFrom(format: MediaFormat): ByteArray? = format.codecConfigBytes()
 
-    private fun createAudioCodec(mime: String, format: MediaFormat): MediaCodec {
+    private fun startCompatibleAudioCodec(mime: String, format: MediaFormat): MediaCodec {
+        val tried = mutableSetOf<String>()
+        var lastError: Throwable? = null
+        while (tried.size < 8) {
+            lastSelectedCodecName = null
+            val candidate = try {
+                if (tried.isEmpty()) {
+                    createAudioCodec(mime, format)
+                } else {
+                    createAudioCodec(mime, format, tried)
+                }
+            } catch (error: Throwable) {
+                val failedName = lastSelectedCodecName
+                if (failedName != null && failedName !in tried) {
+                    Log.w(TAG, "AAC encoder $failedName failed during creation; trying next compatible codec", error)
+                    tried.add(failedName)
+                    lastError = error
+                    continue
+                }
+                lastError?.let { error.addSuppressed(it) }
+                throw lastError ?: error
+            }
+            val codecName = lastSelectedCodecName ?: runCatching { candidate.name }.getOrDefault("aac#${tried.size}")
+            try {
+                candidate.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                candidate.start()
+                return candidate
+            } catch (error: Throwable) {
+                Log.w(TAG, "AAC encoder $codecName rejected configure/start; trying next compatible codec", error)
+                runCatching { candidate.stop() }
+                runCatching { candidate.release() }
+                tried.add(codecName)
+                lastError = error
+            }
+        }
+        throw lastError ?: IllegalStateException("No AAC encoder could be started for $sampleRate Hz / $channelCount ch")
+    }
+
+    private fun createAudioCodec(
+        mime: String,
+        format: MediaFormat,
+        excludedNames: Set<String> = emptySet(),
+    ): MediaCodec {
         val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
             .asSequence()
             .filter { info ->
-                info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                info.isEncoder &&
+                    info.name !in excludedNames &&
+                    info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
             }
             .mapNotNull { info ->
                 val capabilities = runCatching { info.getCapabilitiesForType(mime) }.getOrNull()
@@ -289,6 +346,7 @@ class MediaCodecAudioEncoder(
             ?: throw IllegalStateException(
                 "No AAC encoder supports $sampleRate Hz / $channelCount ch / $bitrate bps"
             )
+        lastSelectedCodecName = selected.name
         if (selected.isHardwareAccelerated && !selected.isSoftwareOnly) {
             Log.i(TAG, "Using hardware audio encoder ${selected.name} for $mime")
         } else {

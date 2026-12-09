@@ -319,6 +319,23 @@
             android:singleLine="true"
             android:visibility="gone" />
 
+        <!-- Compact discovered OBS computers (hidden when empty or connected) -->
+        <HorizontalScrollView
+            android:id="@+id/obsSlotScroll"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:scrollbars="none"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/obsSlotList"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical" />
+        </HorizontalScrollView>
+
         <!-- Row 1: Lens Zoom Capsule + Dedicated Flip Camera + Disconnect -->
         <LinearLayout
             android:layout_width="wrap_content"
@@ -386,7 +403,8 @@
                 android:focusable="true"
                 android:paddingStart="12dp"
                 android:paddingEnd="12dp"
-                android:text="@string/btn_disconnect"
+                android:text="Disconnect"
+                android:textAllCaps="true"
                 android:textColor="@color/os_brand_orange_hi"
                 android:textSize="11sp"
                 android:fontFamily="@font/geist_mono"

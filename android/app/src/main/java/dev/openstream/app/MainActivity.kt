@@ -40,11 +40,18 @@ import android.widget.TextView
 import android.widget.Toast
 import android.hardware.camera2.CaptureRequest
 import java.util.Locale
+import android.media.MediaCodec
 import dev.openstream.app.audio.MicOnlyService
 import dev.openstream.app.camera.Camera2Controller
 import dev.openstream.app.camera.CameraLens
 import dev.openstream.app.control.CameraControlServer
+import dev.openstream.app.control.MicOnlySwitchResult
+import dev.openstream.app.discovery.DiscoveredObsDevice
+import dev.openstream.app.discovery.ObsDiscoveryClient
 import dev.openstream.app.discovery.PhoneDiscoveryAdvertiser
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import dev.openstream.app.encoder.MediaCodecAudioEncoder
 import dev.openstream.app.encoder.MediaCodecVideoEncoder
 import dev.openstream.app.irl.IrlStreamService
@@ -83,6 +90,8 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var connectedBanner: TextView
     private lateinit var statusDetail: TextView
+    private lateinit var obsSlotScroll: View
+    private lateinit var obsSlotList: LinearLayout
     private lateinit var qualityChip: TextView
     private lateinit var lensTrayScroll: View
     private lateinit var lensSelectorRow: LinearLayout
@@ -139,15 +148,20 @@ class MainActivity : Activity() {
     private lateinit var audioEncoder: MediaCodecAudioEncoder
     private lateinit var streamClient: SrtStreamClient
     private lateinit var phoneAdvertiser: PhoneDiscoveryAdvertiser
+    private lateinit var obsDiscoveryClient: ObsDiscoveryClient
     private lateinit var controlServer: CameraControlServer
 
     private var streamConfig = StreamConfig.Default1080p30
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val reservationState = ReservationState()
+    private var reservationState = ReservationState()
     @Volatile private var activeTargetName: String? = null
     @Volatile private var phoneServerRunning = false
     @Volatile private var phoneConnected = false
+    @Volatile private var firstMediaFrameSent = false
+    @Volatile private var audioSilencedBySystem = false
     @Volatile private var selectedObsHost: String? = null
+    private var currentDevices: List<DiscoveredObsDevice> = emptyList()
+    private var lastObsSlotRenderKeys: List<String>? = null
     @Volatile private var listenerThread: Thread? = null
     @Volatile private var callerConnectThread: Thread? = null
     @Volatile private var callerGeneration = 0L
@@ -217,6 +231,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeUiInstance = this
         enableEdgeToEdge()
         screenCapture = ScreenCaptureController(this)
         requestRuntimePermissions()
@@ -224,85 +239,79 @@ class MainActivity : Activity() {
         bindViews()
         setupGestureDetector()
 
-        currentPort = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
-            .getInt(SettingsActivity.KEY_LISTENING_PORT, ConnectionTarget.DEFAULT_PORT)
-            .takeIf { it in 1024..65535 }
-            ?: ConnectionTarget.DEFAULT_PORT
-        streamConfig = loadSavedStreamConfig()
-        activeStreamBitrate = streamConfig.bitrate
-        renderQualityChip()
+        val retained = MicOnlyService.takeRetainedSession()
+        if (retained != null) {
+            currentPort = retained.currentPort
+            streamConfig = retained.streamConfig
+            activeStreamBitrate = retained.activeStreamBitrate
+            streamClient = retained.streamClient
+            audioEncoder = retained.audioEncoder
+            phoneAdvertiser = retained.phoneAdvertiser
+            controlServer = retained.controlServer
+            reservationState = retained.reservationState
+            listenerThread = retained.listenerThread
+            listenerGeneration = retained.listenerGeneration
+            phoneServerRunning = retained.phoneServerRunning
+            phoneConnected = retained.phoneConnected
+            activeTargetName = retained.activeTargetName
+            selectedObsHost = retained.selectedObsHost
+            micOnlyMode = true
+            firstMediaFrameSent = phoneConnected && streamClient.stats.audioAccessUnitsSent > 0L
+            encoder = createVideoEncoder(activeStreamBitrate)
+            camera = createCameraController()
+            obsDiscoveryClient = createObsDiscoveryClient()
+            micOnlyOverlay.visibility = View.VISIBLE
+            micOnlyOverlay.alpha = 1f
+            updateMicOnlySubtitle()
+            renderMicOnlyUi()
+            renderQualityChip()
+            renderDisconnectVisibility()
+            if (phoneConnected) {
+                val target = activeTargetName ?: "OBS"
+                if (firstMediaFrameSent) {
+                    showLiveState(target)
+                } else {
+                    statusText.text = "Waiting for audio…"
+                    setStatusDotColor(R.color.os_warning)
+                }
+                mainHandler.removeCallbacks(statsTicker)
+                mainHandler.post(statsTicker)
+            }
+        } else {
+            currentPort = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+                .getInt(SettingsActivity.KEY_LISTENING_PORT, ConnectionTarget.DEFAULT_PORT)
+                .takeIf { it in 1024..65535 }
+                ?: ConnectionTarget.DEFAULT_PORT
+            streamConfig = loadSavedStreamConfig()
+            activeStreamBitrate = streamConfig.bitrate
+            renderQualityChip()
 
-        streamClient = SrtStreamClient()
-        if (!streamClient.isNativeAvailable) {
-            statusDetail.text =
-                "SRT unavailable: ${streamClient.nativeLoadError?.message ?: "missing native lib"}"
+            streamClient = SrtStreamClient()
+            if (!streamClient.isNativeAvailable) {
+                statusDetail.text =
+                    "SRT unavailable: ${streamClient.nativeLoadError?.message ?: "missing native lib"}"
+            }
+            phoneAdvertiser = createPhoneAdvertiser()
+            obsDiscoveryClient = createObsDiscoveryClient()
+            encoder = createVideoEncoder(activeStreamBitrate)
+            audioEncoder = createAudioEncoder()
+            camera = createCameraController()
+            renderQualityChip()
+            controlServer = createControlServer()
         }
-        phoneAdvertiser = createPhoneAdvertiser()
-        encoder = createVideoEncoder(activeStreamBitrate)
-        audioEncoder = createAudioEncoder()
-        camera = createCameraController()
-        renderQualityChip()
-        controlServer = CameraControlServer(
-            cameraProvider = { camera },
-            lensListProvider = { availableLenses },
-            currentLensProvider = { currentLens },
-            onSwitchLens = { lens -> runOnUiThread { selectLens(lens) } },
-            onToggleTorch = { enabled -> runOnUiThread {
-                torchOn = enabled
-                camera.setTorch(enabled)
-                setTorchUi(enabled)
-            }},
-            reservationProvider = { reservedBy },
-            onNegotiate = { capabilities, peer, localAddress, bitrate ->
-                prepareHighMode(capabilities, peer, localAddress, bitrate)
-            },
-            onReservationCommitted = {
-                var cancelPendingAccept = false
-                synchronized(this) {
-                    if (reservedBy != null && streamConfig.requiresUsb) {
-                        pendingHighRoute?.let { route ->
-                            val routeChanged = highRoute != route
-                            streamClient.requiredLocalAddress = route.localAddress
-                            streamClient.requiredInterfaceName = route.interfaceName
-                            streamClient.requiredPeerAddress = route.targetAddress
-                            highRoute = route
-                            cancelPendingAccept = routeChanged && !phoneConnected && phoneServerRunning
-                        }
-                    }
-                    pendingHighRoute = null
-                }
-                if (cancelPendingAccept) {
-                    streamClient.disconnect()
-                }
-            },
-            sessionProvider = { ReceiverCapabilities.session(streamConfig) },
-            batteryTemperatureProvider = { readBatteryTemperatureC() },
-            onReserve = { sourceInstanceId, slotLabel, bitrateMbps ->
-                reserveForSource(sourceInstanceId, slotLabel, bitrateMbps).also { accepted ->
-                    if (accepted) {
-                        runOnUiThread {
-                            obsStartupError = null
-                            statusText.text = "Connecting to ${slotLabel.ifBlank { "OBS" }}"
-                            setStatusDotColor(R.color.os_warning)
-                            statusDetail.text = "OBS accepted this phone; starting video…"
-                            renderDisconnectVisibility()
-                        }
-                    }
-                }
-            },
-            onRelease = { sourceInstanceId -> releaseForSource(sourceInstanceId) },
-            onIdentify = { label, subtitle -> runOnUiThread { showIdentifyOverlay(label, subtitle) } },
-            micOnlyProvider = { micOnlyMode },
-            onSetMicOnly = { enabled -> runOnUiThread { setMicOnlyMode(enabled, fromObs = true) } },
-            onError = { message -> runOnUiThread { statusDetail.text = message } },
-        )
 
         MicOnlyService.onDisconnectRequested = {
-            runOnUiThread {
-                if (micOnlyMode) setMicOnlyMode(false, fromObs = false)
-                stopPhoneServer(clearReservation = true)
-                startPreviewIfAllowed()
-                pendingListenerStart = true
+            activeUiInstance?.let { ui ->
+                ui.runOnUiThread {
+                    ui.disconnectFromMicOnlyNotification()
+                }
+            }
+        }
+        MicOnlyService.onPromotionFailed = { reason ->
+            activeUiInstance?.let { ui ->
+                ui.runOnUiThread {
+                    ui.rollbackMicOnlyPromotionFailure(reason)
+                }
             }
         }
 
@@ -320,7 +329,8 @@ class MainActivity : Activity() {
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 // Close the camera before encoder teardown tries to rebuild a
                 // preview-only session against this now-invalid surface.
-                if (screenCaptureActive || screenConsentPending || micOnlyMode) return
+                if (screenCaptureActive || screenConsentPending) return
+                if (micOnlyMode) return
                 cancelPreviewStartFallback()
                 camera.stop()
                 stopPhoneServer(clearReservation = false, updateStatus = false)
@@ -336,6 +346,158 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun createObsDiscoveryClient(): ObsDiscoveryClient = ObsDiscoveryClient(
+        context = applicationContext,
+        onDevicesChanged = { devices ->
+            currentDevices = devices
+            if (activityStarted) renderObsSlots(devices)
+        },
+    )
+
+    private fun createControlServer(): CameraControlServer {
+        val appContext = applicationContext
+        val backgroundCameraStub by lazy {
+            Camera2Controller(
+                context = appContext,
+                previewSurfaceProvider = { throw IllegalStateException("Camera preview unavailable in background") },
+            )
+        }
+        return CameraControlServer(
+            cameraProvider = { activeUiInstance?.camera ?: backgroundCameraStub },
+            lensListProvider = { activeUiInstance?.availableLenses ?: emptyList() },
+            currentLensProvider = { activeUiInstance?.currentLens ?: CameraLens.Back },
+            onSwitchLens = { lens -> activeUiInstance?.let { ui -> ui.runOnUiThread { ui.selectLens(lens) } } },
+            onToggleTorch = { enabled ->
+                activeUiInstance?.let { ui ->
+                    ui.runOnUiThread {
+                        ui.torchOn = enabled
+                        ui.camera.setTorch(enabled)
+                        ui.setTorchUi(enabled)
+                    }
+                }
+            },
+            reservationProvider = {
+                activeUiInstance?.reservedBy
+                    ?: MicOnlyService.peekRetainedSession()?.reservationState?.confirmedSourceInstanceId
+            },
+            onNegotiate = { capabilities, peer, localAddress, bitrate ->
+                activeUiInstance?.prepareHighMode(capabilities, peer, localAddress, bitrate) ?: true
+            },
+            onReservationCommitted = {
+                activeUiInstance?.commitPendingHighRoute()
+            },
+            sessionProvider = {
+                val cfg = activeUiInstance?.streamConfig
+                    ?: MicOnlyService.peekRetainedSession()?.streamConfig
+                    ?: StreamConfig.Default1080p30
+                ReceiverCapabilities.session(cfg)
+            },
+            batteryTemperatureProvider = {
+                activeUiInstance?.readBatteryTemperatureC()
+            },
+            onReserve = { sourceInstanceId, slotLabel, bitrateMbps ->
+                val ui = activeUiInstance
+                if (ui != null) {
+                    ui.reserveForSource(sourceInstanceId, slotLabel, bitrateMbps).also { accepted ->
+                        if (accepted) {
+                            ui.runOnUiThread {
+                                ui.obsStartupError = null
+                                ui.statusText.text = "Connecting to ${slotLabel.ifBlank { "OBS" }}"
+                                ui.setStatusDotColor(R.color.os_warning)
+                                ui.statusDetail.text = "OBS acknowledged; waiting to go live"
+                                ui.renderDisconnectVisibility()
+                                ui.renderObsSlots(ui.currentDevices)
+                            }
+                        }
+                    }
+                } else {
+                    val retained = MicOnlyService.peekRetainedSession()
+                    if (retained != null) {
+                        val effectiveSlot = slotLabel.ifBlank {
+                            retained.reservationState.confirmedReservation?.slotLabel.orEmpty()
+                        }
+                        retained.reservationState.confirm(sourceInstanceId, effectiveSlot, bitrateMbps).also { ok ->
+                            if (ok) {
+                                retained.activeTargetName = effectiveSlot.ifBlank { "OBS" }
+                                MicOnlyService.updateNotification(appContext, retained.activeTargetName)
+                            }
+                        }
+                    } else false
+                }
+            },
+            onRelease = { sourceInstanceId ->
+                val ui = activeUiInstance
+                if (ui != null) {
+                    ui.releaseForSource(sourceInstanceId)
+                } else {
+                    val retained = MicOnlyService.peekRetainedSession()
+                    if (retained != null) {
+                        val released = retained.reservationState.confirmedSourceInstanceId == sourceInstanceId
+                        if (released) {
+                            retained.reservationState.clear()
+                            retained.activeTargetName = null
+                            MicOnlyService.updateNotification(appContext, null)
+                        }
+                        released || retained.reservationState.confirmedSourceInstanceId == null
+                    } else true
+                }
+            },
+            onIdentify = { label, subtitle ->
+                activeUiInstance?.let { ui -> ui.runOnUiThread { ui.showIdentifyOverlay(label, subtitle) } }
+            },
+            micOnlyProvider = {
+                activeUiInstance?.micOnlyMode ?: (MicOnlyService.peekRetainedSession() != null)
+            },
+            onSetMicOnly = { enabled ->
+                val ui = activeUiInstance
+                if (ui != null) {
+                    ui.handleRemoteMicOnlySwitch(enabled)
+                } else if (MicOnlyService.peekRetainedSession() != null) {
+                    if (enabled) {
+                        MicOnlySwitchResult(applied = true, micOnly = true)
+                    } else {
+                        MicOnlySwitchResult(
+                            applied = false,
+                            micOnly = true,
+                            error = "Reopen OpenStream on phone to restore camera",
+                            requiresForeground = true,
+                        )
+                    }
+                } else {
+                    MicOnlySwitchResult(
+                        applied = false,
+                        micOnly = false,
+                        error = "Reopen OpenStream on phone to change stream profile",
+                        requiresForeground = true,
+                    )
+                }
+            },
+            onError = { message ->
+                activeUiInstance?.let { ui -> ui.runOnUiThread { ui.statusDetail.text = message } }
+            },
+        )
+    }
+
+    private fun commitPendingHighRoute() {
+        var cancelPendingAccept = false
+        synchronized(this) {
+            if (reservedBy != null && streamConfig.requiresUsb) {
+                pendingHighRoute?.let { route ->
+                    val routeChanged = highRoute != route
+                    streamClient.requiredLocalAddress = route.localAddress
+                    streamClient.requiredInterfaceName = route.interfaceName
+                    streamClient.requiredPeerAddress = route.targetAddress
+                    highRoute = route
+                    cancelPendingAccept = routeChanged && !phoneConnected && phoneServerRunning
+                }
+            }
+            pendingHighRoute = null
+        }
+        if (cancelPendingAccept) {
+            streamClient.disconnect()
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         activityStarted = true
@@ -348,7 +510,14 @@ class MainActivity : Activity() {
         if (!activityStarted || !lifecycleStartGate.canStart()) return
         if (blockedByIrlLive()) return
         phoneAdvertiser.start()
+        obsDiscoveryClient.start()
         controlServer.start()
+        if (micOnlyMode && !MicOnlyService.isRunning) {
+            val result = MicOnlyService.startAndConfirm(this, activeTargetName)
+            if (!result.started) {
+                rollbackMicOnlyPromotionFailure(result.error ?: "Could not start background mic service")
+            }
+        }
         startPreviewIfAllowed()
         startPhoneServerIfAllowed()
     }
@@ -488,8 +657,14 @@ class MainActivity : Activity() {
         showPreviewControls()
         activityStarted = false
         mainHandler.removeCallbacks(irlLiveRecheck)
-        if (screenCaptureActive || screenConsentPending || micOnlyMode) {
-            if (micOnlyMode) MicOnlyService.startOrUpdate(this, activeTargetName)
+        if (screenCaptureActive || screenConsentPending) {
+            super.onStop()
+            return
+        }
+        if (micOnlyMode && !isFinishing) {
+            // Never promote a foreground service from onStop(): Android 12+/14+ restricts
+            // background FGS starts. Only refresh the already-promoted notification.
+            MicOnlyService.updateNotification(this, activeTargetName)
             super.onStop()
             return
         }
@@ -504,6 +679,7 @@ class MainActivity : Activity() {
             try {
                 runCatching { camera.stop() }
                 runCatching { stopPhoneServer(clearReservation = false, updateStatus = false) }
+                runCatching { obsDiscoveryClient.stop() }
                 runCatching { phoneAdvertiser.stop() }
                 runCatching { controlServer.stop() }
             } finally {
@@ -516,17 +692,77 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (activeUiInstance === this) activeUiInstance = null
         MicOnlyService.onDisconnectRequested = null
-        MicOnlyService.stop(this)
+        MicOnlyService.onPromotionFailed = null
         statusDotAnimator?.cancel()
         statusDotAnimator = null
+        liveDotAnimator?.cancel()
+        liveDotAnimator = null
         screenCapture.stop()
-        if (screenCaptureActive) stopStream(updateStatus = false)
         adaptationWorker.shutdownNow()
-        clearReservation()
         identifyHideRunnable?.let(mainHandler::removeCallbacks)
         identifyHideRunnable = null
         mainHandler.removeCallbacksAndMessages(null)
+        runCatching { obsDiscoveryClient.stop() }
+
+        if (micOnlyMode && MicOnlyService.isRunning && !isFinishing) {
+            // Retain the live Mic-Only session inside MicOnlyService so audio streaming
+            // and the notification Disconnect button survive Developer Options ->
+            // "Don't keep activities" and configuration changes with zero Activity leak.
+            runCatching { camera.stop() }
+            runCatching { encoder.stop() }
+            val capturedClient = streamClient
+            val capturedAudio = audioEncoder
+            val capturedAdvertiser = phoneAdvertiser
+            val capturedControl = controlServer
+            val capturedReservation = reservationState
+            val retained = MicOnlyService.RetainedSession(
+                streamConfig = streamConfig,
+                currentPort = currentPort,
+                streamClient = capturedClient,
+                audioEncoder = capturedAudio,
+                phoneAdvertiser = capturedAdvertiser,
+                controlServer = capturedControl,
+                reservationState = capturedReservation,
+                listenerThread = listenerThread,
+                listenerGeneration = listenerGeneration,
+                phoneServerRunning = phoneServerRunning,
+                phoneConnected = phoneConnected,
+                activeTargetName = activeTargetName,
+                selectedObsHost = selectedObsHost,
+                activeStreamBitrate = activeStreamBitrate,
+                teardownSession = {
+                    runCatching { capturedClient.disconnect() }
+                    runCatching { capturedAudio.stop() }
+                    runCatching { capturedAdvertiser.stop() }
+                    runCatching { capturedControl.stop() }
+                    capturedReservation.clear()
+                },
+            )
+            MicOnlyService.storeRetainedSession(retained)
+            super.onDestroy()
+            return
+        }
+
+        MicOnlyService.stop(this)
+        if (screenCaptureActive || micOnlyMode || phoneServerRunning || activeTargetName != null) {
+            stopStream(updateStatus = false)
+            stopPhoneServer(clearReservation = true, updateStatus = false)
+        }
+        val capturedCamera = camera
+        val capturedEncoder = encoder
+        val capturedAudio = audioEncoder
+        val capturedAdvertiser = phoneAdvertiser
+        val capturedControl = controlServer
+        Thread({
+            runCatching { capturedCamera.stop() }
+            runCatching { capturedEncoder.stop() }
+            runCatching { capturedAudio.stop() }
+            runCatching { capturedAdvertiser.stop() }
+            runCatching { capturedControl.stop() }
+        }, "shinActivityDestroy").apply { isDaemon = true; start() }
+        clearReservation()
         super.onDestroy()
     }
 
@@ -695,6 +931,8 @@ class MainActivity : Activity() {
         statusText = findViewById(R.id.statusText)
         connectedBanner = findViewById(R.id.connectedBanner)
         statusDetail = findViewById(R.id.statusDetail)
+        obsSlotScroll = findViewById(R.id.obsSlotScroll)
+        obsSlotList = findViewById(R.id.obsSlotList)
         qualityChip = findViewById(R.id.qualityChip)
         lensTrayScroll = findViewById(R.id.lensTrayScroll)
         lensSelectorRow = findViewById(R.id.lensSelectorRow)
@@ -846,8 +1084,11 @@ class MainActivity : Activity() {
             scheduleLiveAutoHideIfEligible()
         }
         btnStop.setOnClickListener {
+            if (micOnlyMode) {
+                setMicOnlyMode(false, fromObs = false)
+            }
             stopPhoneServer(clearReservation = true)
-            if (!micOnlyMode) startPreviewIfAllowed()
+            startPreviewIfAllowed()
             pendingListenerStart = true
         }
 
@@ -1100,6 +1341,151 @@ class MainActivity : Activity() {
 
     // ─────────────────────────── Mic-Only Mode (Background Service + OBS Control) ───────────────────────────
 
+    private fun <T> runOnUiThreadSync(timeoutMs: Long = 2_500L, block: () -> T): T? {
+        if (Looper.myLooper() == Looper.getMainLooper()) return block()
+        val latch = CountDownLatch(1)
+        val box = AtomicReference<T?>()
+        mainHandler.post {
+            try {
+                box.set(block())
+            } finally {
+                latch.countDown()
+            }
+        }
+        return if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) box.get() else null
+    }
+
+    private data class MicOnlyPrecheck(
+        val readyToPromote: Boolean,
+        val immediateResult: MicOnlySwitchResult? = null,
+    )
+
+    /**
+     * Synchronously validates, promotes/stops MicOnlyService, and commits an OBS-initiated
+     * /mic-only switch so HTTP 200 is returned only after the profile actually applied.
+     */
+    private fun handleRemoteMicOnlySwitch(enabled: Boolean): MicOnlySwitchResult {
+        if (enabled) {
+            val precheck = runOnUiThreadSync(timeoutMs = 600L) {
+                when {
+                    micOnlyMode && MicOnlyService.isRunning ->
+                        MicOnlyPrecheck(
+                            readyToPromote = false,
+                            immediateResult = MicOnlySwitchResult(applied = true, micOnly = true),
+                        )
+                    screenCaptureActive || screenConsentPending ->
+                        MicOnlyPrecheck(
+                            readyToPromote = false,
+                            immediateResult = MicOnlySwitchResult(
+                                applied = false,
+                                micOnly = false,
+                                error = "Stop screen sharing on phone before switching to Audio Only",
+                            ),
+                        )
+                    checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ->
+                        MicOnlyPrecheck(
+                            readyToPromote = false,
+                            immediateResult = MicOnlySwitchResult(
+                                applied = false,
+                                micOnly = false,
+                                error = "Grant microphone permission on phone for Audio Only",
+                            ),
+                        )
+                    !activityStarted && !MicOnlyService.isRunning ->
+                        MicOnlyPrecheck(
+                            readyToPromote = false,
+                            immediateResult = MicOnlySwitchResult(
+                                applied = false,
+                                micOnly = false,
+                                error = "Reopen OpenStream on phone to start Audio Only",
+                                requiresForeground = true,
+                            ),
+                        )
+                    else -> MicOnlyPrecheck(readyToPromote = true)
+                }
+            } ?: return MicOnlySwitchResult(
+                applied = false,
+                micOnly = micOnlyMode,
+                error = "Phone UI did not respond in time",
+            )
+            if (!precheck.readyToPromote) {
+                return precheck.immediateResult ?: MicOnlySwitchResult(
+                    applied = false,
+                    micOnly = micOnlyMode,
+                    error = "Could not switch to Audio Only",
+                )
+            }
+
+            // Confirm foreground-service promotion off the UI thread within OBS's 3.5s
+            // /mic-only receive timeout so OBS and phone never diverge on timeout.
+            val startResult = MicOnlyService.startAndConfirm(
+                applicationContext,
+                activeTargetName,
+                timeoutMs = 1_200L,
+            )
+            if (!startResult.started) {
+                MicOnlyService.stop(applicationContext)
+                return MicOnlySwitchResult(
+                    applied = false,
+                    micOnly = false,
+                    error = startResult.error ?: "Could not start background microphone service",
+                    requiresForeground = !activityStarted,
+                )
+            }
+
+            return runOnUiThreadSync(timeoutMs = 600L) {
+                if (screenCaptureActive || screenConsentPending || reservedBy == null) {
+                    MicOnlyService.stop(this)
+                    MicOnlySwitchResult(
+                        applied = false,
+                        micOnly = false,
+                        error = if (reservedBy == null) {
+                            "OBS reservation expired before Audio Only started"
+                        } else {
+                            "Stop screen sharing on phone before switching to Audio Only"
+                        },
+                    )
+                } else {
+                    commitMicOnlyMode(enabled = true, fromObs = true)
+                    MicOnlySwitchResult(applied = true, micOnly = true)
+                }
+            } ?: run {
+                MicOnlyService.stop(applicationContext)
+                MicOnlySwitchResult(
+                    applied = false,
+                    micOnly = micOnlyMode,
+                    error = "Phone UI did not confirm Audio Only switch",
+                )
+            }
+        } else {
+            return runOnUiThreadSync(timeoutMs = 600L) {
+                when {
+                    !micOnlyMode -> MicOnlySwitchResult(applied = true, micOnly = false)
+                    !activityStarted -> MicOnlySwitchResult(
+                        applied = false,
+                        micOnly = true,
+                        error = "Reopen OpenStream on phone to restore camera",
+                        requiresForeground = true,
+                    )
+                    checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED ->
+                        MicOnlySwitchResult(
+                            applied = false,
+                            micOnly = true,
+                            error = "Grant camera permission on phone to restore video",
+                        )
+                    else -> {
+                        commitMicOnlyMode(enabled = false, fromObs = true)
+                        MicOnlySwitchResult(applied = true, micOnly = false)
+                    }
+                }
+            } ?: MicOnlySwitchResult(
+                applied = false,
+                micOnly = micOnlyMode,
+                error = "Phone UI did not respond in time",
+            )
+        }
+    }
+
     private fun setMicOnlyMode(enabled: Boolean, fromObs: Boolean) {
         if (enabled == micOnlyMode) return
         if (enabled && (screenCaptureActive || screenConsentPending)) {
@@ -1109,6 +1495,13 @@ class MainActivity : Activity() {
         if (enabled && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 100)
             showHudToast("Grant microphone permission for Mic-Only mode", isWarn = true)
+            getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE).edit()
+                .putBoolean(SettingsActivity.KEY_MIC_ONLY_MODE, false)
+                .apply()
+            return
+        }
+        if (enabled && !activityStarted && !MicOnlyService.isRunning) {
+            showHudToast("Reopen OpenStream to start Mic-Only mode", isWarn = true)
             return
         }
         if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -1116,10 +1509,53 @@ class MainActivity : Activity() {
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
         }
+        if (enabled) {
+            // Confirm foreground-service promotion off the UI thread BEFORE tearing down
+            // camera/video transport so a rejected start never interrupts an active stream.
+            val appCtx = applicationContext
+            val targetSnapshot = activeTargetName
+            Thread({
+                val startResult = MicOnlyService.startAndConfirm(appCtx, targetSnapshot)
+                mainHandler.post {
+                    if (isDestroyed || isFinishing) {
+                        if (startResult.started && !micOnlyMode) MicOnlyService.stop(appCtx)
+                        return@post
+                    }
+                    if (!startResult.started) {
+                        getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE).edit()
+                            .putBoolean(SettingsActivity.KEY_MIC_ONLY_MODE, false)
+                            .apply()
+                        showHudToast(
+                            startResult.error ?: "Could not start background mic service",
+                            isWarn = true,
+                        )
+                        return@post
+                    }
+                    if (screenCaptureActive || screenConsentPending || !activityStarted) {
+                        MicOnlyService.stop(appCtx)
+                        getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE).edit()
+                            .putBoolean(SettingsActivity.KEY_MIC_ONLY_MODE, false)
+                            .apply()
+                        return@post
+                    }
+                    if (!micOnlyMode) {
+                        commitMicOnlyMode(enabled = true, fromObs = fromObs)
+                    }
+                }
+            }, "shinMicOnlyPromote").apply { isDaemon = true; start() }
+            return
+        }
+        commitMicOnlyMode(false, fromObs)
+    }
+
+    private fun commitMicOnlyMode(enabled: Boolean, fromObs: Boolean) {
+        val wasConnected = phoneConnected
         micOnlyMode = enabled
+        audioSilencedBySystem = false
         getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE).edit()
             .putBoolean(SettingsActivity.KEY_MIC_ONLY_MODE, enabled)
             .apply()
+        streamClient.setAudioOnly(enabled)
         if (enabled) {
             closeProBar()
             if (torchOn) {
@@ -1128,21 +1564,20 @@ class MainActivity : Activity() {
             }
             camera.stop()
             encoder.stop()
-            MicOnlyService.startOrUpdate(this, activeTargetName)
+            MicOnlyService.updateNotification(this, activeTargetName)
             micOnlyOverlay.alpha = 0f
             micOnlyOverlay.visibility = View.VISIBLE
             micOnlyOverlay.animate().alpha(1f).setDuration(220L).start()
-            micOnlySubtitle.text = if (isLiveSessionActive()) {
-                "Camera off · streaming microphone to ${activeTargetName ?: "OBS"}"
-            } else {
-                "Camera off · mic active in background for OBS"
-            }
-            if (isLiveSessionActive()) {
-                Thread({
-                    synchronized(callerLifecycleLock) {
-                        runCatching { audioEncoder.start() }
-                    }
-                }, "shinMicOnlyStart").apply { isDaemon = true; start() }
+            updateMicOnlySubtitle()
+            if (wasConnected) {
+                // Renegotiate the SRT program so OBS receives a clean audio-only MPEG-TS PMT
+                // with PCR on the audio PID while preserving the active reservation.
+                firstMediaFrameSent = false
+                phoneConnected = false
+                Thread({ runCatching { streamClient.disconnect() } }, "shinMicOnlyRenegotiate")
+                    .apply { isDaemon = true; start() }
+            } else if (!phoneServerRunning) {
+                startPhoneServerIfAllowed()
             }
             showHudToast(if (fromObs) "OBS switched to Mic-Only mode" else "Mic-Only enabled · runs in background")
         } else {
@@ -1150,21 +1585,70 @@ class MainActivity : Activity() {
             micOnlyOverlay.animate().alpha(0f).setDuration(180L)
                 .withEndAction { if (!micOnlyMode) micOnlyOverlay.visibility = View.GONE }.start()
             startPreviewIfAllowed()
-            if (isLiveSessionActive()) {
-                Thread({
-                    synchronized(callerLifecycleLock) {
-                        runCatching {
-                            adaptiveSession = -1L
-                            encoder.start()
-                            camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
-                        }
-                    }
-                }, "shinMicOnlyResumeVideo").apply { isDaemon = true; start() }
+            if (wasConnected) {
+                // Renegotiate SRT so OBS probes the restored Video + Audio program cleanly.
+                firstMediaFrameSent = false
+                phoneConnected = false
+                Thread({ runCatching { streamClient.disconnect() } }, "shinVideoRenegotiate")
+                    .apply { isDaemon = true; start() }
+            } else if (!phoneServerRunning) {
+                startPhoneServerIfAllowed()
             }
             showHudToast(if (fromObs) "OBS restored camera video" else "Camera restored")
         }
         renderMicOnlyUi()
         renderQualityChip()
+        renderDisconnectVisibility()
+    }
+
+    private fun rollbackMicOnlyPromotionFailure(reason: String) {
+        if (!micOnlyMode) return
+        micOnlyMode = false
+        getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE).edit()
+            .putBoolean(SettingsActivity.KEY_MIC_ONLY_MODE, false)
+            .apply()
+        streamClient.setAudioOnly(false)
+        micOnlyOverlay.visibility = View.GONE
+        renderMicOnlyUi()
+        renderQualityChip()
+        renderDisconnectVisibility()
+        startPreviewIfAllowed()
+        showHudToast(reason, isWarn = true)
+    }
+
+    private fun disconnectFromMicOnlyNotification() {
+        if (micOnlyMode) {
+            micOnlyMode = false
+            getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE).edit()
+                .putBoolean(SettingsActivity.KEY_MIC_ONLY_MODE, false)
+                .apply()
+            streamClient.setAudioOnly(false)
+            micOnlyOverlay.visibility = View.GONE
+            renderMicOnlyUi()
+            renderQualityChip()
+        }
+        MicOnlyService.stop(this)
+        stopPhoneServer(clearReservation = true)
+        if (activityStarted) {
+            startPreviewIfAllowed()
+            pendingListenerStart = true
+        }
+    }
+
+    private fun updateMicOnlySubtitle() {
+        if (!::micOnlySubtitle.isInitialized) return
+        val notificationsBlocked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        micOnlySubtitle.text = when {
+            audioSilencedBySystem ->
+                "Microphone silenced by Android privacy switch or another app"
+            notificationsBlocked ->
+                "Notifications blocked · use Disconnect below or allow notifications"
+            isLiveSessionActive() ->
+                "Camera off · streaming microphone to ${activeTargetName ?: "OBS"}"
+            else ->
+                "Camera off · mic active in background for OBS"
+        }
     }
 
     private fun renderMicOnlyUi() {
@@ -1276,26 +1760,73 @@ class MainActivity : Activity() {
         context = applicationContext,
         config = streamConfig,
         port = currentPort,
-        busyProvider = { isPhoneBusy() },
-        reservedByProvider = { advertisedReservationId },
-        selectedObsHostProvider = { selectedObsHost },
-        controlReadyProvider = { controlServer.isListening },
-    )
-
-    private fun createAudioEncoder(): MediaCodecAudioEncoder = MediaCodecAudioEncoder(
-        context = applicationContext,
-        sampleRate = streamConfig.audioSampleRate,
-        channelCount = streamConfig.audioChannelCount,
-        bitrate = streamConfig.audioBitrate,
-        onEncodedAccessUnit = { accessUnit ->
-            val result = encodedMediaSink.sendAudioAccessUnit(accessUnit)
-            if (result.recoveryRequired &&
-                streamClient.isCurrentSessionGeneration(result.sessionGeneration)
-            ) {
-                handleMediaTransportFailure(result.sessionGeneration)
-            }
+        busyProvider = {
+            activeUiInstance?.isPhoneBusy()
+                ?: MicOnlyService.peekRetainedSession()?.let { it.reservationState.isBusy(it.phoneConnected) }
+                ?: false
+        },
+        reservedByProvider = {
+            activeUiInstance?.advertisedReservationId
+                ?: MicOnlyService.peekRetainedSession()?.reservationState?.advertisedSourceInstanceId
+        },
+        selectedObsHostProvider = {
+            activeUiInstance?.selectedObsHost
+                ?: MicOnlyService.peekRetainedSession()?.selectedObsHost
+        },
+        controlReadyProvider = {
+            activeUiInstance?.controlServer?.isListening
+                ?: MicOnlyService.peekRetainedSession()?.controlServer?.isListening
+                ?: false
         },
     )
+
+    private fun createAudioEncoder(): MediaCodecAudioEncoder {
+        val capturedClient = streamClient
+        return MediaCodecAudioEncoder(
+            context = applicationContext,
+            sampleRate = streamConfig.audioSampleRate,
+            channelCount = streamConfig.audioChannelCount,
+            bitrate = streamConfig.audioBitrate,
+            onSilenceStateChanged = { silenced ->
+                activeUiInstance?.let { ui ->
+                    ui.audioSilencedBySystem = silenced
+                    ui.mainHandler.post {
+                        ui.updateMicOnlySubtitle()
+                        if (silenced && ui.isLiveSessionActive()) {
+                            ui.statusDetail.text = "Microphone silenced by Android privacy switch or another app"
+                        }
+                    }
+                }
+            },
+            onEncodedAccessUnit = { accessUnit ->
+                val result = capturedClient.sendAudioAccessUnit(accessUnit)
+                if (result.sent && (accessUnit.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                    activeUiInstance?.let { ui ->
+                        if (ui.micOnlyMode && !ui.firstMediaFrameSent && ui.phoneConnected) {
+                            ui.firstMediaFrameSent = true
+                            ui.mainHandler.post {
+                                if (ui.phoneConnected && ui.micOnlyMode) {
+                                    ui.showLiveState(ui.activeTargetName ?: "OBS")
+                                    ui.mainHandler.removeCallbacks(ui.statsTicker)
+                                    ui.mainHandler.post(ui.statsTicker)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (result.recoveryRequired &&
+                    capturedClient.isCurrentSessionGeneration(result.sessionGeneration)
+                ) {
+                    val ui = activeUiInstance
+                    if (ui != null) {
+                        ui.handleMediaTransportFailure(result.sessionGeneration)
+                    } else {
+                        MicOnlyService.peekRetainedSession()?.phoneConnected = false
+                    }
+                }
+            },
+        )
+    }
 
     private fun createCameraController(): Camera2Controller = Camera2Controller(
         context = applicationContext,
@@ -1306,7 +1837,13 @@ class MainActivity : Activity() {
         onStreamingStarted = {
             mainHandler.post {
                 if (phoneConnected && phoneServerRunning) {
-                    showLiveState(activeTargetName ?: "OBS")
+                    if (firstMediaFrameSent) {
+                        showLiveState(activeTargetName ?: "OBS")
+                    } else {
+                        statusText.text = "Waiting for frames…"
+                        statusText.setTextColor(getColor(R.color.os_text_primary))
+                        setStatusDotColor(R.color.os_warning)
+                    }
                     mainHandler.removeCallbacks(statsTicker)
                     mainHandler.post(statsTicker)
                 }
@@ -1373,6 +1910,16 @@ class MainActivity : Activity() {
             keyframeIntervalSeconds = streamConfig.keyframeIntervalSeconds,
             onEncodedAccessUnit = { accessUnit ->
                 val result = encodedMediaSink.sendVideoAccessUnit(accessUnit)
+                if (result.sent && (accessUnit.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && !firstMediaFrameSent) {
+                    firstMediaFrameSent = true
+                    mainHandler.post {
+                        if (phoneConnected && !micOnlyMode) {
+                            showLiveState(activeTargetName ?: "OBS")
+                            mainHandler.removeCallbacks(statsTicker)
+                            mainHandler.post(statsTicker)
+                        }
+                    }
+                }
                 if (result.recoveryRequired &&
                     streamClient.isCurrentSessionGeneration(result.sessionGeneration)
                 ) {
@@ -1877,7 +2424,97 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun updateObsGuideVisibility() = Unit
+    private fun renderObsSlots(devices: List<DiscoveredObsDevice>) {
+        if (!::obsSlotList.isInitialized) return
+        val renderKeys = devices.map { device ->
+            "${device.sourceInstanceId}|${device.displayLabel}|${device.isUsb}|${device.bitrateMbps}|${slotAvailabilityLabel(device, advertisedReservationId == device.sourceInstanceId)}"
+        }
+        val shouldHide = devices.isEmpty() || phoneConnected
+        obsSlotScroll.visibility = if (shouldHide) View.GONE else View.VISIBLE
+        if (renderKeys == lastObsSlotRenderKeys) return
+        lastObsSlotRenderKeys = renderKeys
+        obsSlotList.removeAllViews()
+        if (devices.isEmpty()) return
+
+        val density = resources.displayMetrics.density
+        val hPad = (12f * density).toInt()
+        val vPad = (6f * density).toInt()
+        val gap = (6f * density).toInt()
+        devices.forEachIndexed { index, device ->
+            val isReservedForThisPhone = advertisedReservationId == device.sourceInstanceId
+            val enabled = !device.busy || isReservedForThisPhone
+            val pill = TextView(this).apply {
+                val transportBadge = if (device.isUsb) " · USB" else ""
+                text = "${device.displayLabel}$transportBadge · ${slotAvailabilityLabel(device, isReservedForThisPhone)}"
+                textSize = 11f
+                typeface = runCatching { resources.getFont(R.font.geist_mono) }.getOrDefault(Typeface.MONOSPACE)
+                gravity = Gravity.CENTER
+                setPadding(hPad, vPad, hPad, vPad)
+                setBackgroundResource(if (isReservedForThisPhone) R.drawable.bg_hud_pill_active else R.drawable.bg_hud_pill)
+                setTextColor(
+                    if (isReservedForThisPhone) getColor(R.color.os_accent_on)
+                    else if (enabled) getColor(R.color.os_text_primary)
+                    else getColor(R.color.os_text_tertiary),
+                )
+                alpha = if (enabled) 1f else 0.55f
+                isClickable = true
+                isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    if (index < devices.lastIndex) marginEnd = gap
+                }
+                attachPressSpring(this)
+                setOnClickListener { reserveForSlot(device) }
+            }
+            obsSlotList.addView(pill)
+        }
+    }
+
+    private fun reserveForSlot(device: DiscoveredObsDevice) {
+        if (device.busy && advertisedReservationId != device.sourceInstanceId) {
+            statusDetail.text = "${device.displayLabel} is in use. Choose another source or free it in OBS."
+            return
+        }
+        if (reservedBy == device.sourceInstanceId) {
+            if (!phoneConnected) {
+                statusDetail.text = "OBS accepted ${device.displayLabel}. Waiting for video to start."
+            }
+            return
+        }
+        if (phoneConnected && reservedBy != device.sourceInstanceId) {
+            stopStream(updateStatus = false)
+        }
+        if (selectForSource(device.sourceInstanceId, device.displayLabel, device.bitrateMbps, device.host)) {
+            obsStartupError = null
+            statusText.text = "Selected ${device.displayLabel}"
+            statusDetail.text = "Waiting for OBS acknowledgement"
+            renderDisconnectVisibility()
+            renderObsSlots(currentDevices)
+        } else {
+            statusDetail.text = "Disconnect from the current OBS source before switching to ${device.displayLabel}."
+        }
+    }
+
+    private fun slotAvailabilityLabel(
+        device: DiscoveredObsDevice,
+        reservedForThisPhone: Boolean,
+    ): String {
+        return when {
+            reservedForThisPhone && phoneConnected -> "Live"
+            reservedForThisPhone && reservedBy == device.sourceInstanceId -> "Waiting for video"
+            reservedForThisPhone -> "Connecting"
+            device.busy -> "Busy"
+            else -> "Available"
+        }
+    }
+
+    private fun updateObsGuideVisibility() {
+        if (::obsSlotScroll.isInitialized) {
+            obsSlotScroll.visibility = if (currentDevices.isEmpty() || phoneConnected) View.GONE else View.VISIBLE
+        }
+    }
 
     private fun handlePairingIntent(intent: Intent?) {
         val uri: Uri = intent?.data ?: return
@@ -1926,13 +2563,15 @@ class MainActivity : Activity() {
                     width = streamConfig.width,
                     height = streamConfig.height,
                     fps = streamConfig.fps,
+                    audioOnly = micOnlyMode,
                 )
                 connected = true
                 synchronized(callerLifecycleLock) {
                     check(callerGeneration == generation) { "SRT caller connection was cancelled" }
                     adaptiveSession = -1L
+                    firstMediaFrameSent = false
                     if (micOnlyMode) {
-                        startAudioIfAllowed()
+                        startAudioIfAllowed(requiredForMicOnly = true)
                     } else {
                         encoder.start()
                         startAudioIfAllowed()
@@ -1944,7 +2583,8 @@ class MainActivity : Activity() {
                     activeTargetName = target.name
                     mainHandler.removeCallbacks(statsTicker)
                     mainHandler.post(statsTicker)
-                    showLiveState(target.name)
+                    statusText.text = if (micOnlyMode) "Waiting for audio…" else "Waiting for frames…"
+                    setStatusDotColor(R.color.os_warning)
                 }
             } catch (error: Throwable) {
                 Log.e("shin", "Could not start OBS stream", error)
@@ -2021,19 +2661,26 @@ class MainActivity : Activity() {
         return true
     }
 
-    private fun startAudioIfAllowed() {
-        val micEnabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+    private fun startAudioIfAllowed(requiredForMicOnly: Boolean = false) {
+        val micEnabled = requiredForMicOnly || getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
             .getBoolean(SettingsActivity.KEY_MICROPHONE_ENABLED, true)
         if (!micEnabled) {
             Log.i("shin", "Microphone disabled in settings; streaming video without audio")
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            if (requiredForMicOnly) {
+                throw IllegalStateException("Microphone permission not granted")
+            }
             Log.i("shin", "Microphone permission not granted; streaming video without audio")
             return
         }
-        runCatching { audioEncoder.start() }.onFailure { e ->
-            Log.w("shin", "Audio encoder start failed; continuing video-only", e)
+        if (requiredForMicOnly) {
+            audioEncoder.start()
+        } else {
+            runCatching { audioEncoder.start() }.onFailure { e ->
+                Log.w("shin", "Audio encoder start failed; continuing video-only", e)
+            }
         }
     }
 
@@ -2046,8 +2693,12 @@ class MainActivity : Activity() {
             Log.w("shin", "Previous SRT listener is still stopping; not starting another")
             return
         }
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
-        if (!cameraPreview.holder.surface.isValid) return
+        if (micOnlyMode) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        } else {
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+            if (!cameraPreview.holder.surface.isValid) return
+        }
 
         pendingListenerStart = false
         val generation = listenerGeneration + 1
@@ -2055,6 +2706,7 @@ class MainActivity : Activity() {
         phoneServerRunning = true
         obsStartupError = null
         phoneConnected = false
+        firstMediaFrameSent = false
         activeTargetName = null
         statusText.text = getString(R.string.status_ready)
         statusText.setTextColor(getColor(R.color.os_text_primary))
@@ -2063,82 +2715,120 @@ class MainActivity : Activity() {
         updateObsGuideVisibility()
         renderDisconnectVisibility()
 
+        val appCtx = applicationContext
+        val capturedClient = streamClient
+        val capturedAudio = audioEncoder
+        val capturedPort = currentPort
+        val capturedConfig = streamConfig
+
         val thread = Thread({
             try {
-                while (isListenerActive(generation)) {
-                    if (streamConfig.requiresUsb && highRoute == null) {
-                        runOnUiThread {
-                            if (isListenerActive(generation)) statusDetail.text = highModeError
-                                ?: "Waiting for compatible OBS reservation over verified USB"
+                while (isListenerActiveOrRetained(generation)) {
+                    val uiForLoop = activeUiInstance
+                    val loopMicOnly = uiForLoop?.micOnlyMode ?: true
+                    val loopConfig = uiForLoop?.streamConfig ?: capturedConfig
+                    val loopPort = uiForLoop?.currentPort ?: capturedPort
+                    if (!loopMicOnly && loopConfig.requiresUsb && (uiForLoop?.highRoute == null)) {
+                        uiForLoop?.runOnUiThread {
+                            if (uiForLoop.isListenerActive(generation)) {
+                                uiForLoop.statusDetail.text = uiForLoop.highModeError
+                                    ?: "Waiting for compatible OBS reservation over verified USB"
+                            }
                         }
                         Thread.sleep(LISTENER_POLL_MS)
                         continue
                     }
                     var attemptRoute: UsbStreamRoute.Verified? = null
-                    if (streamConfig.requiresUsb) {
-                        val route = synchronized(this) { highRoute } ?: continue
-                        if (!UsbStreamRoute(this).isCurrent(route, currentPort)) {
-                            invalidateHighRoute("USB route changed. Reserve again over USB.")
+                    if (!loopMicOnly && loopConfig.requiresUsb && uiForLoop != null) {
+                        val route = synchronized(uiForLoop) { uiForLoop.highRoute } ?: continue
+                        if (!UsbStreamRoute(appCtx).isCurrent(route, loopPort)) {
+                            uiForLoop.invalidateHighRoute("USB route changed. Reserve again over USB.")
                             continue
                         }
                         attemptRoute = route
-                        streamClient.requiredLocalAddress = route.localAddress
-                        streamClient.requiredInterfaceName = route.interfaceName
-                        streamClient.requiredPeerAddress = route.targetAddress
+                        capturedClient.requiredLocalAddress = route.localAddress
+                        capturedClient.requiredInterfaceName = route.interfaceName
+                        capturedClient.requiredPeerAddress = route.targetAddress
                     }
-                    val listenUrl = "srt://0.0.0.0:${currentPort}?mode=listener&latency=${streamConfig.latencyMs}"
+                    val listenUrl = "srt://0.0.0.0:${loopPort}?mode=listener&latency=${loopConfig.latencyMs}"
                     val listenResult = runCatching {
-                        streamClient.listen(
+                        capturedClient.listen(
                             url = listenUrl,
-                            codecMime = encoder.codecName,
-                            width = streamConfig.width,
-                            height = streamConfig.height,
-                            fps = streamConfig.fps,
+                            codecMime = uiForLoop?.encoder?.codecName ?: "video/avc",
+                            width = loopConfig.width,
+                            height = loopConfig.height,
+                            fps = loopConfig.fps,
+                            audioOnly = loopMicOnly,
                         )
-                        if (!isListenerActive(generation)) {
-                            streamClient.disconnect()
+                        if (!isListenerActiveOrRetained(generation)) {
+                            capturedClient.disconnect()
                             return@runCatching
                         }
-                        if (streamConfig.requiresUsb) {
-                            val currentRoute = synchronized(this) { highRoute }
-                            check(reservedBy != null && attemptRoute != null &&
+                        val uiNow = activeUiInstance
+                        val currentMicOnly = uiNow?.micOnlyMode ?: true
+                        if (!currentMicOnly && loopConfig.requiresUsb && uiNow != null) {
+                            val currentRoute = synchronized(uiNow) { uiNow.highRoute }
+                            check(uiNow.reservedBy != null && attemptRoute != null &&
                                 currentRoute == attemptRoute &&
-                                UsbStreamRoute(this).isCurrent(attemptRoute, currentPort)) {
+                                UsbStreamRoute(appCtx).isCurrent(attemptRoute, loopPort)) {
                                 "USB reservation or route expired while awaiting OBS"
                             }
                         }
-                        phoneConnected = true
-                        cancelReservationRelease()
-                        val liveTargetName = reservedSlotLabel ?: "OBS"
-                        activeTargetName = liveTargetName
-                        runOnUiThread {
-                            if (!isListenerActive(generation)) return@runOnUiThread
-                            statusText.text = "Starting camera…"
-                            statusDetail.text = "Configuring ${streamConfig.width} × ${streamConfig.height} ${streamConfig.dynamicRange}"
-                        }
-                        synchronized(callerLifecycleLock) {
-                            check(isListenerActive(generation) && phoneConnected) { "Session startup cancelled" }
-                            adaptiveSession = -1L
-                            if (micOnlyMode) {
-                                startAudioIfAllowed()
-                                mainHandler.post {
-                                    if (phoneConnected && phoneServerRunning) {
-                                        showLiveState(liveTargetName)
-                                        mainHandler.removeCallbacks(statsTicker)
-                                        mainHandler.post(statsTicker)
-                                    }
+                        val liveTargetName = uiNow?.reservedSlotLabel
+                            ?: MicOnlyService.peekRetainedSession()?.reservationState?.confirmedReservation?.slotLabel?.takeIf { it.isNotBlank() }
+                            ?: "OBS"
+                        if (uiNow != null) {
+                            uiNow.phoneConnected = true
+                            uiNow.firstMediaFrameSent = false
+                            uiNow.cancelReservationRelease()
+                            uiNow.activeTargetName = liveTargetName
+                            uiNow.runOnUiThread {
+                                if (!uiNow.isListenerActive(generation)) return@runOnUiThread
+                                uiNow.statusText.text = if (currentMicOnly) "Starting microphone…" else "Starting camera…"
+                                uiNow.statusDetail.text = if (currentMicOnly) {
+                                    "Audio-only · connecting microphone to $liveTargetName"
+                                } else {
+                                    "Configuring ${loopConfig.width} × ${loopConfig.height} ${loopConfig.dynamicRange}"
                                 }
-                            } else {
-                                encoder.start()
-                                startAudioIfAllowed()
-                                camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
                             }
+                            synchronized(uiNow.callerLifecycleLock) {
+                                check(uiNow.isListenerActive(generation) && uiNow.phoneConnected) { "Session startup cancelled" }
+                                uiNow.adaptiveSession = -1L
+                                if (currentMicOnly) {
+                                    capturedClient.setAudioOnly(true)
+                                    uiNow.startAudioIfAllowed(requiredForMicOnly = true)
+                                    MicOnlyService.updateNotification(appCtx, liveTargetName)
+                                    uiNow.mainHandler.post {
+                                        if (uiNow.phoneConnected && uiNow.phoneServerRunning) {
+                                            uiNow.statusText.text = "Waiting for audio…"
+                                            uiNow.setStatusDotColor(R.color.os_warning)
+                                            uiNow.mainHandler.removeCallbacks(uiNow.statsTicker)
+                                            uiNow.mainHandler.post(uiNow.statsTicker)
+                                        }
+                                    }
+                                } else {
+                                    capturedClient.setAudioOnly(false)
+                                    uiNow.encoder.start()
+                                    uiNow.startAudioIfAllowed()
+                                    uiNow.camera.startStreaming(uiNow.encoder.inputSurface(), loopConfig.hdr, loopConfig.requiresUsb)
+                                }
+                            }
+                        } else {
+                            val retained = MicOnlyService.peekRetainedSession()
+                            check(retained != null) { "Background session ended" }
+                            retained.phoneConnected = true
+                            retained.activeTargetName = liveTargetName
+                            capturedClient.setAudioOnly(true)
+                            capturedAudio.start()
+                            MicOnlyService.updateNotification(appCtx, liveTargetName)
                         }
-                        while (isListenerActive(generation) && phoneConnected) {
-                            if (streamConfig.requiresUsb) {
-                                val route = highRoute
-                                if (route == null || !UsbStreamRoute(this).isCurrent(route, currentPort)) {
-                                    invalidateHighRoute("USB route lost. High mode stopped; reserve again over USB.")
+
+                        while (isListenerActiveOrRetained(generation) && isPhoneConnectedOrRetained()) {
+                            val uiLoop = activeUiInstance
+                            if (uiLoop != null && !uiLoop.micOnlyMode && uiLoop.streamConfig.requiresUsb) {
+                                val route = uiLoop.highRoute
+                                if (route == null || !UsbStreamRoute(appCtx).isCurrent(route, uiLoop.currentPort)) {
+                                    uiLoop.invalidateHighRoute("USB route lost. High mode stopped; reserve again over USB.")
                                     break
                                 }
                             }
@@ -2147,23 +2837,32 @@ class MainActivity : Activity() {
                     }
 
                     val startupError = listenResult.exceptionOrNull()
-                    if (startupError != null && isListenerActive(generation)) {
+                    val uiAfter = activeUiInstance
+                    if (startupError != null && isListenerActiveOrRetained(generation)) {
                         Log.w("shin", "OBS listener attempt failed", startupError)
-                        val mediaStartupFailed = phoneConnected
-                        if (streamConfig.requiresUsb) {
-                            highRoute = null
-                            highModeError = "Check USB tethering, then select this phone in OBS again. You can also switch to SDR in Settings."
-                        }
-                        runOnUiThread {
-                            if (!isListenerActive(generation)) return@runOnUiThread
-                            statusText.text = if (mediaStartupFailed) "Camera stream couldn’t start" else "Couldn’t start the OBS stream"
-                            val message = highModeError ?: if (mediaStartupFailed) {
-                                "Close other apps using the camera or choose a lower video quality in Settings."
-                            } else {
-                                "Retrying. If this continues, close other OpenStream builds and check the listening port in Settings."
+                        val mediaStartupFailed = isPhoneConnectedOrRetained()
+                        if (uiAfter != null) {
+                            if (uiAfter.streamConfig.requiresUsb) {
+                                uiAfter.highRoute = null
+                                uiAfter.highModeError = "Check USB tethering, then select this phone in OBS again. You can also switch to SDR in Settings."
                             }
-                            obsStartupError = message
-                            statusDetail.text = message
+                            uiAfter.runOnUiThread {
+                                if (!uiAfter.isListenerActive(generation)) return@runOnUiThread
+                                uiAfter.statusText.text = when {
+                                    uiAfter.micOnlyMode && mediaStartupFailed -> "Microphone stream couldn’t start"
+                                    mediaStartupFailed -> "Camera stream couldn’t start"
+                                    else -> "Couldn’t start the OBS stream"
+                                }
+                                val message = uiAfter.highModeError ?: if (uiAfter.micOnlyMode && mediaStartupFailed) {
+                                    startupError.message ?: "Check microphone permission or close other apps using the mic."
+                                } else if (mediaStartupFailed) {
+                                    "Close other apps using the camera or choose a lower video quality in Settings."
+                                } else {
+                                    "Retrying. If this continues, close other OpenStream builds and check the listening port in Settings."
+                                }
+                                uiAfter.obsStartupError = message
+                                uiAfter.statusDetail.text = message
+                            }
                         }
                         try {
                             Thread.sleep(LISTENER_RETRY_MS)
@@ -2172,32 +2871,51 @@ class MainActivity : Activity() {
                         }
                     }
 
-                    stopActiveEncoding(updateStatus = false)
-                    phoneConnected = false
-                    activeTargetName = null
-                    if (isListenerActive(generation)) {
-                        scheduleReservationRelease()
-                        runOnUiThread {
-                            if (!isListenerActive(generation)) return@runOnUiThread
-                            hideLiveState()
-                            if (startupError == null) {
-                                statusText.text = getString(R.string.status_ready)
-                                setStatusDotColor(R.color.os_success)
-                                statusDetail.text = highModeError ?: reservedSlotLabel?.let { "Holding $it for reconnect" }
-                                    ?: getString(R.string.status_waiting)
+                    val uiClean = activeUiInstance
+                    if (uiClean != null) {
+                        uiClean.stopActiveEncoding(updateStatus = false)
+                        uiClean.phoneConnected = false
+                        uiClean.firstMediaFrameSent = false
+                        uiClean.activeTargetName = null
+                        if (uiClean.isListenerActive(generation)) {
+                            uiClean.scheduleReservationRelease()
+                            uiClean.runOnUiThread {
+                                if (!uiClean.isListenerActive(generation)) return@runOnUiThread
+                                uiClean.hideLiveState()
+                                if (startupError == null) {
+                                    uiClean.statusText.text = uiClean.getString(R.string.status_ready)
+                                    uiClean.setStatusDotColor(R.color.os_success)
+                                    uiClean.statusDetail.text = uiClean.highModeError
+                                        ?: uiClean.reservedSlotLabel?.let { "Holding $it for reconnect" }
+                                        ?: uiClean.getString(R.string.status_waiting)
+                                }
                             }
+                        }
+                    } else {
+                        runCatching { capturedAudio.stop() }
+                        MicOnlyService.peekRetainedSession()?.let { retained ->
+                            retained.phoneConnected = false
+                            retained.activeTargetName = null
+                            MicOnlyService.updateNotification(appCtx, null)
                         }
                     }
                 }
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             } finally {
-                if (listenerThread === Thread.currentThread()) {
-                    listenerThread = null
-                    mainHandler.post {
-                        if (pendingListenerStart) {
-                            pendingListenerStart = false
-                            startPhoneServerIfAllowed()
+                val uiEnd = activeUiInstance
+                if (uiEnd != null && uiEnd.listenerThread === Thread.currentThread()) {
+                    uiEnd.listenerThread = null
+                    uiEnd.mainHandler.post {
+                        if (uiEnd.pendingListenerStart) {
+                            uiEnd.pendingListenerStart = false
+                            uiEnd.startPhoneServerIfAllowed()
+                        }
+                    }
+                } else {
+                    MicOnlyService.peekRetainedSession()?.let { retained ->
+                        if (retained.listenerThread === Thread.currentThread()) {
+                            retained.listenerThread = null
                         }
                     }
                 }
@@ -2382,7 +3100,8 @@ class MainActivity : Activity() {
     private fun renderDisconnectVisibility() {
         mainHandler.post {
             if (!::btnStop.isInitialized) return@post
-            val shouldShow = reservationState.hasReservationToDisconnect ||
+            val shouldShow = micOnlyMode ||
+                reservationState.hasReservationToDisconnect ||
                 phoneConnected || activeTargetName != null
             btnStop.visibility = if (shouldShow) View.VISIBLE else View.GONE
         }
@@ -2474,9 +3193,13 @@ class MainActivity : Activity() {
         } else {
             "${streamConfig.width}×${streamConfig.height}@${streamConfig.fps} · ${activeStreamBitrate / 1_000_000} Mbps"
         }
-        if (micOnlyMode) MicOnlyService.startOrUpdate(this, targetName)
+        if (micOnlyMode) {
+            MicOnlyService.updateNotification(this, targetName)
+            updateMicOnlySubtitle()
+        }
         startLiveDotAnimation()
         updateObsGuideVisibility()
+        renderObsSlots(currentDevices)
         scheduleLiveAutoHideIfEligible()
     }
 
@@ -2488,8 +3211,12 @@ class MainActivity : Activity() {
         streamInfoChip.visibility = View.GONE
         stopLiveDotAnimation()
         setStatusDotColor(R.color.os_accent_dim)
-        if (micOnlyMode) MicOnlyService.startOrUpdate(this, null)
+        if (micOnlyMode) {
+            MicOnlyService.updateNotification(this, null)
+            updateMicOnlySubtitle()
+        }
         updateObsGuideVisibility()
+        renderObsSlots(currentDevices)
         if (!controlsVisible) showPreviewControls()
     }
 
@@ -2583,10 +3310,16 @@ class MainActivity : Activity() {
             statusText.setTextColor(getColor(R.color.os_warning))
             setStatusDotColor(R.color.os_warning)
         } else if (micOnlyMode) {
-            statusText.text = "MIC · $targetName"
-            statusText.setTextColor(getColor(R.color.os_text_primary))
-            setStatusDotColor(R.color.os_live_red)
-            micOnlySubtitle.text = "Streaming microphone audio to $targetName"
+            if (stats.audioAccessUnitsSent == 0L) {
+                statusText.text = "Waiting for audio…"
+                statusText.setTextColor(getColor(R.color.os_text_primary))
+                setStatusDotColor(R.color.os_warning)
+            } else {
+                statusText.text = "MIC · $targetName"
+                statusText.setTextColor(getColor(R.color.os_text_primary))
+                setStatusDotColor(if (audioSilencedBySystem) R.color.os_warning else R.color.os_live_red)
+            }
+            updateMicOnlySubtitle()
         } else if (stats.accessUnitsSent == 0L) {
             statusText.text = "Waiting for frames…"
             statusText.setTextColor(getColor(R.color.os_text_primary))
@@ -2598,19 +3331,31 @@ class MainActivity : Activity() {
         }
 
         streamInfoChip.visibility = View.VISIBLE
-        streamInfoChip.text = String.format(
-            "%d f · %d kf · %.1f Mb",
-            stats.accessUnitsSent,
-            stats.keyframesSent,
-            megabits,
-        )
-        statusDetail.text = String.format(
-            "%.1fs · %d errors · %s · %s",
-            stats.secondsSent,
-            stats.sendFailures,
-            if (screenCaptureActive) "Screen" else currentLens.displayName,
-            adaptiveFeedback,
-        )
+        streamInfoChip.text = if (micOnlyMode) {
+            String.format("%d audio · %.1f Mb", stats.audioAccessUnitsSent, megabits)
+        } else {
+            String.format(
+                "%d f · %d kf · %.1f Mb",
+                stats.accessUnitsSent,
+                stats.keyframesSent,
+                megabits,
+            )
+        }
+        statusDetail.text = if (audioSilencedBySystem) {
+            "Microphone silenced by Android privacy switch or another app"
+        } else {
+            String.format(
+                "%.1fs · %d errors · %s · %s",
+                stats.secondsSent,
+                stats.sendFailures,
+                when {
+                    micOnlyMode -> "Mic Only"
+                    screenCaptureActive -> "Screen"
+                    else -> currentLens.displayName
+                },
+                adaptiveFeedback,
+            )
+        }
     }
 
     // ─────────────────────────── Utilities ───────────────────────────
@@ -2734,10 +3479,18 @@ class MainActivity : Activity() {
             .getOrNull() ?: return
         val sizes = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?.getOutputSizes(SurfaceHolder::class.java).orEmpty()
-        val previewSizes = sizes.filter { maxOf(it.width, it.height) <= 1920 && minOf(it.width, it.height) <= 1080 }
+        val hwLevel = characteristics.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+        // LEGACY and LIMITED devices only guarantee PREVIEW + RECORD when PREVIEW stays
+        // compact (<= 720p). Capping preview on those HALs prevents dual-surface session rejections.
+        val maxPreviewLong = if (hwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY ||
+            hwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED
+        ) 1280 else 1920
+        val maxPreviewShort = if (maxPreviewLong == 1280) 720 else 1080
+        val previewSizes = sizes.filter { maxOf(it.width, it.height) <= maxPreviewLong && minOf(it.width, it.height) <= maxPreviewShort }
+        val targetArea = maxPreviewLong.toLong() * maxPreviewShort
         val size = previewSizes.ifEmpty { sizes.toList() }.minWithOrNull(
             compareBy<Size> { kotlin.math.abs(it.width.toFloat() / it.height - 16f / 9f) }
-                .thenBy { kotlin.math.abs(it.width.toLong() * it.height - 1920L * 1080) },
+                .thenBy { kotlin.math.abs(it.width.toLong() * it.height - targetArea) },
         ) ?: return
         previewSensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         if (previewBufferSize != size) {
@@ -2877,6 +3630,21 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        @Volatile private var activeUiInstance: MainActivity? = null
+
+        private fun isListenerActiveOrRetained(generation: Long): Boolean {
+            val ui = activeUiInstance
+            if (ui != null) return ui.phoneServerRunning && ui.listenerGeneration == generation
+            val retained = MicOnlyService.peekRetainedSession() ?: return false
+            return retained.phoneServerRunning && retained.listenerGeneration == generation
+        }
+
+        private fun isPhoneConnectedOrRetained(): Boolean {
+            val ui = activeUiInstance
+            if (ui != null) return ui.phoneConnected
+            return MicOnlyService.peekRetainedSession()?.phoneConnected ?: false
+        }
+
         private const val LIVE_AUTO_HIDE_MS = 6_000L
         private const val RECONNECT_RESERVATION_MS = 45_000L
         private const val IDENTIFY_OVERLAY_MS = 3_000L
