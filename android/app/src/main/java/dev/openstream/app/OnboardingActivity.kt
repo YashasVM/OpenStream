@@ -1,17 +1,23 @@
 package dev.openstream.app
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.os.Bundle
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.Button
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
 
 class OnboardingActivity : Activity() {
 
@@ -24,6 +30,8 @@ class OnboardingActivity : Activity() {
 
     private var currentPage = 0
     private val totalPages = 4
+    private val dotViews = mutableListOf<View>()
+    private val easeOutExpo = PathInterpolator(0.16f, 1f, 0.3f, 1f)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -36,23 +44,78 @@ class OnboardingActivity : Activity() {
         btnBack = findViewById(R.id.btnOnboardingBack)
         btnNext = findViewById(R.id.btnOnboardingNext)
 
+        listOf(btnSkip, btnBack, btnNext).forEach(::attachPressSpring)
+        initDots()
+        setupSwipeNavigation()
+
         btnSkip.setOnClickListener { completeOnboarding() }
-        btnBack.setOnClickListener {
-            if (currentPage > 0) {
-                currentPage -= 1
-                renderPage(forward = false)
-            }
-        }
+        btnBack.setOnClickListener { goToPage(currentPage - 1, forward = false) }
         btnNext.setOnClickListener {
             if (currentPage < totalPages - 1) {
-                currentPage += 1
-                renderPage(forward = true)
+                goToPage(currentPage + 1, forward = true)
             } else {
                 completeOnboarding()
             }
         }
 
-        renderPage(forward = true, animate = false)
+        renderPage(forward = true, animate = true)
+    }
+
+    private fun attachPressSpring(view: View) {
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(80L)
+                        .setInterpolator(DecelerateInterpolator()).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(220L)
+                        .setInterpolator(OvershootInterpolator(1.5f)).start()
+                }
+            }
+            false
+        }
+    }
+
+    private fun setupSwipeNavigation() {
+        val flingMin = 600f * resources.displayMetrics.density
+        val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
+                if (e1 == null || abs(velocityX) <= abs(velocityY) || abs(velocityX) < flingMin) return false
+                if (velocityX < 0 && currentPage < totalPages - 1) {
+                    goToPage(currentPage + 1, forward = true)
+                    return true
+                }
+                if (velocityX > 0 && currentPage > 0) {
+                    goToPage(currentPage - 1, forward = false)
+                    return true
+                }
+                return false
+            }
+        })
+        slideContainer.setOnTouchListener { _, event ->
+            detector.onTouchEvent(event)
+            true
+        }
+    }
+
+    private fun goToPage(nextPage: Int, forward: Boolean) {
+        if (nextPage !in 0 until totalPages || nextPage == currentPage) return
+        val exitShift = (if (forward) -18f else 18f) * resources.displayMetrics.density
+        slideContainer.animate().cancel()
+        slideContainer.animate()
+            .alpha(0f)
+            .translationX(exitShift)
+            .setDuration(120L)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                currentPage = nextPage
+                renderPage(forward = forward, animate = true)
+            }
+            .start()
     }
 
     private fun completeOnboarding() {
@@ -82,34 +145,67 @@ class OnboardingActivity : Activity() {
         }
 
         if (animate) {
-            val shift = (if (forward) 24 else -24) * resources.displayMetrics.density
-            slideContainer.alpha = 0f
-            slideContainer.translationX = shift
-            slideContainer.animate()
-                .alpha(1f)
-                .translationX(0f)
-                .setDuration(240L)
-                .setInterpolator(PathInterpolator(0.16f, 1f, 0.3f, 1f))
-                .start()
+            slideContainer.alpha = 1f
+            slideContainer.translationX = 0f
+            val enterShiftX = (if (forward) 16f else -16f) * resources.displayMetrics.density
+            val enterShiftY = 12f * resources.displayMetrics.density
+            for (i in 0 until slideContainer.childCount) {
+                val child = slideContainer.getChildAt(i)
+                child.alpha = 0f
+                child.translationX = enterShiftX
+                child.translationY = enterShiftY
+                child.scaleX = 0.97f
+                child.scaleY = 0.97f
+                child.animate()
+                    .alpha(1f)
+                    .translationX(0f)
+                    .translationY(0f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setStartDelay(i * 42L)
+                    .setDuration(300L)
+                    .setInterpolator(easeOutExpo)
+                    .start()
+            }
+        }
+    }
+
+    private fun initDots() {
+        dotsRow.removeAllViews()
+        dotViews.clear()
+        for (i in 0 until totalPages) {
+            val dot = View(this).apply {
+                setBackgroundResource(R.drawable.status_dot)
+            }
+            dotsRow.addView(
+                dot,
+                LinearLayout.LayoutParams(dp(7), dp(6)).apply {
+                    marginEnd = if (i < totalPages - 1) dp(6) else 0
+                },
+            )
+            dotViews += dot
         }
     }
 
     private fun renderDots() {
-        dotsRow.removeAllViews()
-        for (i in 0 until totalPages) {
+        dotViews.forEachIndexed { i, dot ->
             val active = (i == currentPage)
-            val dot = View(this).apply {
-                setBackgroundResource(R.drawable.status_dot)
-                backgroundTintList = getColorStateList(
-                    if (active) R.color.os_brand_orange else R.color.os_glass_border_strong,
-                )
-            }
-            dotsRow.addView(
-                dot,
-                LinearLayout.LayoutParams(dp(if (active) 22 else 7), dp(6)).apply {
-                    marginEnd = if (i < totalPages - 1) dp(6) else 0
-                },
+            dot.backgroundTintList = getColorStateList(
+                if (active) R.color.os_brand_orange else R.color.os_glass_border_strong,
             )
+            val lp = dot.layoutParams as LinearLayout.LayoutParams
+            val targetWidth = dp(if (active) 24 else 7)
+            if (lp.width != targetWidth) {
+                ValueAnimator.ofInt(lp.width, targetWidth).apply {
+                    duration = 240L
+                    interpolator = easeOutExpo
+                    addUpdateListener { anim ->
+                        lp.width = anim.animatedValue as Int
+                        dot.layoutParams = lp
+                    }
+                    start()
+                }
+            }
         }
     }
 
