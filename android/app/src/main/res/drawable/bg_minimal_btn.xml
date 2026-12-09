@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android"
-    android:shape="rectangle">
-    <corners android:radius="999dp" />
-    <solid android:color="#FFFFFFFF" />
-</shape>
+<!-- os.yash0.in .btn-primary (warm bone CTA) -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="#33EF5A00">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/os_accent" />
+            <corners android:radius="10dp" />
+        </shape>
+    </item>
+</ripple>

@@ -68,6 +68,8 @@ class CameraControlServer(
     private val batteryTemperatureProvider: () -> Double? = { null },
     private val onRelease: (String) -> Boolean,
     private val onIdentify: (String, String) -> Unit,
+    private val micOnlyProvider: () -> Boolean = { false },
+    private val onSetMicOnly: (Boolean) -> Unit = {},
     private val onError: ((String) -> Unit)? = null,
 ) {
     private val running = AtomicBoolean(false)
@@ -286,6 +288,7 @@ class CameraControlServer(
                 method == "POST" && path == "/zoom" -> handleZoom(body, controllerAddress)
                 method == "POST" && path == "/torch" -> handleTorch(body, controllerAddress)
                 method == "POST" && path == "/lens" -> handleLens(body, controllerAddress)
+                method == "POST" && path == "/mic-only" -> handleMicOnly(body, controllerAddress)
                 method == "POST" && path == "/reserve" -> handleReserve(body, controllerAddress, localAddress)
                 method == "POST" && path == "/release" -> handleRelease(body, controllerAddress)
                 method == "POST" && path == "/identify" -> handleIdentify(body, controllerAddress)
@@ -349,6 +352,7 @@ class CameraControlServer(
             .put("availableLenses", JSONArray(lensListProvider().map { it.shortLabel }))
             .put("torchAvailable", camera.isTorchAvailable)
             .put("torchEnabled", camera.isTorchEnabled)
+            .put("micOnly", micOnlyProvider())
             .put("reservedBy", reservationProvider().orEmpty())
             .put("cameraControls", cameraControlsJson(camera))
         batteryTemperatureProvider()?.takeIf { it.isFinite() }?.let {
@@ -407,6 +411,18 @@ class CameraControlServer(
             .put("cameraControls", cameraControlsJson(camera))
             .apply { if (!accepted) put("error", "unsupported control or value outside current lens range") }
             .toString()
+    }
+
+    private fun handleMicOnly(body: String, controllerAddress: String): Pair<Int, String> {
+        if (!isAuthorizedController(controllerAddress)) return 401 to unauthorizedControlResponse()
+        val json = parseJson(body) ?: return malformedResponse("mic-only")
+        val enabled = try {
+            strictBoolean(json, "enabled")
+        } catch (_: Exception) {
+            return malformedResponse("mic-only")
+        }
+        onSetMicOnly(enabled)
+        return 200 to JSONObject().put("ok", true).put("micOnly", enabled).toString()
     }
 
     private fun isAuthorizedController(controllerAddress: String): Boolean {

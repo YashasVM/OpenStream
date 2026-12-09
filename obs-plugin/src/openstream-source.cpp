@@ -1166,6 +1166,7 @@ struct OpenStreamSource {
   int listener_port = 0;
   int latency_ms = 120;
   int bitrate_mbps = kDefaultBitrateMbps;
+  bool audio_only = false;
   bool listener_enabled = true;
   bool enabled = false;
   std::atomic<bool> listener_running = false;
@@ -1740,6 +1741,7 @@ bool reserve_phone(OpenStreamSource *ctx, PhoneDevice &phone) {
     phone.reservation_token.clear();
     return false;
   }
+  bool send_audio_only = false;
   {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
     ctx->reservation_token = candidate_token;
@@ -1747,6 +1749,10 @@ bool reserve_phone(OpenStreamSource *ctx, PhoneDevice &phone) {
     ctx->reservation_token_host = phone.host;
     ctx->reservation_rebind_pending = false;
     ctx->reservation_token_expires_at = std::chrono::steady_clock::now() + kReconnectReservationWindow;
+    send_audio_only = ctx->audio_only;
+  }
+  if (send_audio_only) {
+    send_control_command(phone.host, phone.control_port, "/mic-only", "{\"enabled\":true}");
   }
   return true;
 }
@@ -2729,6 +2735,9 @@ void openstream_start_worker(OpenStreamSource *ctx) {
 void openstream_update(void *data, obs_data_t *settings) {
   auto *ctx = static_cast<OpenStreamSource *>(data);
   bool should_start = false;
+  bool audio_only_changed = false;
+  bool next_audio_only = false;
+  std::optional<PhoneDevice> active_phone_for_mic;
   {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
     // Older saved scenes only have listener_enabled. An explicit enabled
@@ -2774,6 +2783,13 @@ void openstream_update(void *data, obs_data_t *settings) {
         (selected_phone && selected_phone[0] != '\0') ? selected_phone : PhoneDiscoveryReceiver::kAutoPhoneId;
     ctx->connection_transport =
         normalize_transport(obs_data_get_string(settings, "connection_transport"));
+    const char *profile_raw = obs_data_get_string(settings, "stream_profile");
+    next_audio_only = (profile_raw && std::string(profile_raw) == "audio_only");
+    if (next_audio_only != ctx->audio_only) {
+      ctx->audio_only = next_audio_only;
+      audio_only_changed = true;
+      active_phone_for_mic = ctx->active_phone;
+    }
     // Legacy phone manual-connect is an SRT caller. It needs an actual OBS
     // listener; automatic pairing instead calls the phone's SRT listener.
     ctx->srt_url = obs_data_get_bool(settings, "manual_receive")
@@ -2816,6 +2832,15 @@ void openstream_update(void *data, obs_data_t *settings) {
     obs_data_set_string(settings, "pairing_hint", ctx->pairing_hint.c_str());
     obs_data_set_string(settings, "pairing_url", ctx->pairing_url.c_str());
     should_start = ctx->enabled;
+  }
+  if (audio_only_changed && active_phone_for_mic.has_value()) {
+    const std::string host = active_phone_for_mic->host;
+    const int port = active_phone_for_mic->control_port;
+    const std::string body = next_audio_only ? "{\"enabled\":true}" : "{\"enabled\":false}";
+    ctx->camera_controls->post(
+        [host, port, body] {
+          send_control_command(host, port, "/mic-only", body);
+        });
   }
   if (should_start) {
     queue_lifecycle_request(lookup_source_context_by_raw(ctx), true);
@@ -2898,6 +2923,7 @@ void openstream_defaults(obs_data_t *settings) {
   obs_data_set_default_string(settings, "srt_url", "shin:auto");
   obs_data_set_default_string(settings, "selected_phone_id", PhoneDiscoveryReceiver::kAutoPhoneId);
   obs_data_set_default_string(settings, "connection_transport", kTransportAuto);
+  obs_data_set_default_string(settings, "stream_profile", "video");
   obs_data_set_default_string(settings, "phone_target_hint", "Open OpenStream on your phone to pair");
   obs_data_set_default_string(settings, "pairing_hint", "Open OpenStream on your phone and choose this OBS computer over Wi-Fi or USB tethering.");
   obs_data_set_default_string(settings, "pairing_url", "shin://connect");
@@ -2973,6 +2999,14 @@ obs_properties_t *openstream_properties(void *data) {
       transport_list,
       "USB needs a USB data cable and USB tethering turned on in Android Settings. "
       "Automatic uses USB when the phone is plugged in and falls back to Wi-Fi.");
+
+  obs_property_t *profile_list = obs_properties_add_list(
+      slot_group, "stream_profile", "Stream profile", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+  obs_property_list_add_string(profile_list, "Camera + Audio (Video)", "video");
+  obs_property_list_add_string(profile_list, "Audio Only (Mic Only)", "audio_only");
+  obs_property_set_long_description(
+      profile_list,
+      "Audio Only turns off the phone camera and streams only the phone microphone in the background.");
 
   obs_property_t *phone_list = obs_properties_add_list(
       slot_group, "selected_phone_id", "Discovered phones", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
