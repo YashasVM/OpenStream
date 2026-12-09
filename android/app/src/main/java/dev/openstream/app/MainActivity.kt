@@ -330,6 +330,12 @@ class MainActivity : Activity() {
         setupButtons()
         setupWindowInsets()
         handlePairingIntent(intent)
+        val prefs = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+        if (!prefs.getBoolean(OnboardingActivity.KEY_ONBOARDING_COMPLETED, false)) {
+            startActivity(Intent(this, OnboardingActivity::class.java))
+            @Suppress("DEPRECATION")
+            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+        }
     }
 
     override fun onStart() {

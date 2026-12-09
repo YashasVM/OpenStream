@@ -459,6 +459,20 @@
                     android:textColor="@color/os_text_tertiary"
                     android:textSize="11.5sp"
                     android:fontFamily="@font/geist_mono" />
+
+                <TextView
+                    android:id="@+id/btnOpenOnboarding"
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:layout_marginTop="12dp"
+                    android:gravity="center"
+                    android:background="@drawable/bg_control_btn"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:text="View App Guide &amp; Features"
+                    android:textColor="@color/os_text_primary"
+                    android:textSize="12.5sp"
+                    android:fontFamily="@font/geist_sans" />
             </LinearLayout>
         </LinearLayout>
     </ScrollView>
