@@ -332,9 +332,7 @@ class MainActivity : Activity() {
         handlePairingIntent(intent)
         val prefs = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
         if (!prefs.getBoolean(OnboardingActivity.KEY_ONBOARDING_COMPLETED, false)) {
-            startActivity(Intent(this, OnboardingActivity::class.java))
-            @Suppress("DEPRECATION")
-            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+            window.decorView.postDelayed({ startInteractiveTour() }, 360L)
         }
     }
 
@@ -380,6 +378,86 @@ class MainActivity : Activity() {
             toggleKeepScreenOn()
         }
         renderQualityChip()
+        if (settingsPrefs.getBoolean(SettingsActivity.KEY_REPLAY_TOUR_PENDING, false)) {
+            settingsPrefs.edit().putBoolean(SettingsActivity.KEY_REPLAY_TOUR_PENDING, false).apply()
+            window.decorView.postDelayed({ startInteractiveTour() }, 260L)
+        }
+    }
+
+    private fun startInteractiveTour() {
+        if (isFinishing || isDestroyed) return
+        showPreviewControls()
+        closeProBar()
+        val overlay = SpotlightTourOverlay(this)
+        val steps = listOf(
+            SpotlightTourOverlay.Step(
+                targetView = { statusCapsule },
+                title = "Connect to OBS",
+                description = "Open OBS Studio, add an OpenStream source, and pick this phone over Wi‑Fi or USB. Your live status and connected OBS source appear right here.",
+                nextLabel = "Next →",
+                paddingDp = 6f,
+                cornerRadiusDp = 22f,
+            ),
+            SpotlightTourOverlay.Step(
+                targetView = { qualityChip },
+                title = "Live Stream Profile",
+                description = "Shows your active resolution, FPS, or Mic-Only mode at a glance. Tap anytime to switch profiles in Settings.",
+                nextLabel = "Next →",
+                paddingDp = 6f,
+                cornerRadiusDp = 22f,
+            ),
+            SpotlightTourOverlay.Step(
+                targetView = { lensTrayScroll },
+                title = "Switch Lenses & Flip",
+                description = "Jump between ultrawide, wide, and telephoto lenses in one tap, or use the Flip button right beside it for the front camera.",
+                nextLabel = "Next →",
+                paddingDp = 6f,
+                cornerRadiusDp = 22f,
+            ),
+            SpotlightTourOverlay.Step(
+                targetView = { btnProControls },
+                title = "Live Pro Controls",
+                description = "Adjust EV, manual focus, white balance, ISO, and shutter right over the live preview without leaving the camera.",
+                nextLabel = "Next →",
+                paddingDp = 6f,
+                cornerRadiusDp = 16f,
+            ),
+            SpotlightTourOverlay.Step(
+                targetView = { findViewById(R.id.bottomActionRow) },
+                title = "Stream Tools",
+                description = "Share your phone screen, turn the display black (Screen Off) to save OLED battery, or keep the screen awake (Stay On) while streaming.",
+                nextLabel = "Next →",
+                paddingDp = 6f,
+                cornerRadiusDp = 16f,
+            ),
+            SpotlightTourOverlay.Step(
+                targetView = { btnSettings },
+                title = "Settings & Mic Only",
+                description = "Let's open Settings to show you Stream Profiles, Mic-Only background mode, and viewfinder options.",
+                nextLabel = "Open Settings →",
+                paddingDp = 6f,
+                cornerRadiusDp = 22f,
+            ),
+        )
+        overlay.start(
+            activity = this,
+            steps = steps,
+            globalOffset = 0,
+            globalTotal = 8,
+            onComplete = {
+                val intent = Intent(this, SettingsActivity::class.java)
+                    .putExtra("cameraId", camera.selectedCameraId())
+                    .putExtra(SettingsActivity.EXTRA_CONTINUE_TOUR, true)
+                startActivity(intent)
+                @Suppress("DEPRECATION")
+                overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+            },
+            onSkip = {
+                getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE).edit()
+                    .putBoolean(OnboardingActivity.KEY_ONBOARDING_COMPLETED, true)
+                    .apply()
+            },
+        )
     }
 
     /**

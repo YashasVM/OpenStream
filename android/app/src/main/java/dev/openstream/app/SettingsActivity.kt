@@ -4,16 +4,22 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
+import android.view.animation.PathInterpolator
 import android.widget.EditText
 import android.widget.ImageButton
-import android.widget.Spinner
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.PopupWindow
+import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -25,10 +31,17 @@ import dev.openstream.app.stream.VideoQuality
 
 class SettingsActivity : Activity() {
 
+    private lateinit var settingsScroll: ScrollView
+    private lateinit var profileCard: View
+    private lateinit var viewfinderCard: View
+    private lateinit var profileTrigger: LinearLayout
+    private lateinit var profileLabel: TextView
+    private lateinit var profileMeta: TextView
+    private lateinit var profileChevron: ImageView
+    private lateinit var profileHint: TextView
+
     private lateinit var inputLatency: EditText
     private lateinit var inputListeningPort: EditText
-    private lateinit var qualitySpinner: Spinner
-    private lateinit var profileHint: TextView
     private lateinit var adaptiveSwitch: Switch
     private lateinit var microphoneSwitch: Switch
     private lateinit var framingGridSwitch: Switch
@@ -41,32 +54,41 @@ class SettingsActivity : Activity() {
 
     private data class ProfileEntry(
         val quality: VideoQuality?, // null = Mic Only (Audio Only)
-        val label: String,
+        val title: String,
+        val subtitle: String,
         val isMicOnly: Boolean = false,
         var supported: Boolean = true,
         var unsupportedReason: String? = null,
     )
 
     private val entries = mutableListOf(
-        ProfileEntry(VideoQuality.High, "High · 1080p60 · 25 Mbps"),
-        ProfileEntry(VideoQuality.Balanced, "Balanced · 1080p30 · 12 Mbps"),
-        ProfileEntry(VideoQuality.DataSaver, "Data Saver · 720p30 · 8 Mbps"),
-        ProfileEntry(VideoQuality.Usb4k, "USB · 4K SDR · 30 fps"),
-        ProfileEntry(VideoQuality.UsbHdr, "USB · 1080p HLG10 HDR"),
-        ProfileEntry(VideoQuality.Usb4kHdr, "USB · 4K HLG10 HDR"),
-        ProfileEntry(null, "Mic Only · Audio Only (No Video)", isMicOnly = true),
+        ProfileEntry(VideoQuality.High, "High", "1080p60 · 25 Mbps"),
+        ProfileEntry(VideoQuality.Balanced, "Balanced", "1080p30 · 12 Mbps"),
+        ProfileEntry(VideoQuality.DataSaver, "Data Saver", "720p30 · 8 Mbps"),
+        ProfileEntry(VideoQuality.Usb4k, "USB · 4K SDR", "2160p30 · USB tethering"),
+        ProfileEntry(VideoQuality.UsbHdr, "USB · 1080p HDR", "HLG10 · USB tethering"),
+        ProfileEntry(VideoQuality.Usb4kHdr, "USB · 4K HDR", "2160p30 HLG10 · USB tethering"),
+        ProfileEntry(null, "Mic Only", "Audio only · runs in background", isMicOnly = true),
     )
 
-    private lateinit var spinnerAdapter: ArrayAdapter<String>
+    private var selectedProfileIndex = 1
+    private var profilePopup: PopupWindow? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
 
+        settingsScroll = findViewById(R.id.settingsScroll)
+        profileCard = findViewById(R.id.settingsProfileCard)
+        viewfinderCard = findViewById(R.id.settingsViewfinderCard)
+        profileTrigger = findViewById(R.id.settingsProfileTrigger)
+        profileLabel = findViewById(R.id.settingsProfileLabel)
+        profileMeta = findViewById(R.id.settingsProfileMeta)
+        profileChevron = findViewById(R.id.settingsProfileChevron)
+        profileHint = findViewById(R.id.settingsProfileHint)
+
         inputLatency = findViewById(R.id.settingsLatency)
         inputListeningPort = findViewById(R.id.settingsListeningPort)
-        qualitySpinner = findViewById(R.id.settingsQualitySpinner)
-        profileHint = findViewById(R.id.settingsProfileHint)
         adaptiveSwitch = findViewById(R.id.settingsAdaptive)
         microphoneSwitch = findViewById(R.id.settingsMicrophone)
         framingGridSwitch = findViewById(R.id.settingsFramingGrid)
@@ -77,7 +99,8 @@ class SettingsActivity : Activity() {
         diagnosticsIp = findViewById(R.id.settingsDiagnosticsIp)
         versionInfo = findViewById(R.id.settingsVersionInfo)
 
-        setupProfileSpinner()
+        profileTrigger.setOnClickListener { toggleProfileDropdown() }
+
         loadSettings()
         showDiagnosticsAndVersion()
 
@@ -99,13 +122,16 @@ class SettingsActivity : Activity() {
                         entry.unsupportedReason = if (sup.available) null else sup.reason
                     }
                 }
-                updateProfileHint(qualitySpinner.selectedItemPosition)
+                updateSelectedProfileUi()
             }
         }, "OpenStreamModeCapabilities").start()
 
         btnSave.setOnClickListener { saveSettings() }
         findViewById<View>(R.id.btnOpenOnboarding).setOnClickListener {
-            startActivity(Intent(this, OnboardingActivity::class.java))
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putBoolean(KEY_REPLAY_TOUR_PENDING, true)
+                .apply()
+            finish()
             @Suppress("DEPRECATION")
             overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
         }
@@ -114,51 +140,191 @@ class SettingsActivity : Activity() {
             @Suppress("DEPRECATION")
             overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
         }
+
+        if (intent.getBooleanExtra(EXTRA_CONTINUE_TOUR, false)) {
+            profileCard.postDelayed({ startSettingsTour() }, 220L)
+        }
     }
 
-    private fun setupProfileSpinner() {
+    override fun onDestroy() {
+        profilePopup?.dismiss()
+        profilePopup = null
+        super.onDestroy()
+    }
+
+    private fun startSettingsTour() {
+        if (isFinishing || isDestroyed) return
+        val overlay = SpotlightTourOverlay(this)
+        val steps = listOf(
+            SpotlightTourOverlay.Step(
+                targetView = { profileCard },
+                title = "Stream Profiles & Mic Only",
+                description = "Tap this menu to switch between 1080p60, Balanced, 4K USB, or Mic Only — which streams just audio in the background with a notification & Disconnect button. OBS can also toggle Mic-Only remotely.",
+                nextLabel = "Next →",
+                paddingDp = 6f,
+                cornerRadiusDp = 18f,
+                onBeforeShow = { settingsScroll.smoothScrollTo(0, 0) },
+            ),
+            SpotlightTourOverlay.Step(
+                targetView = { viewfinderCard },
+                title = "Viewfinder & OBS Options",
+                description = "Turn on the 3×3 framing grid, auto-hide the HUD while live, or keep the screen awake by default. You can replay this interactive walkthrough anytime from the bottom of Settings.",
+                nextLabel = "Done",
+                paddingDp = 6f,
+                cornerRadiusDp = 18f,
+                onBeforeShow = { settingsScroll.smoothScrollTo(0, viewfinderCard.top - dp(24)) },
+            ),
+        )
+        val finishTour = {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putBoolean(OnboardingActivity.KEY_ONBOARDING_COMPLETED, true)
+                .apply()
+        }
+        overlay.start(
+            activity = this,
+            steps = steps,
+            globalOffset = 6,
+            globalTotal = 8,
+            onComplete = finishTour,
+            onSkip = finishTour,
+        )
+    }
+
+    private fun toggleProfileDropdown() {
+        val existing = profilePopup
+        if (existing != null && existing.isShowing) {
+            existing.dismiss()
+            return
+        }
+
+        val density = resources.displayMetrics.density
+        val sansFont = resources.getFont(R.font.geist_sans)
         val monoFont = resources.getFont(R.font.geist_mono)
-        val labels = entries.map { it.label }
-        spinnerAdapter = object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, labels) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                return (super.getView(position, convertView, parent) as TextView).apply {
-                    typeface = monoFont
-                    textSize = 13f
-                    setTextColor(getColor(R.color.os_text_primary))
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = getDrawable(R.drawable.bg_dropdown_popup)
+            val pad = dp(8)
+            setPadding(pad, pad, pad, pad)
+        }
+
+        entries.forEachIndexed { index, entry ->
+            val selected = index == selectedProfileIndex
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = getDrawable(
+                    if (selected) R.drawable.bg_dropdown_item_selected else R.drawable.bg_dropdown_item,
+                )
+                setPadding(dp(14), dp(11), dp(14), dp(11))
+                isClickable = true
+                isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    if (index > 0) topMargin = dp(4)
                 }
             }
 
-            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
-                return (super.getDropDownView(position, convertView, parent) as TextView).apply {
-                    typeface = monoFont
-                    textSize = 13f
-                    val pad = (14 * resources.displayMetrics.density).toInt()
-                    setPadding(pad, pad, pad, pad)
-                    val entry = entries[position]
-                    setTextColor(
-                        getColor(
-                            when {
-                                !entry.supported -> R.color.os_text_tertiary
-                                position == qualitySpinner.selectedItemPosition -> R.color.os_brand_orange_hi
-                                else -> R.color.os_text_primary
-                            },
-                        ),
-                    )
-                    setBackgroundColor(getColor(R.color.os_panel))
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val titleTv = TextView(this).apply {
+                text = entry.title
+                typeface = sansFont
+                textSize = 13.5f
+                setTextColor(
+                    getColor(
+                        when {
+                            !entry.supported -> R.color.os_text_tertiary
+                            selected -> R.color.os_brand_orange_hi
+                            else -> R.color.os_text_primary
+                        },
+                    ),
+                )
+            }
+            textCol.addView(titleTv)
+
+            val subTv = TextView(this).apply {
+                text = if (entry.supported) entry.subtitle else (entry.unsupportedReason ?: "Unavailable on this device")
+                typeface = monoFont
+                textSize = 10.5f
+                setTextColor(getColor(R.color.os_text_tertiary))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(2) }
+            }
+            textCol.addView(subTv)
+            row.addView(textCol)
+
+            if (selected) {
+                val dot = View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(getColor(R.color.os_brand_orange_hi))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                        marginStart = dp(10)
+                    }
                 }
+                row.addView(dot)
+            }
+
+            row.setOnClickListener {
+                selectedProfileIndex = index
+                updateSelectedProfileUi()
+                profilePopup?.dismiss()
+            }
+
+            container.addView(row)
+        }
+
+        val popup = PopupWindow(
+            container,
+            profileTrigger.width,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            true,
+        ).apply {
+            elevation = 16f * density
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            isOutsideTouchable = true
+            setOnDismissListener {
+                profileChevron.animate().rotation(0f).setDuration(180L).start()
+                profilePopup = null
             }
         }
-        qualitySpinner.adapter = spinnerAdapter
-        qualitySpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                updateProfileHint(position)
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-        }
+
+        profilePopup = popup
+        profileChevron.animate().rotation(180f).setDuration(200L).start()
+
+        container.alpha = 0f
+        container.translationY = -dp(6).toFloat()
+        popup.showAsDropDown(profileTrigger, 0, dp(8))
+        container.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(200L)
+            .setInterpolator(PathInterpolator(0.16f, 1f, 0.3f, 1f))
+            .start()
     }
 
-    private fun updateProfileHint(position: Int) {
-        val entry = entries.getOrNull(position) ?: return
+    private fun updateSelectedProfileUi() {
+        val entry = entries.getOrNull(selectedProfileIndex) ?: return
+        profileLabel.text = entry.title
+        profileLabel.setTextColor(
+            getColor(
+                when {
+                    !entry.supported -> R.color.os_text_tertiary
+                    entry.isMicOnly -> R.color.os_brand_orange_hi
+                    else -> R.color.os_text_primary
+                },
+            ),
+        )
+        profileMeta.text = entry.subtitle
         profileHint.text = when {
             !entry.supported -> entry.unsupportedReason ?: "Unsupported on this device"
             entry.isMicOnly -> "Camera turns off. Microphone keeps streaming in the background with a notification and Disconnect button."
@@ -177,12 +343,12 @@ class SettingsActivity : Activity() {
         val savedQuality = prefs.getString(KEY_VIDEO_QUALITY, null)
             ?.let { VideoQuality.fromPreference(it) }
             ?: VideoQuality.Balanced
-        val index = if (micOnly) {
+        selectedProfileIndex = if (micOnly) {
             entries.indexOfFirst { it.isMicOnly }
         } else {
             entries.indexOfFirst { it.quality == savedQuality }
         }.takeIf { it >= 0 } ?: 1
-        qualitySpinner.setSelection(index)
+        updateSelectedProfileUi()
 
         adaptiveSwitch.isChecked = prefs.getBoolean(KEY_ADAPTIVE_BITRATE, true)
         microphoneSwitch.isChecked = prefs.getBoolean(KEY_MICROPHONE_ENABLED, true)
@@ -206,7 +372,7 @@ class SettingsActivity : Activity() {
             label = "Listening port",
         ) ?: return
 
-        val entry = entries.getOrNull(qualitySpinner.selectedItemPosition) ?: entries[1]
+        val entry = entries.getOrNull(selectedProfileIndex) ?: entries[1]
         if (!entry.supported) {
             Toast.makeText(this, entry.unsupportedReason ?: "This profile is unavailable on this device", Toast.LENGTH_LONG).show()
             return
@@ -292,6 +458,8 @@ class SettingsActivity : Activity() {
         }
     }
 
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
     companion object {
         const val PREFS_NAME = "shin_settings"
         const val KEY_LATENCY = "latency_ms"
@@ -303,5 +471,7 @@ class SettingsActivity : Activity() {
         const val KEY_FRAMING_GRID = "framing_grid"
         const val KEY_AUTO_HIDE_HUD = "auto_hide_hud"
         const val KEY_STAY_ON_DEFAULT = "stay_on_default"
+        const val KEY_REPLAY_TOUR_PENDING = "replay_tour_pending"
+        const val EXTRA_CONTINUE_TOUR = "continue_tour"
     }
 }
