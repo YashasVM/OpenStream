@@ -54,6 +54,7 @@
         android:background="@color/os_glass_border" />
 
     <ScrollView
+        android:id="@+id/settingsScroll"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
@@ -73,26 +74,68 @@
             <TextView style="@style/SettingsSection" android:text="Stream profile" />
 
             <LinearLayout
+                android:id="@+id/settingsProfileCard"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
                 android:background="@drawable/bg_settings_card"
-                android:padding="14dp">
+                android:padding="16dp">
 
-                <Spinner
-                    android:id="@+id/settingsQualitySpinner"
+                <LinearLayout
+                    android:id="@+id/settingsProfileTrigger"
                     android:layout_width="match_parent"
-                    android:layout_height="46dp"
-                    android:background="@drawable/bg_minimal_input"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
-                    android:popupBackground="@color/os_panel" />
+                    android:layout_height="52dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:background="@drawable/bg_dropdown_trigger"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="14dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical"
+                        android:layout_marginEnd="10dp">
+
+                        <TextView
+                            android:id="@+id/settingsProfileLabel"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Balanced"
+                            android:textColor="@color/os_text_primary"
+                            android:textSize="13.5sp"
+                            android:fontFamily="@font/geist_sans"
+                            android:singleLine="true"
+                            android:ellipsize="end" />
+
+                        <TextView
+                            android:id="@+id/settingsProfileMeta"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="1080p30 · 12 Mbps"
+                            android:textColor="@color/os_text_tertiary"
+                            android:textSize="11sp"
+                            android:fontFamily="@font/geist_mono"
+                            android:singleLine="true"
+                            android:ellipsize="end" />
+                    </LinearLayout>
+
+                    <ImageView
+                        android:id="@+id/settingsProfileChevron"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:src="@drawable/ic_chevron_down"
+                        android:importantForAccessibility="no" />
+                </LinearLayout>
 
                 <TextView
                     android:id="@+id/settingsProfileHint"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
+                    android:layout_marginTop="10dp"
                     android:text="OBS can also switch this phone into Mic-Only mode from the OBS Camera Control dock."
                     android:textColor="@color/os_text_tertiary"
                     android:textSize="11.5sp"
@@ -104,6 +147,7 @@
             <TextView style="@style/SettingsSection" android:text="Audio &amp; bitrate" />
 
             <LinearLayout
+                android:id="@+id/settingsAudioCard"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
@@ -207,6 +251,7 @@
             <TextView style="@style/SettingsSection" android:text="Viewfinder &amp; screen" />
 
             <LinearLayout
+                android:id="@+id/settingsViewfinderCard"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
@@ -469,7 +514,7 @@
                     android:background="@drawable/bg_control_btn"
                     android:clickable="true"
                     android:focusable="true"
-                    android:text="View App Guide &amp; Features"
+                    android:text="Replay Interactive Walkthrough"
                     android:textColor="@color/os_text_primary"
                     android:textSize="12.5sp"
                     android:fontFamily="@font/geist_sans" />

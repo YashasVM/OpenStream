@@ -395,6 +395,7 @@
 
         <!-- Row 2: 4 Clean Primary Action Pills (PRO · SHARE · SCREEN OFF · STAY ON) -->
         <LinearLayout
+            android:id="@+id/bottomActionRow"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal">
