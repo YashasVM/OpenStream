@@ -1,15 +1,17 @@
-export const releaseVersion = "v1.4.0";
+export const releaseVersion = "v1.5.0";
+const linuxReleaseVersion = "v1.4.0";
 
 const repo = "https://github.com/YashasVM/OpenStream";
 const assets = `${repo}/releases/download/${releaseVersion}`;
+const linuxAssets = `${repo}/releases/download/${linuxReleaseVersion}`;
 
 export const links = {
   apk: `${assets}/openstream-android.apk`,
   apkSha: `${assets}/openstream-android.apk.sha256`,
   installer: `${assets}/openstream-obs-plugin-installer-windows-x64.exe`,
   zip: `${assets}/openstream-obs-windows-x64.zip`,
-  linux: `${assets}/openstream-obs-linux-x86_64.tar.gz`,
-  linuxSha: `${assets}/openstream-obs-linux-x86_64.tar.gz.sha256`,
+  linux: `${linuxAssets}/openstream-obs-linux-x86_64.tar.gz`,
+  linuxSha: `${linuxAssets}/openstream-obs-linux-x86_64.tar.gz.sha256`,
   license: `${repo}/blob/main/LICENSE`,
   release: `${repo}/releases/tag/${releaseVersion}`,
   repo,
@@ -26,8 +28,9 @@ export const ticker = [
   "SRT 1.5.7",
   "Live ABR",
   "Camera2 Pro controls",
+  "Background Mic-Only",
   "Screen share",
-  "IRL Live",
+  "Custom ROM ready",
   "Windows + Linux",
   "MIT licensed",
 ];
@@ -74,15 +77,15 @@ export const features = [
   },
   {
     key: "audio",
-    tag: "OBS audio mixer",
-    title: "Separate phone mic track",
-    body: "Hardware AAC audio from each phone lands on its own OBS Audio Mixer channel, separate from desktop audio.",
+    tag: "OBS audio mixer · Mic Only",
+    title: "Separate phone mic & Audio-Only mode",
+    body: "Hardware AAC audio lands on its own OBS Audio Mixer channel. Switch OBS to Audio Only to turn off the camera and keep streaming your phone mic in the background.",
   },
   {
     key: "screen",
-    tag: "MediaProjection · Screen Dim",
-    title: "Screen share & Screen Dim",
-    body: "Share your Android screen after approving the system prompt, with mic or muted. Screen Dim cuts display power and heat during long sessions.",
+    tag: "MediaProjection · Screen Off",
+    title: "Screen share & Screen Off",
+    body: "Share your Android screen after approving the system prompt, with mic or muted. Screen Off blacks out OLED displays to cut power and heat during long sessions.",
     span: "wide",
   },
   {
@@ -209,7 +212,7 @@ export const platforms = {
     label: "Linux",
     need: "Linux x86_64 · Native OBS Studio",
     files: [
-      { name: "OBS plugin tarball", desc: "Prebuilt x86_64 package", ext: "tar.gz", href: links.linux, primary: true },
+      { name: "OBS plugin tarball", desc: "Prebuilt x86_64 package (v1.4.0)", ext: "tar.gz", href: links.linux, primary: true },
       { name: "SHA-256 checksum", desc: "Verify package integrity", ext: "sha256", href: links.linuxSha },
     ],
     steps: [
