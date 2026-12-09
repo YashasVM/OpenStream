@@ -207,6 +207,27 @@ class SettingsActivity : Activity() {
             val pad = dp(8)
             setPadding(pad, pad, pad, pad)
         }
+        val rowsLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val scrollView = android.widget.ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(
+                rowsLayout,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        container.addView(
+            scrollView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
 
         entries.forEachIndexed { index, entry ->
             val selected = index == selectedProfileIndex
@@ -280,18 +301,39 @@ class SettingsActivity : Activity() {
                 profilePopup?.dismiss()
             }
 
-            container.addView(row)
+            rowsLayout.addView(row)
         }
+
+        // Bound popup height to the visible window frame so all 7 profiles stay scrollable
+        // and reachable on compact displays, split-screen windows, and large font scales.
+        val visibleFrame = android.graphics.Rect()
+        window.decorView.getWindowVisibleDisplayFrame(visibleFrame)
+        val triggerLoc = IntArray(2)
+        profileTrigger.getLocationOnScreen(triggerLoc)
+        val popupWidth = profileTrigger.width.coerceAtLeast(dp(220))
+        val spaceBelow = (visibleFrame.bottom - (triggerLoc[1] + profileTrigger.height) - dp(16)).coerceAtLeast(0)
+        val spaceAbove = (triggerLoc[1] - visibleFrame.top - dp(16)).coerceAtLeast(0)
+        val showAbove = spaceBelow < dp(180) && spaceAbove > spaceBelow
+        val maxAvail = (if (showAbove) spaceAbove else spaceBelow)
+            .coerceAtMost((visibleFrame.height() * 0.65f).toInt())
+            .coerceAtLeast(dp(120))
+
+        container.measure(
+            View.MeasureSpec.makeMeasureSpec(popupWidth, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(maxAvail, View.MeasureSpec.AT_MOST),
+        )
+        val popupHeight = container.measuredHeight.coerceAtMost(maxAvail)
 
         val popup = PopupWindow(
             container,
-            profileTrigger.width,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
+            popupWidth,
+            popupHeight,
             true,
         ).apply {
             elevation = 16f * density
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             isOutsideTouchable = true
+            isClippingEnabled = true
             setOnDismissListener {
                 profileChevron.animate().rotation(0f).setDuration(180L).start()
                 profilePopup = null
@@ -302,8 +344,12 @@ class SettingsActivity : Activity() {
         profileChevron.animate().rotation(180f).setDuration(200L).start()
 
         container.alpha = 0f
-        container.translationY = -dp(6).toFloat()
-        popup.showAsDropDown(profileTrigger, 0, dp(8))
+        container.translationY = (if (showAbove) dp(6) else -dp(6)).toFloat()
+        if (showAbove) {
+            popup.showAsDropDown(profileTrigger, 0, -(profileTrigger.height + popupHeight + dp(8)))
+        } else {
+            popup.showAsDropDown(profileTrigger, 0, dp(8))
+        }
         container.animate()
             .alpha(1f)
             .translationY(0f)

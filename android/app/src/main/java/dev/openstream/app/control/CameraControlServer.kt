@@ -40,6 +40,13 @@ internal fun strictBoolean(json: JSONObject, key: String): Boolean =
     (json.get(key) as? Boolean) ?: throw IllegalArgumentException("boolean required")
 
 
+data class MicOnlySwitchResult(
+    val applied: Boolean,
+    val micOnly: Boolean,
+    val error: String? = null,
+    val requiresForeground: Boolean = false,
+)
+
 /**
  * Lightweight HTTP control server that accepts camera control commands from OBS.
  * Runs on port 9101 by default. Provides endpoints:
@@ -48,6 +55,7 @@ internal fun strictBoolean(json: JSONObject, key: String): Boolean =
  * - POST /torch      {"enabled": true}
  * - POST /lens       {"lens": "Back"}
  * - POST /camera     {"command":"exposure","value":2} (supported controls in /status)
+ * - POST /mic-only   {"enabled": true}
  * - POST /reserve    {"sourceInstanceId": "...", "bitrateMbps": 12}
  * - POST /release    {"sourceInstanceId": "..."}
  * - POST /identify   {"label": "CAM B", "subtitle": "Close-up"}
@@ -69,7 +77,9 @@ class CameraControlServer(
     private val onRelease: (String) -> Boolean,
     private val onIdentify: (String, String) -> Unit,
     private val micOnlyProvider: () -> Boolean = { false },
-    private val onSetMicOnly: (Boolean) -> Unit = {},
+    private val onSetMicOnly: (Boolean) -> MicOnlySwitchResult = {
+        MicOnlySwitchResult(applied = true, micOnly = it)
+    },
     private val onError: ((String) -> Unit)? = null,
 ) {
     private val running = AtomicBoolean(false)
@@ -248,7 +258,7 @@ class CameraControlServer(
             }
 
             val requiresJson = method == "POST" && when (path) {
-                "/zoom", "/torch", "/lens", "/reserve", "/release", "/identify", "/camera" -> true
+                "/zoom", "/torch", "/lens", "/reserve", "/release", "/identify", "/camera", "/mic-only" -> true
                 else -> false
             }
             val mediaType = contentType?.substringBefore(';')?.trim()
@@ -421,9 +431,32 @@ class CameraControlServer(
         } catch (_: Exception) {
             return malformedResponse("mic-only")
         }
-        onSetMicOnly(enabled)
-        return 200 to JSONObject().put("ok", true).put("micOnly", enabled).toString()
+        val result = try {
+            onSetMicOnly(enabled)
+        } catch (error: Throwable) {
+            Log.e(TAG, "Mic-Only switch failed", error)
+            MicOnlySwitchResult(
+                applied = false,
+                micOnly = micOnlyProvider(),
+                error = error.message ?: "Failed to switch stream profile",
+            )
+        }
+        val statusCode = if (result.applied) 200 else 409
+        return statusCode to JSONObject()
+            .put("ok", result.applied)
+            .put("applied", result.applied)
+            .put("micOnly", result.micOnly)
+            .apply {
+                if (result.requiresForeground) put("requiresForeground", true)
+                result.error?.let { put("error", it) }
+            }
+            .toString()
     }
+
+    internal fun handleMicOnlyRequest(
+        body: String,
+        controllerAddress: String,
+    ): Pair<Int, String> = handleMicOnly(body, controllerAddress)
 
     private fun isAuthorizedController(controllerAddress: String): Boolean {
         return reservationProvider() != null &&

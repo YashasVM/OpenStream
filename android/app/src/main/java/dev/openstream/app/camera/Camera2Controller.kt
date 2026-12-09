@@ -130,6 +130,7 @@ class Camera2Controller(
     private var streamingSurface: Surface? = null
     private var streamingHdr = false
     private var exclusiveStreamingOutput = false
+    private var triedExclusiveFallback = false
     @Volatile var onStreamingFailure: ((String) -> Unit)? = null
     @Volatile var onStreamingStarted: (() -> Unit)? = null
     @Volatile var onPreviewFailure: ((String) -> Unit)? = null
@@ -145,6 +146,8 @@ class Camera2Controller(
     private var recoveryCallback: CameraManager.AvailabilityCallback? = null
     private var inUseRetries = 0
     private var fallbackCameraId: String? = null
+    private val failedCameraIds = mutableSetOf<String>()
+    private var activeRequestTemplate: Int = CameraDevice.TEMPLATE_PREVIEW
 
     // Zoom state
     private var currentZoomRatio = 1.0f
@@ -543,6 +546,8 @@ class Camera2Controller(
 
             activeLens = lens
             fallbackCameraId = null
+            failedCameraIds.clear()
+            triedExclusiveFallback = false
             activeCameraId = newId
             currentZoomRatio = lens.zoomRatio
             torchEnabled = false
@@ -561,6 +566,7 @@ class Camera2Controller(
             check(!hdr || Build.VERSION.SDK_INT >= 33) { "HLG capture requires Android 13" }
             streamingHdr = hdr
             exclusiveStreamingOutput = hdr || exclusiveOutput
+            triedExclusiveFallback = false
             streamingSurface = encodedSurface
             if (camera == null) {
                 startPreview()
@@ -575,6 +581,7 @@ class Camera2Controller(
             streamingSurface = null
             streamingHdr = false
             exclusiveStreamingOutput = false
+            triedExclusiveFallback = false
             if (camera != null) {
                 createSession()
             }
@@ -590,6 +597,8 @@ class Camera2Controller(
             streamingSurface = null
             streamingHdr = false
             exclusiveStreamingOutput = false
+            triedExclusiveFallback = false
+            failedCameraIds.clear()
             quitCameraThreadLocked()
         }
     }
@@ -830,16 +839,23 @@ class Camera2Controller(
                             return
                         }
                         session = captureSession
-                        // Prefer TEMPLATE_RECORD so preview and streaming share one capture
-                        // pipeline, but fall back to TEMPLATE_PREVIEW on custom ROM HALs that
-                        // reject TEMPLATE_RECORD for preview-only or specific camera IDs.
+                        // Prefer TEMPLATE_RECORD when streaming and TEMPLATE_PREVIEW when preview-only,
+                        // falling back to TEMPLATE_PREVIEW on custom ROM HALs that reject TEMPLATE_RECORD.
                         runCatching {
+                            val template = if (encoded != null) {
+                                CameraDevice.TEMPLATE_RECORD
+                            } else {
+                                CameraDevice.TEMPLATE_PREVIEW
+                            }
+                            var resolvedTemplate = template
                             val builder = runCatching {
-                                device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                                device.createCaptureRequest(template)
                             }.getOrElse { recordError ->
-                                Log.w(TAG, "TEMPLATE_RECORD unavailable on ${device.id}; falling back to TEMPLATE_PREVIEW", recordError)
+                                Log.w(TAG, "Capture template $template unavailable on ${device.id}; falling back to TEMPLATE_PREVIEW", recordError)
+                                resolvedTemplate = CameraDevice.TEMPLATE_PREVIEW
                                 device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                             }
+                            activeRequestTemplate = resolvedTemplate
                             val request = builder.apply {
                                 if (!exclusiveStreamingOutput) addTarget(checkNotNull(preview))
                                 if (encoded != null) {
@@ -855,6 +871,7 @@ class Camera2Controller(
                                 applyProControls(this)
                             }.build()
                             captureSession.setRepeatingRequest(request, null, handler)
+                            failedCameraIds.clear()
                             if (encoded != null) onStreamingStarted?.invoke()
                         }.onFailure { error ->
                             if (sessionGeneration.get() == generation && camera === device) {
@@ -921,6 +938,13 @@ class Camera2Controller(
             } else {
                 Log.e(TAG, message)
             }
+            if (streamingSurface != null && !exclusiveStreamingOutput && !triedExclusiveFallback) {
+                Log.w(TAG, "Dual preview+encoder session rejected on camera $cameraId; retrying encoder-only output")
+                triedExclusiveFallback = true
+                exclusiveStreamingOutput = true
+                createSession()
+                return
+            }
             if (tryFallbackToPrimaryCameraLocked(cameraId)) return
             if (streamingSurface != null && onStreamingFailure != null) {
                 closeCamera()
@@ -934,18 +958,29 @@ class Camera2Controller(
     }
 
     /**
-     * On custom ROMs, logical/aux back camera IDs (e.g. "20", "21") can fail to open
-     * or configure a capture session. Fall back once to primary camera "0" when available.
+     * On custom ROMs, logical/aux camera IDs (e.g. "20", "21") can fail to open
+     * or configure a capture session. Fall back once to a primary camera that
+     * matches the requested lens facing (verifying LENS_FACING before selecting "0").
      */
     private fun tryFallbackToPrimaryCameraLocked(failedCameraId: String): Boolean {
-        if (failedCameraId == "0" || fallbackCameraId == "0") return false
-        if (activeLens?.isFrontFacing == true) return false
-        val hasPrimary = runCatching {
-            cameraManager?.cameraIdList?.contains("0") == true
-        }.getOrDefault(false)
-        if (!hasPrimary) return false
-        Log.w(TAG, "Camera $failedCameraId failed; falling back to primary camera 0")
-        fallbackCameraId = "0"
+        failedCameraIds.add(failedCameraId)
+        val manager = cameraManager ?: return false
+        val expectedFacing = if (activeLens?.isFrontFacing == true) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        val candidateIds = runCatching { manager.cameraIdList.toList() }.getOrDefault(emptyList())
+        val matchingIds = candidateIds.filter { id ->
+            id !in failedCameraIds && runCatching {
+                manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == expectedFacing
+            }.getOrDefault(false)
+        }
+        val fallbackId = matchingIds.firstOrNull { it == "0" } ?: matchingIds.firstOrNull() ?: return false
+        Log.w(TAG, "Camera $failedCameraId failed; falling back to matching camera $fallbackId")
+        fallbackCameraId = fallbackId
+        triedExclusiveFallback = false
         closeCamera()
         startPreviewLocked()
         return true
@@ -1024,10 +1059,16 @@ class Camera2Controller(
             Log.w(TAG, "Deferring camera request rebuild until encoder surface is valid")
             return
         }
-        val template = if (encoded != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+        val template = if (encoded != null) activeRequestTemplate else CameraDevice.TEMPLATE_PREVIEW
 
         runCatching {
-            val request = device.createCaptureRequest(template).apply {
+            val request = runCatching {
+                device.createCaptureRequest(template)
+            }.getOrElse { recordError ->
+                Log.w(TAG, "Rebuild template $template unavailable on ${device.id}; falling back to TEMPLATE_PREVIEW", recordError)
+                activeRequestTemplate = CameraDevice.TEMPLATE_PREVIEW
+                device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            }.apply {
                 if (!exclusiveStreamingOutput) addTarget(checkNotNull(preview))
                 if (encoded != null) addTarget(encoded)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
