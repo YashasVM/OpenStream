@@ -104,6 +104,11 @@ class SettingsActivity : Activity() {
         }, "OpenStreamModeCapabilities").start()
 
         btnSave.setOnClickListener { saveSettings() }
+        findViewById<View>(R.id.btnOpenOnboarding).setOnClickListener {
+            startActivity(Intent(this, OnboardingActivity::class.java))
+            @Suppress("DEPRECATION")
+            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+        }
         btnBack.setOnClickListener {
             finish()
             @Suppress("DEPRECATION")
