@@ -6,231 +6,477 @@
     android:fitsSystemWindows="true"
     android:orientation="vertical">
 
+    <!-- Top Navigation Bar (Icon-only back chevron!) -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:padding="12dp">
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:paddingTop="14dp"
+        android:paddingBottom="12dp">
 
-        <Button
+        <ImageButton
             android:id="@+id/btnBackSettings"
-            android:layout_width="wrap_content"
-            android:layout_height="48dp"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
             android:background="@drawable/bg_minimal_pill"
-            android:text="@string/btn_back"
-            android:textAllCaps="false"
-            android:textColor="@color/os_text_primary" />
+            android:contentDescription="@string/btn_back"
+            android:padding="0dp"
+            android:scaleType="center"
+            android:src="@drawable/ic_chevron_left"
+            android:tint="@color/os_text_primary" />
+
+        <ImageView
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:layout_marginStart="14dp"
+            android:src="@drawable/ic_openstream_logo"
+            android:importantForAccessibility="no" />
 
         <TextView
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="16dp"
+            android:layout_weight="1"
+            android:layout_marginStart="9dp"
             android:accessibilityHeading="true"
             android:text="@string/settings_title"
             android:textColor="@color/os_text_primary"
-            android:textSize="26sp" />
+            android:textSize="21sp"
+            android:letterSpacing="-0.02"
+            android:fontFamily="@font/geist_pixel" />
     </LinearLayout>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/os_glass_border" />
 
     <ScrollView
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1">
+        android:layout_weight="1"
+        android:overScrollMode="never"
+        android:scrollbars="none">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:padding="20dp"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="24dp"
             android:focusableInTouchMode="true">
 
-            <TextView style="@style/SettingsSection" android:text="Video quality" />
+            <!-- Stream Profile Dropdown (includes Mic Only!) -->
+            <TextView style="@style/SettingsSection" android:text="Stream profile" />
 
-            <RadioGroup
-                android:id="@+id/settingsQuality"
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:layout_marginBottom="8dp">
+                android:background="@drawable/bg_settings_card"
+                android:padding="14dp">
 
-                <RadioButton
-                    android:id="@+id/qualityHigh"
+                <Spinner
+                    android:id="@+id/settingsQualitySpinner"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:minHeight="48dp"
+                    android:layout_height="46dp"
+                    android:background="@drawable/bg_minimal_input"
                     android:paddingStart="12dp"
                     android:paddingEnd="12dp"
-                    android:layout_marginBottom="4dp"
-                    android:background="@drawable/bg_settings_choice"
-                    android:text="High · 1080p60 · 25 Mbps"
-                    android:textColor="@color/os_text_primary"
-                    android:buttonTint="@color/os_accent" />
+                    android:popupBackground="@color/os_panel" />
 
-                <RadioButton
-                    android:id="@+id/qualityBalanced"
+                <TextView
+                    android:id="@+id/settingsProfileHint"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:minHeight="48dp"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
-                    android:layout_marginBottom="4dp"
-                    android:background="@drawable/bg_settings_choice"
-                    android:text="Balanced · 1080p30 · 12 Mbps"
-                    android:textColor="@color/os_text_primary"
-                    android:buttonTint="@color/os_accent" />
+                    android:layout_marginTop="8dp"
+                    android:text="OBS can also switch this phone into Mic-Only mode from the OBS Camera Control dock."
+                    android:textColor="@color/os_text_tertiary"
+                    android:textSize="11.5sp"
+                    android:lineSpacingExtra="2dp"
+                    android:fontFamily="@font/geist_sans" />
+            </LinearLayout>
 
-                <RadioButton
-                    android:id="@+id/qualityDataSaver"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:minHeight="48dp"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
-                    android:layout_marginBottom="4dp"
-                    android:background="@drawable/bg_settings_choice"
-                    android:text="Data saver · 720p30 · 8 Mbps"
-                    android:textColor="@color/os_text_primary"
-                    android:buttonTint="@color/os_accent" />
+            <!-- Audio & Bitrate -->
+            <TextView style="@style/SettingsSection" android:text="Audio &amp; bitrate" />
 
-                <RadioButton
-                    android:id="@+id/qualityUsb4k"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:minHeight="48dp"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
-                    android:layout_marginBottom="4dp"
-                    android:background="@drawable/bg_settings_choice"
-                    android:text="USB · 4K SDR · 30 fps"
-                    android:textColor="@color/os_text_primary"
-                    android:buttonTint="@color/os_accent" />
-
-                <RadioButton
-                    android:id="@+id/qualityUsbHdr"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:minHeight="48dp"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
-                    android:layout_marginBottom="4dp"
-                    android:background="@drawable/bg_settings_choice"
-                    android:text="USB · 1080p HLG10 HDR · 30 fps"
-                    android:textColor="@color/os_text_primary"
-                    android:buttonTint="@color/os_accent" />
-
-                <RadioButton
-                    android:id="@+id/qualityUsb4kHdr"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:minHeight="48dp"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
-                    android:layout_marginBottom="4dp"
-                    android:background="@drawable/bg_settings_choice"
-                    android:text="USB · 4K HLG10 HDR · 30 fps"
-                    android:textColor="@color/os_text_primary"
-                    android:buttonTint="@color/os_accent" />
-            </RadioGroup>
-
-            <TextView
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="20dp"
-                android:text="4K and HDR require USB tethering and a compatible OBS receiver. The phone preview pauses while these modes stream to OBS. HLG10 requires Android 13 or later. Screen sharing requires a standard SDR profile."
-                android:textColor="@color/os_text_secondary"
-                android:textSize="14sp" />
+                android:orientation="vertical"
+                android:background="@drawable/bg_settings_card"
+                android:paddingStart="16dp"
+                android:paddingEnd="16dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp">
 
-            <TextView style="@style/SettingsSection" android:text="Stream controls" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:paddingTop="10dp"
+                    android:paddingBottom="10dp">
 
-            <Switch
-                android:id="@+id/settingsAdaptive"
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical"
+                        android:layout_marginEnd="12dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Microphone audio"
+                            android:textColor="@color/os_text_primary"
+                            android:textSize="14sp"
+                            android:fontFamily="@font/geist_sans" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="Include phone microphone in camera &amp; screen streams"
+                            android:textColor="@color/os_text_tertiary"
+                            android:textSize="11.5sp"
+                            android:fontFamily="@font/geist_sans" />
+                    </LinearLayout>
+
+                    <Switch
+                        android:id="@+id/settingsMicrophone"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:track="@drawable/bg_switch_track"
+                        android:thumb="@drawable/bg_switch_thumb"
+                        android:contentDescription="Microphone audio" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="@color/os_glass_border" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:paddingTop="10dp"
+                    android:paddingBottom="10dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical"
+                        android:layout_marginEnd="12dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Adaptive bitrate"
+                            android:textColor="@color/os_text_primary"
+                            android:textSize="14sp"
+                            android:fontFamily="@font/geist_sans" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="Scale bitrate automatically on congested Wi-Fi"
+                            android:textColor="@color/os_text_tertiary"
+                            android:textSize="11.5sp"
+                            android:fontFamily="@font/geist_sans" />
+                    </LinearLayout>
+
+                    <Switch
+                        android:id="@+id/settingsAdaptive"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:track="@drawable/bg_switch_track"
+                        android:thumb="@drawable/bg_switch_thumb"
+                        android:contentDescription="Adaptive bitrate" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Viewfinder & Screen -->
+            <TextView style="@style/SettingsSection" android:text="Viewfinder &amp; screen" />
+
+            <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="56dp"
-                android:text="Adaptive bitrate"
-                android:textColor="@color/os_text_primary" />
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:background="@drawable/bg_settings_card"
+                android:paddingStart="16dp"
+                android:paddingEnd="16dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp">
 
-            <Switch
-                android:id="@+id/settingsMicrophone"
-                android:layout_width="match_parent"
-                android:layout_height="56dp"
-                android:text="Microphone audio"
-                android:textColor="@color/os_text_primary" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:paddingTop="10dp"
+                    android:paddingBottom="10dp">
 
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical"
+                        android:layout_marginEnd="12dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Framing grid (3×3)"
+                            android:textColor="@color/os_text_primary"
+                            android:textSize="14sp"
+                            android:fontFamily="@font/geist_sans" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="Show rule-of-thirds overlay on the camera preview"
+                            android:textColor="@color/os_text_tertiary"
+                            android:textSize="11.5sp"
+                            android:fontFamily="@font/geist_sans" />
+                    </LinearLayout>
+
+                    <Switch
+                        android:id="@+id/settingsFramingGrid"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:track="@drawable/bg_switch_track"
+                        android:thumb="@drawable/bg_switch_thumb"
+                        android:contentDescription="Framing grid" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="@color/os_glass_border" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:paddingTop="10dp"
+                    android:paddingBottom="10dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical"
+                        android:layout_marginEnd="12dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Auto-hide HUD while live"
+                            android:textColor="@color/os_text_primary"
+                            android:textSize="14sp"
+                            android:fontFamily="@font/geist_sans" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="Hide controls after 6s idle while streaming to OBS"
+                            android:textColor="@color/os_text_tertiary"
+                            android:textSize="11.5sp"
+                            android:fontFamily="@font/geist_sans" />
+                    </LinearLayout>
+
+                    <Switch
+                        android:id="@+id/settingsAutoHideHud"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:track="@drawable/bg_switch_track"
+                        android:thumb="@drawable/bg_switch_thumb"
+                        android:contentDescription="Auto-hide HUD" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="@color/os_glass_border" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:paddingTop="10dp"
+                    android:paddingBottom="10dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical"
+                        android:layout_marginEnd="12dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Stay on by default"
+                            android:textColor="@color/os_text_primary"
+                            android:textSize="14sp"
+                            android:fontFamily="@font/geist_sans" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="Prevent display sleep whenever OpenStream opens"
+                            android:textColor="@color/os_text_tertiary"
+                            android:textSize="11.5sp"
+                            android:fontFamily="@font/geist_sans" />
+                    </LinearLayout>
+
+                    <Switch
+                        android:id="@+id/settingsStayOnDefault"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:track="@drawable/bg_switch_track"
+                        android:thumb="@drawable/bg_switch_thumb"
+                        android:contentDescription="Stay on by default" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- OBS Connection -->
             <TextView style="@style/SettingsSection" android:text="OBS connection" />
 
-            <TextView
-                android:id="@+id/labelSettingsLatency"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/settings_latency"
-                android:labelFor="@id/settingsLatency"
-                android:textColor="@color/os_text_secondary"
-                android:textSize="14sp"
-                android:layout_marginBottom="8dp" />
-
-            <EditText
-                android:id="@+id/settingsLatency"
+            <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="56dp"
-                android:hint="@string/hint_latency"
-                android:textColor="@color/os_text_primary"
-                android:textColorHint="@color/os_text_tertiary"
-                android:textSize="16sp"
-                android:inputType="number"
-                android:background="@drawable/bg_minimal_input"
-                android:paddingStart="16dp"
-                android:paddingEnd="16dp"
-                android:singleLine="true"
-                android:layout_marginBottom="16dp" />
-
-            <TextView
-                android:id="@+id/labelSettingsListeningPort"
-                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="@string/settings_listening_port"
-                android:labelFor="@id/settingsListeningPort"
-                android:textColor="@color/os_text_secondary"
-                android:textSize="14sp"
-                android:layout_marginBottom="8dp" />
+                android:orientation="horizontal"
+                android:background="@drawable/bg_settings_card"
+                android:padding="14dp">
 
-            <EditText
-                android:id="@+id/settingsListeningPort"
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginEnd="10dp"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/labelSettingsLatency"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/settings_latency"
+                        android:labelFor="@id/settingsLatency"
+                        android:textColor="@color/os_text_tertiary"
+                        android:textSize="10.5sp"
+                        android:letterSpacing="0.08"
+                        android:fontFamily="@font/geist_mono"
+                        android:layout_marginBottom="6dp" />
+
+                    <EditText
+                        android:id="@+id/settingsLatency"
+                        android:layout_width="match_parent"
+                        android:layout_height="46dp"
+                        android:hint="@string/hint_latency"
+                        android:textColor="@color/os_text_primary"
+                        android:textColorHint="@color/os_text_tertiary"
+                        android:textSize="14sp"
+                        android:fontFamily="@font/geist_mono"
+                        android:inputType="number"
+                        android:background="@drawable/bg_minimal_input"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:singleLine="true" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/labelSettingsListeningPort"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/settings_listening_port"
+                        android:labelFor="@id/settingsListeningPort"
+                        android:textColor="@color/os_text_tertiary"
+                        android:textSize="10.5sp"
+                        android:letterSpacing="0.08"
+                        android:fontFamily="@font/geist_mono"
+                        android:layout_marginBottom="6dp" />
+
+                    <EditText
+                        android:id="@+id/settingsListeningPort"
+                        android:layout_width="match_parent"
+                        android:layout_height="46dp"
+                        android:hint="@string/hint_listening_port"
+                        android:textColor="@color/os_text_primary"
+                        android:textColorHint="@color/os_text_tertiary"
+                        android:textSize="14sp"
+                        android:fontFamily="@font/geist_mono"
+                        android:inputType="number"
+                        android:background="@drawable/bg_minimal_input"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:singleLine="true" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Device & Diagnostics -->
+            <TextView style="@style/SettingsSection" android:text="Device &amp; diagnostics" />
+
+            <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="56dp"
-                android:hint="@string/hint_listening_port"
-                android:textColor="@color/os_text_primary"
-                android:textColorHint="@color/os_text_tertiary"
-                android:textSize="16sp"
-                android:inputType="number"
-                android:background="@drawable/bg_minimal_input"
-                android:paddingStart="16dp"
-                android:paddingEnd="16dp"
-                android:singleLine="true"
-                android:layout_marginBottom="16dp" />
-
-            <TextView
-                android:id="@+id/settingsVersionInfo"
-                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_gravity="center_horizontal"
-                android:textColor="@color/os_text_tertiary"
-                android:textSize="12sp"
-                android:fontFamily="sans-serif"
-                android:layout_marginBottom="16dp" />
+                android:orientation="vertical"
+                android:background="@drawable/bg_settings_card"
+                android:padding="14dp">
+
+                <TextView
+                    android:id="@+id/settingsDiagnosticsIp"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/os_text_secondary"
+                    android:textSize="11.5sp"
+                    android:fontFamily="@font/geist_mono"
+                    android:layout_marginBottom="4dp" />
+
+                <TextView
+                    android:id="@+id/settingsVersionInfo"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/os_text_tertiary"
+                    android:textSize="11.5sp"
+                    android:fontFamily="@font/geist_mono" />
+            </LinearLayout>
         </LinearLayout>
     </ScrollView>
 
+    <!-- Primary Save CTA -->
     <Button
         android:id="@+id/btnSaveSettings"
         android:layout_width="match_parent"
-        android:layout_height="52dp"
-        android:layout_marginStart="20dp"
-        android:layout_marginEnd="20dp"
+        android:layout_height="50dp"
+        android:layout_marginStart="16dp"
+        android:layout_marginEnd="16dp"
         android:layout_marginTop="8dp"
-        android:layout_marginBottom="12dp"
+        android:layout_marginBottom="14dp"
         android:background="@drawable/bg_minimal_btn"
         android:text="@string/settings_save"
         android:textAllCaps="false"
-        android:textColor="@color/os_black"
-        android:textSize="16sp" />
+        android:textColor="@color/os_accent_on"
+        android:textSize="14.5sp"
+        android:letterSpacing="-0.01"
+        android:fontFamily="@font/geist_sans" />
 </LinearLayout>

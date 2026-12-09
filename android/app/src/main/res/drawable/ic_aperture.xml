@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Camera aperture icon for PRO controls (unmistakable vs Settings gear) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="18dp"
+    android:height="18dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12,2A10,10 0 1,0 12,22A10,10 0 1,0 12,2ZM14.31,8L20.05,17.94M9.69,8H21.17M7.38,12L13.12,2.06M9.69,16L3.95,6.06M14.31,16H2.83M16.62,12L10.88,21.94" />
+</vector>

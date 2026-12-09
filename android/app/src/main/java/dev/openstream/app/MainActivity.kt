@@ -1,12 +1,12 @@
 package dev.openstream.app
 
 import android.Manifest
+import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.drawable.InsetDrawable
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -26,20 +26,27 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
+import android.hardware.camera2.CaptureRequest
+import java.util.Locale
+import dev.openstream.app.audio.MicOnlyService
 import dev.openstream.app.camera.Camera2Controller
 import dev.openstream.app.camera.CameraLens
 import dev.openstream.app.control.CameraControlServer
-import dev.openstream.app.discovery.DiscoveredObsDevice
-import dev.openstream.app.discovery.ObsDiscoveryClient
 import dev.openstream.app.discovery.PhoneDiscoveryAdvertiser
 import dev.openstream.app.encoder.MediaCodecAudioEncoder
 import dev.openstream.app.encoder.MediaCodecVideoEncoder
-import dev.openstream.app.irl.IrlActivity
 import dev.openstream.app.irl.IrlStreamService
 import dev.openstream.app.screen.ScreenCaptureController
 import dev.openstream.app.stream.AdaptiveBitrateController
@@ -56,28 +63,75 @@ class MainActivity : Activity() {
 
     // ── Views ──
     private lateinit var cameraPreview: SurfaceView
+    private lateinit var framingGrid: FramingGridView
     private lateinit var previewContainer: FrameLayout
     private lateinit var previewPaused: View
+    private lateinit var micOnlyOverlay: View
+    private lateinit var micOnlySubtitle: TextView
+    private lateinit var gestureLayer: View
+    private lateinit var scrimTop: View
+    private lateinit var scrimBottom: View
     private var previewBufferSize: Size? = null
     private var previewSensorOrientation = 90
+    private var stableSafeLeft = 0
+    private var stableSafeTop = 0
+    private var stableSafeRight = 0
+    private var stableSafeBottom = 0
+    private lateinit var statusCapsule: View
+    private lateinit var statusTallyRing: View
+    private lateinit var statusDot: View
     private lateinit var statusText: TextView
+    private lateinit var connectedBanner: TextView
     private lateinit var statusDetail: TextView
-    private lateinit var obsSlotList: LinearLayout
+    private lateinit var qualityChip: TextView
+    private lateinit var lensTrayScroll: View
     private lateinit var lensSelectorRow: LinearLayout
-    private lateinit var liveBadge: View
-    private lateinit var liveDot: View
+    private lateinit var btnStopSharingInline: TextView
+    private lateinit var btnFlipCamera: ImageButton
     private lateinit var streamInfoChip: TextView
     private lateinit var zoomLabel: TextView
+    private lateinit var hudToast: TextView
+    private lateinit var cleanTally: View
+    private lateinit var btnProControls: TextView
+    private lateinit var btnHideHud: ImageButton
+    private lateinit var btnStreamSource: TextView
     private lateinit var btnKeepScreenOn: TextView
     private lateinit var btnScreenOff: TextView
     private lateinit var btnTorch: ImageButton
-    private lateinit var btnSettings: TextView
+    private lateinit var btnSettings: ImageButton
     private lateinit var btnStop: TextView
+    private lateinit var proControlsBar: LinearLayout
+    private lateinit var proTabEv: TextView
+    private lateinit var proTabFocus: TextView
+    private lateinit var proTabWb: TextView
+    private lateinit var proTabIso: TextView
+    private lateinit var proTabShutter: TextView
+    private lateinit var proBtnReset: TextView
+    private lateinit var proBtnDone: TextView
+    private lateinit var proSliderRow: View
+    private lateinit var proValueReadout: TextView
+    private lateinit var proSeekBar: SeekBar
+    private lateinit var proLockPill: TextView
+    private lateinit var proWbScroll: View
+    private lateinit var proWbRow: LinearLayout
     private lateinit var screenOffOverlay: View
     private lateinit var identifyOverlay: TextView
-    private lateinit var bottomControls: LinearLayout
+    private lateinit var bottomControls: View
     private lateinit var topControls: View
-    private val restorePreviewControls = Runnable { showPreviewControls() }
+    private var proBarOpen = false
+    private var proActiveTab = ProTab.Ev
+    private var lastBackLens: CameraLens = CameraLens.Back
+    @Volatile private var micOnlyMode = false
+    private var hudToastHideRunnable: Runnable? = null
+    private val autoHideHudRunnable = Runnable {
+        val enabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(SettingsActivity.KEY_AUTO_HIDE_HUD, true)
+        if (enabled && isLiveSessionActive() && controlsVisible && !proBarOpen) {
+            hidePreviewControls()
+        }
+    }
+
+    private enum class ProTab { Ev, Focus, Wb, Iso, Shutter }
 
     // ── Core components ──
     private lateinit var camera: Camera2Controller
@@ -85,7 +139,6 @@ class MainActivity : Activity() {
     private lateinit var audioEncoder: MediaCodecAudioEncoder
     private lateinit var streamClient: SrtStreamClient
     private lateinit var phoneAdvertiser: PhoneDiscoveryAdvertiser
-    private lateinit var obsDiscoveryClient: ObsDiscoveryClient
     private lateinit var controlServer: CameraControlServer
 
     private var streamConfig = StreamConfig.Default1080p30
@@ -111,15 +164,16 @@ class MainActivity : Activity() {
     private var availableLenses: List<CameraLens> = listOf(CameraLens.Back)
     private lateinit var scaleGestureDetector: ScaleGestureDetector
     private var zoomHideRunnable: Runnable? = null
-    private var liveDotAnimator: ObjectAnimator? = null
+    private var liveDotAnimator: AnimatorSet? = null
+    private var statusDotAnimator: ObjectAnimator? = null
+    private var controlsVisible = true
     private var currentPort: Int = ConnectionTarget.DEFAULT_PORT
     private var releaseReservationRunnable: Runnable? = null
     private var reservationGeneration = 0L
     private var lensRestartRunnable: Runnable? = null
+    private var previewStartFallbackRunnable: Runnable? = null
     private var identifyHideRunnable: Runnable? = null
-    private var currentDevices: List<DiscoveredObsDevice> = emptyList()
     private var activeStreamBitrate: Int = streamConfig.bitrate
-    private var lastObsSlotRenderKeys: List<String>? = null
     private val callerLifecycleLock = Any()
     private lateinit var screenCapture: ScreenCaptureController
     @Volatile private var screenCaptureActive = false
@@ -163,6 +217,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         screenCapture = ScreenCaptureController(this)
         requestRuntimePermissions()
         setContentView(R.layout.activity_main)
@@ -175,6 +230,7 @@ class MainActivity : Activity() {
             ?: ConnectionTarget.DEFAULT_PORT
         streamConfig = loadSavedStreamConfig()
         activeStreamBitrate = streamConfig.bitrate
+        renderQualityChip()
 
         streamClient = SrtStreamClient()
         if (!streamClient.isNativeAvailable) {
@@ -182,16 +238,10 @@ class MainActivity : Activity() {
                 "SRT unavailable: ${streamClient.nativeLoadError?.message ?: "missing native lib"}"
         }
         phoneAdvertiser = createPhoneAdvertiser()
-        obsDiscoveryClient = ObsDiscoveryClient(
-            context = applicationContext,
-            onDevicesChanged = { devices ->
-                currentDevices = devices
-                if (activityStarted) renderObsSlots(devices)
-            },
-        )
         encoder = createVideoEncoder(activeStreamBitrate)
         audioEncoder = createAudioEncoder()
         camera = createCameraController()
+        renderQualityChip()
         controlServer = CameraControlServer(
             cameraProvider = { camera },
             lensListProvider = { availableLenses },
@@ -232,18 +282,29 @@ class MainActivity : Activity() {
                     if (accepted) {
                         runOnUiThread {
                             obsStartupError = null
-                            statusText.text = "Paired to ${slotLabel.ifBlank { "OBS computer" }}"
-                            statusDetail.text = "OBS acknowledged; waiting to go live"
+                            statusText.text = "Connecting to ${slotLabel.ifBlank { "OBS" }}"
+                            setStatusDotColor(R.color.os_warning)
+                            statusDetail.text = "OBS accepted this phone; starting video…"
                             renderDisconnectVisibility()
-                            renderObsSlots(currentDevices)
                         }
                     }
                 }
             },
             onRelease = { sourceInstanceId -> releaseForSource(sourceInstanceId) },
             onIdentify = { label, subtitle -> runOnUiThread { showIdentifyOverlay(label, subtitle) } },
+            micOnlyProvider = { micOnlyMode },
+            onSetMicOnly = { enabled -> runOnUiThread { setMicOnlyMode(enabled, fromObs = true) } },
             onError = { message -> runOnUiThread { statusDetail.text = message } },
         )
+
+        MicOnlyService.onDisconnectRequested = {
+            runOnUiThread {
+                if (micOnlyMode) setMicOnlyMode(false, fromObs = false)
+                stopPhoneServer(clearReservation = true)
+                startPreviewIfAllowed()
+                pendingListenerStart = true
+            }
+        }
 
         cameraPreview.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
@@ -259,7 +320,8 @@ class MainActivity : Activity() {
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 // Close the camera before encoder teardown tries to rebuild a
                 // preview-only session against this now-invalid surface.
-                if (screenCaptureActive || screenConsentPending) return
+                if (screenCaptureActive || screenConsentPending || micOnlyMode) return
+                cancelPreviewStartFallback()
                 camera.stop()
                 stopPhoneServer(clearReservation = false, updateStatus = false)
             }
@@ -282,7 +344,6 @@ class MainActivity : Activity() {
         if (!activityStarted || !lifecycleStartGate.canStart()) return
         if (blockedByIrlLive()) return
         phoneAdvertiser.start()
-        obsDiscoveryClient.start()
         controlServer.start()
         startPreviewIfAllowed()
         startPhoneServerIfAllowed()
@@ -300,6 +361,19 @@ class MainActivity : Activity() {
         if (savedConfig != streamConfig) {
             applyStreamConfig(savedConfig)
         }
+        val savedMicOnly = settingsPrefs.getBoolean(SettingsActivity.KEY_MIC_ONLY_MODE, false)
+        if (savedMicOnly != micOnlyMode) {
+            setMicOnlyMode(savedMicOnly, fromObs = false)
+        }
+        framingGrid.visibility = if (settingsPrefs.getBoolean(SettingsActivity.KEY_FRAMING_GRID, false)) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+        if (settingsPrefs.getBoolean(SettingsActivity.KEY_STAY_ON_DEFAULT, false) && !keepScreenOn) {
+            toggleKeepScreenOn()
+        }
+        renderQualityChip()
     }
 
     /**
@@ -330,8 +404,13 @@ class MainActivity : Activity() {
         showPreviewControls()
         activityStarted = false
         mainHandler.removeCallbacks(irlLiveRecheck)
-        if (screenCaptureActive || screenConsentPending) { super.onStop(); return }
+        if (screenCaptureActive || screenConsentPending || micOnlyMode) {
+            if (micOnlyMode) MicOnlyService.startOrUpdate(this, activeTargetName)
+            super.onStop()
+            return
+        }
         lifecycleStartGate.onStop()
+        cancelPreviewStartFallback()
         cancelLensRestart()
         stopLiveDotAnimation()
         // Never block the UI thread on network/thread joins (AGENTS.md 6).
@@ -341,7 +420,6 @@ class MainActivity : Activity() {
             try {
                 runCatching { camera.stop() }
                 runCatching { stopPhoneServer(clearReservation = false, updateStatus = false) }
-                runCatching { obsDiscoveryClient.stop() }
                 runCatching { phoneAdvertiser.stop() }
                 runCatching { controlServer.stop() }
             } finally {
@@ -354,6 +432,10 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        MicOnlyService.onDisconnectRequested = null
+        MicOnlyService.stop(this)
+        statusDotAnimator?.cancel()
+        statusDotAnimator = null
         screenCapture.stop()
         if (screenCaptureActive) stopStream(updateStatus = false)
         adaptationWorker.shutdownNow()
@@ -407,7 +489,8 @@ class MainActivity : Activity() {
                     getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
                         .getBoolean(SettingsActivity.KEY_MICROPHONE_ENABLED, true)
                 screenCaptureActive = true
-                findViewById<TextView>(R.id.btnStreamSource).text = "Source · Screen"
+                renderStreamSourceButton()
+                updateObsGuideVisibility()
                 statusDetail.text = "Starting screen sharing…"
                 // Recreate MediaCodec after stopping Camera2 so VirtualDisplay gets a fresh
                 // input Surface (never previously owned by Camera2) with repeat-frame keepalive
@@ -484,56 +567,181 @@ class MainActivity : Activity() {
         handlePairingIntent(intent)
     }
 
-    override fun onTouchEvent(event: MotionEvent?): Boolean {
-        event?.let { scaleGestureDetector.onTouchEvent(it) }
-        return super.onTouchEvent(event)
+    @Deprecated("Platform Activity back handler")
+    override fun onBackPressed() {
+        when {
+            proBarOpen -> closeProBar()
+            !controlsVisible -> showPreviewControls()
+            else -> @Suppress("DEPRECATION") super.onBackPressed()
+        }
     }
 
     // ─────────────────────────── View binding ───────────────────────────
 
+    private fun enableEdgeToEdge() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        }
+    }
+
     private fun bindViews() {
         cameraPreview = findViewById(R.id.cameraPreview)
+        framingGrid = findViewById(R.id.framingGrid)
         previewContainer = findViewById(R.id.previewContainer)
         previewPaused = findViewById(R.id.previewPaused)
+        micOnlyOverlay = findViewById(R.id.micOnlyOverlay)
+        micOnlySubtitle = findViewById(R.id.micOnlySubtitle)
+        gestureLayer = findViewById(R.id.gestureLayer)
+        scrimTop = findViewById(R.id.scrimTop)
+        scrimBottom = findViewById(R.id.scrimBottom)
         previewContainer.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
                 adjustPreviewAspectRatio()
             }
         }
+        statusCapsule = findViewById(R.id.statusCapsule)
+        statusTallyRing = findViewById(R.id.statusTallyRing)
+        statusDot = findViewById(R.id.statusDot)
         statusText = findViewById(R.id.statusText)
+        connectedBanner = findViewById(R.id.connectedBanner)
         statusDetail = findViewById(R.id.statusDetail)
-        obsSlotList = findViewById(R.id.obsSlotList)
+        qualityChip = findViewById(R.id.qualityChip)
+        lensTrayScroll = findViewById(R.id.lensTrayScroll)
         lensSelectorRow = findViewById(R.id.lensSelectorRow)
-        liveBadge = findViewById(R.id.liveBadge)
-        liveDot = findViewById(R.id.liveDot)
+        btnStopSharingInline = findViewById(R.id.btnStopSharingInline)
+        btnFlipCamera = findViewById(R.id.btnFlipCamera)
         streamInfoChip = findViewById(R.id.streamInfoChip)
         zoomLabel = findViewById(R.id.zoomLabel)
+        hudToast = findViewById(R.id.hudToast)
+        cleanTally = findViewById(R.id.cleanTally)
+        btnProControls = findViewById(R.id.btnProControls)
+        btnHideHud = findViewById(R.id.btnHideHud)
+        btnStreamSource = findViewById(R.id.btnStreamSource)
         btnKeepScreenOn = findViewById(R.id.btnKeepScreenOn)
         btnScreenOff = findViewById(R.id.btnScreenOff)
         btnTorch = findViewById(R.id.btnTorch)
         setTorchUi(torchOn)
         btnSettings = findViewById(R.id.btnSettings)
         btnStop = findViewById(R.id.btnStop)
+        proControlsBar = findViewById(R.id.proControlsBar)
+        proTabEv = findViewById(R.id.proTabEv)
+        proTabFocus = findViewById(R.id.proTabFocus)
+        proTabWb = findViewById(R.id.proTabWb)
+        proTabIso = findViewById(R.id.proTabIso)
+        proTabShutter = findViewById(R.id.proTabShutter)
+        proBtnReset = findViewById(R.id.proBtnReset)
+        proBtnDone = findViewById(R.id.proBtnDone)
+        proSliderRow = findViewById(R.id.proSliderRow)
+        proValueReadout = findViewById(R.id.proValueReadout)
+        proSeekBar = findViewById(R.id.proSeekBar)
+        proLockPill = findViewById(R.id.proLockPill)
+        proWbScroll = findViewById(R.id.proWbScroll)
+        proWbRow = findViewById(R.id.proWbRow)
         screenOffOverlay = findViewById(R.id.screenOffOverlay)
         identifyOverlay = findViewById(R.id.identifyOverlay)
         bottomControls = findViewById(R.id.bottomControls)
         topControls = findViewById(R.id.topControls)
+        renderStreamSourceButton()
+        renderMicOnlyUi()
+        startStatusDotPulse()
+    }
+
+    private fun attachPressSpring(view: View) {
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(80L)
+                        .setInterpolator(DecelerateInterpolator()).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(220L)
+                        .setInterpolator(OvershootInterpolator(1.4f)).start()
+                }
+            }
+            false
+        }
+    }
+
+    private fun startStatusDotPulse() {
+        statusDotAnimator?.cancel()
+        statusDotAnimator = ObjectAnimator.ofFloat(statusDot, "alpha", 1f, 0.45f).apply {
+            duration = 2_400L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            start()
+        }
     }
 
     private fun setupButtons() {
-        findViewById<View>(R.id.btnProControls).setOnClickListener { showProCameraControls(this, camera) }
-        findViewById<View>(R.id.btnStreamSource).setOnClickListener {
+        listOf(
+            statusCapsule, qualityChip, btnTorch, btnSettings, btnHideHud,
+            btnFlipCamera, btnStopSharingInline, btnStop,
+            btnProControls, btnStreamSource, btnKeepScreenOn, btnScreenOff,
+            proTabEv, proTabFocus, proTabWb, proTabIso, proTabShutter, proBtnReset, proBtnDone, proLockPill,
+        ).forEach(::attachPressSpring)
+
+        statusCapsule.setOnClickListener {
+            showHudToast(statusDetail.text.toString())
+        }
+        btnHideHud.setOnClickListener { hidePreviewControls() }
+        btnProControls.setOnClickListener {
+            if (micOnlyMode) {
+                showHudToast("Mic-Only mode active (switch profile in Settings or OBS)", isWarn = true)
+                return@setOnClickListener
+            }
+            openProBar()
+        }
+        btnFlipCamera.setOnClickListener { flipFrontBackCamera() }
+
+        proTabEv.setOnClickListener { selectProTab(ProTab.Ev) }
+        proTabFocus.setOnClickListener { selectProTab(ProTab.Focus) }
+        proTabWb.setOnClickListener { selectProTab(ProTab.Wb) }
+        proTabIso.setOnClickListener { selectProTab(ProTab.Iso) }
+        proTabShutter.setOnClickListener { selectProTab(ProTab.Shutter) }
+        proBtnReset.setOnClickListener {
+            camera.resetControls()
+            refreshProTabUi()
+            showHudToast("Camera controls reset to Auto")
+        }
+        proBtnDone.setOnClickListener { closeProBar() }
+
+        val openSettings = View.OnClickListener {
+            if (screenCaptureActive || screenConsentPending) {
+                showHudToast("Stop screen sharing before changing settings", isWarn = true)
+                return@OnClickListener
+            }
+            val intent = Intent(this, SettingsActivity::class.java).putExtra("cameraId", camera.selectedCameraId())
+            startActivity(intent)
+            @Suppress("DEPRECATION")
+            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+        }
+        qualityChip.setOnClickListener(openSettings)
+        btnSettings.setOnClickListener(openSettings)
+
+        val handleShareAction = View.OnClickListener {
+            if (micOnlyMode) {
+                showHudToast("Exit Mic-Only mode before sharing screen", isWarn = true)
+                return@OnClickListener
+            }
             if (screenCaptureActive) {
                 stopScreenCapture()
                 stopStream()
-                findViewById<TextView>(R.id.btnStreamSource).text = "Source · Camera"
+                renderStreamSourceButton()
                 startPreviewIfAllowed()
                 startPhoneServerIfAllowed()
             } else if (activeTargetName == null || streamConfig.requiresUsb) {
                 showScreenShareUnavailable()
             } else {
                 android.app.AlertDialog.Builder(this).setTitle("Share screen with OBS?")
-                    .setMessage("Everything you share is sent to the connected OBS computer. Audio uses the microphone when enabled. Other apps' playback audio is not captured. Stop from the notification or this Source button.")
+                    .setMessage("Everything you share is sent to the connected OBS computer. Audio uses the microphone when enabled. Other apps' playback audio is not captured. Stop from the notification or Stop Sharing.")
                     .setNegativeButton("Cancel", null).setPositiveButton("Choose screen") { _, _ ->
                         screenConsentPending = true
                         screenConsentListenerGen = listenerGeneration
@@ -544,36 +752,396 @@ class MainActivity : Activity() {
                     }.show()
             }
         }
+        btnStreamSource.setOnClickListener(handleShareAction)
+        btnStopSharingInline.setOnClickListener(handleShareAction)
+
         btnKeepScreenOn.setOnClickListener { toggleKeepScreenOn() }
         btnScreenOff.setOnClickListener { toggleDisplayOff() }
-        btnTorch.setOnClickListener { toggleTorch() }
-        btnSettings.setOnClickListener {
-            if (screenCaptureActive || screenConsentPending) {
-                statusDetail.text = "Stop screen sharing before changing settings"
-                return@setOnClickListener
-            }
-            val intent = Intent(this, SettingsActivity::class.java).putExtra("cameraId", camera.selectedCameraId())
-            startActivity(intent)
-        }
-        // IRL Live is its own screen; tear down screen-share/OBS mode before entering IRL.
-        findViewById<View>(R.id.btnIrlLive).setOnClickListener {
-            if (screenCaptureActive || screenConsentPending) {
-                screenConsentPending = false
-                screenConsentEncoder = null
-                stopScreenCapture()
-                stopStream(updateStatus = false)
-                stopPhoneServer(clearReservation = true, updateStatus = false)
-            }
-            startActivity(Intent(this, IrlActivity::class.java))
+        btnTorch.setOnClickListener {
+            toggleTorch()
+            scheduleLiveAutoHideIfEligible()
         }
         btnStop.setOnClickListener {
             stopPhoneServer(clearReservation = true)
-            startPreviewIfAllowed()
+            if (!micOnlyMode) startPreviewIfAllowed()
             pendingListenerStart = true
         }
 
-        // Tap the screen-off overlay to re-enable display
-        screenOffOverlay.setOnClickListener { toggleDisplayOff() }
+        // Tap the screen-off overlay to re-enable display and restore HUD
+        screenOffOverlay.setOnClickListener {
+            toggleDisplayOff()
+            showPreviewControls()
+        }
+    }
+
+    // ─────────────────────────── Live Inline Pro Controls Bar ───────────────────────────
+
+    private fun openProBar() {
+        if (proBarOpen) return
+        proBarOpen = true
+        cancelLiveAutoHide()
+        selectProTab(proActiveTab)
+        bottomControls.animate().cancel()
+        bottomControls.animate().alpha(0f).translationY(20f * resources.displayMetrics.density).setDuration(160L)
+            .withEndAction { if (proBarOpen) bottomControls.visibility = View.INVISIBLE }.start()
+        proControlsBar.animate().cancel()
+        proControlsBar.alpha = 0f
+        proControlsBar.translationY = 24f * resources.displayMetrics.density
+        proControlsBar.visibility = View.VISIBLE
+        proControlsBar.animate().alpha(1f).translationY(0f).setDuration(220L)
+            .setInterpolator(PathInterpolator(0.16f, 1f, 0.3f, 1f)).start()
+    }
+
+    private fun closeProBar() {
+        if (!proBarOpen && proControlsBar.visibility != View.VISIBLE) return
+        proBarOpen = false
+        proControlsBar.animate().cancel()
+        proControlsBar.animate().alpha(0f).translationY(24f * resources.displayMetrics.density).setDuration(160L)
+            .withEndAction { if (!proBarOpen) proControlsBar.visibility = View.GONE }.start()
+        if (controlsVisible) {
+            bottomControls.animate().cancel()
+            bottomControls.visibility = View.VISIBLE
+            bottomControls.animate().alpha(1f).translationY(0f).setDuration(200L)
+                .setInterpolator(PathInterpolator(0.16f, 1f, 0.3f, 1f)).start()
+        }
+        scheduleLiveAutoHideIfEligible()
+    }
+
+    private fun selectProTab(tab: ProTab) {
+        proActiveTab = tab
+        val tabs = listOf(
+            ProTab.Ev to proTabEv,
+            ProTab.Focus to proTabFocus,
+            ProTab.Wb to proTabWb,
+            ProTab.Iso to proTabIso,
+            ProTab.Shutter to proTabShutter,
+        )
+        tabs.forEach { (t, view) ->
+            val selected = t == tab
+            view.isSelected = selected
+            view.setTextColor(getColor(if (selected) R.color.os_accent_on else R.color.os_text_secondary))
+        }
+        refreshProTabUi()
+    }
+
+    private fun refreshProTabUi() {
+        val caps = camera.controlCapabilities
+        val state = camera.controlState
+        proSeekBar.setOnSeekBarChangeListener(null)
+
+        when (proActiveTab) {
+            ProTab.Ev -> {
+                proSliderRow.visibility = View.VISIBLE
+                proWbScroll.visibility = View.GONE
+                val range = (caps.exposureMax - caps.exposureMin).coerceAtLeast(0)
+                proSeekBar.max = range
+                proSeekBar.progress = (state.exposureCompensation - caps.exposureMin).coerceIn(0, range)
+                proSeekBar.isEnabled = range > 0 && state.exposureTimeNs == null
+                proValueReadout.text = String.format(Locale.ROOT, "%+.1f EV", state.exposureCompensation * caps.exposureStep)
+                proSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(bar: SeekBar?, value: Int, user: Boolean) {
+                        val steps = value + caps.exposureMin
+                        proValueReadout.text = String.format(Locale.ROOT, "%+.1f EV", steps * caps.exposureStep)
+                        if (user) camera.setExposureCompensation(steps)
+                    }
+                    override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                    override fun onStopTrackingTouch(bar: SeekBar?) = Unit
+                })
+                bindProLockPill("AE LOCK", caps.aeLock, state.aeLocked) { next ->
+                    camera.setAeLock(next)
+                    refreshProTabUi()
+                }
+            }
+            ProTab.Focus -> {
+                proSliderRow.visibility = View.VISIBLE
+                proWbScroll.visibility = View.GONE
+                proSeekBar.max = 1000
+                proSeekBar.isEnabled = caps.focusMaxDiopters > 0f
+                proSeekBar.progress = if (caps.focusMaxDiopters > 0f) {
+                    ((state.focusDiopters ?: 0f) / caps.focusMaxDiopters * 1000f).toInt().coerceIn(0, 1000)
+                } else 0
+                proValueReadout.text = state.focusDiopters?.let {
+                    String.format(Locale.ROOT, "%.1f D", it)
+                } ?: "AUTO"
+                proSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(bar: SeekBar?, value: Int, user: Boolean) {
+                        val diopters = value / 1000f * caps.focusMaxDiopters
+                        proValueReadout.text = String.format(Locale.ROOT, "%.1f D", diopters)
+                        if (user) camera.setManualFocus(diopters)
+                    }
+                    override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                    override fun onStopTrackingTouch(bar: SeekBar?) = Unit
+                })
+                bindProLockPill("AF LOCK", caps.focusLock, state.focusLocked) { next ->
+                    camera.setFocusLock(next)
+                    refreshProTabUi()
+                }
+            }
+            ProTab.Iso -> {
+                proSliderRow.visibility = View.VISIBLE
+                proWbScroll.visibility = View.GONE
+                val supported = caps.isoMax > caps.isoMin && caps.exposureTimeMaxNs > 0L
+                val span = (caps.isoMax - caps.isoMin).coerceAtLeast(1)
+                proSeekBar.max = 100
+                proSeekBar.isEnabled = supported
+                val currentIso = state.sensitivityIso ?: caps.isoMin
+                proSeekBar.progress = if (supported) {
+                    (((currentIso - caps.isoMin).toFloat() / span) * 100f).toInt().coerceIn(0, 100)
+                } else 0
+                proValueReadout.text = state.sensitivityIso?.let { "ISO $it" } ?: "AUTO"
+                val defaultShutterNs = (1_000_000_000L / (streamConfig.fps * 2))
+                    .coerceIn(caps.exposureTimeMinNs.coerceAtLeast(1L), caps.exposureTimeMaxNs.coerceAtLeast(1L))
+                proSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(bar: SeekBar?, value: Int, user: Boolean) {
+                        val isoVal = caps.isoMin + ((value / 100f) * span).toInt()
+                        proValueReadout.text = "ISO $isoVal"
+                        if (user && supported) {
+                            camera.setManualExposure(state.exposureTimeNs ?: defaultShutterNs, isoVal)
+                        }
+                    }
+                    override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                    override fun onStopTrackingTouch(bar: SeekBar?) = Unit
+                })
+                bindProLockPill("AUTO", supported, state.sensitivityIso == null) { _ ->
+                    camera.setManualExposure(null, null)
+                    refreshProTabUi()
+                }
+            }
+            ProTab.Shutter -> {
+                proSliderRow.visibility = View.VISIBLE
+                proWbScroll.visibility = View.GONE
+                val minNs = caps.exposureTimeMinNs.coerceAtLeast(100_000L)
+                val maxNs = caps.exposureTimeMaxNs.coerceAtLeast(minNs)
+                val supported = caps.exposureTimeMaxNs > caps.exposureTimeMinNs && caps.isoMax > 0
+                val presetsNs = listOf(
+                    1_000_000_000L / 1000L,
+                    1_000_000_000L / 500L,
+                    1_000_000_000L / 250L,
+                    1_000_000_000L / 120L,
+                    1_000_000_000L / 60L,
+                    1_000_000_000L / 30L,
+                ).filter { it in minNs..maxNs }.ifEmpty { listOf(minNs) }
+                proSeekBar.max = (presetsNs.size - 1).coerceAtLeast(0)
+                proSeekBar.isEnabled = supported && presetsNs.size > 1
+                val curIdx = state.exposureTimeNs?.let { cur ->
+                    presetsNs.indices.minByOrNull { kotlin.math.abs(presetsNs[it] - cur) }
+                } ?: (presetsNs.size / 2)
+                proSeekBar.progress = curIdx.coerceIn(0, proSeekBar.max)
+                fun fmtShutter(ns: Long): String = "1/${(1_000_000_000L / ns.coerceAtLeast(1L)).coerceAtLeast(1L)}s"
+                proValueReadout.text = state.exposureTimeNs?.let(::fmtShutter) ?: "AUTO"
+                val defaultIso = (state.sensitivityIso ?: ((caps.isoMin + caps.isoMax) / 4).coerceIn(caps.isoMin, caps.isoMax))
+                proSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(bar: SeekBar?, value: Int, user: Boolean) {
+                        val ns = presetsNs[value.coerceIn(0, presetsNs.lastIndex)]
+                        proValueReadout.text = fmtShutter(ns)
+                        if (user && supported) {
+                            camera.setManualExposure(ns, defaultIso)
+                        }
+                    }
+                    override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                    override fun onStopTrackingTouch(bar: SeekBar?) = Unit
+                })
+                bindProLockPill("AUTO", supported, state.exposureTimeNs == null) { _ ->
+                    camera.setManualExposure(null, null)
+                    refreshProTabUi()
+                }
+            }
+            ProTab.Wb -> {
+                proSliderRow.visibility = View.GONE
+                proWbScroll.visibility = View.VISIBLE
+                proWbRow.removeAllViews()
+                val density = resources.displayMetrics.density
+                val monoFont = resources.getFont(R.font.geist_mono)
+                val names = mapOf(
+                    CaptureRequest.CONTROL_AWB_MODE_AUTO to "AUTO",
+                    CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT to "DAY",
+                    CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT to "CLOUD",
+                    CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT to "WARM",
+                    CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT to "FLUOR",
+                    CaptureRequest.CONTROL_AWB_MODE_SHADE to "SHADE",
+                )
+                val modes = caps.whiteBalanceModes.filter { names.containsKey(it) }
+                modes.forEach { mode ->
+                    val active = state.whiteBalanceMode == mode
+                    val pill = TextView(this).apply {
+                        text = names.getValue(mode)
+                        textSize = 11f
+                        typeface = monoFont
+                        gravity = Gravity.CENTER
+                        setPadding((12 * density).toInt(), 0, (12 * density).toInt(), 0)
+                        setBackgroundResource(if (active) R.drawable.bg_hud_pill_active else R.drawable.bg_hud_pill)
+                        setTextColor(getColor(if (active) R.color.os_accent_on else R.color.os_text_secondary))
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            camera.setWhiteBalance(mode)
+                            refreshProTabUi()
+                        }
+                    }
+                    proWbRow.addView(pill, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (34 * density).toInt()).apply {
+                        marginEnd = (6 * density).toInt()
+                    })
+                }
+                if (caps.awbLock) {
+                    val lockBtn = TextView(this).apply {
+                        text = if (state.awbLocked) "LOCKED" else "LOCK"
+                        textSize = 11f
+                        typeface = monoFont
+                        gravity = Gravity.CENTER
+                        setPadding((12 * density).toInt(), 0, (12 * density).toInt(), 0)
+                        setBackgroundResource(if (state.awbLocked) R.drawable.bg_hud_pill_active else R.drawable.bg_hud_pill)
+                        setTextColor(getColor(if (state.awbLocked) R.color.os_accent_on else R.color.os_brand_orange_hi))
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            camera.setAwbLock(!state.awbLocked)
+                            refreshProTabUi()
+                        }
+                    }
+                    proWbRow.addView(lockBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (34 * density).toInt()))
+                }
+            }
+        }
+    }
+
+    private fun bindProLockPill(label: String, supported: Boolean, active: Boolean, onToggle: (Boolean) -> Unit) {
+        proLockPill.visibility = View.VISIBLE
+        proLockPill.text = label
+        proLockPill.isEnabled = supported
+        proLockPill.alpha = if (supported) 1f else 0.38f
+        proLockPill.setBackgroundResource(if (active) R.drawable.bg_hud_pill_active else R.drawable.bg_hud_pill)
+        proLockPill.setTextColor(getColor(if (active) R.color.os_accent_on else R.color.os_text_secondary))
+        proLockPill.setOnClickListener { if (supported) onToggle(!active) }
+    }
+
+    // ─────────────────────────── Mic-Only Mode (Background Service + OBS Control) ───────────────────────────
+
+    private fun setMicOnlyMode(enabled: Boolean, fromObs: Boolean) {
+        if (enabled == micOnlyMode) return
+        if (enabled && (screenCaptureActive || screenConsentPending)) {
+            if (!fromObs) showHudToast("Stop screen sharing before switching to Mic-Only", isWarn = true)
+            return
+        }
+        if (enabled && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 100)
+            showHudToast("Grant microphone permission for Mic-Only mode", isWarn = true)
+            return
+        }
+        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+        }
+        micOnlyMode = enabled
+        getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE).edit()
+            .putBoolean(SettingsActivity.KEY_MIC_ONLY_MODE, enabled)
+            .apply()
+        if (enabled) {
+            closeProBar()
+            if (torchOn) {
+                torchOn = false
+                setTorchUi(false)
+            }
+            camera.stop()
+            encoder.stop()
+            MicOnlyService.startOrUpdate(this, activeTargetName)
+            micOnlyOverlay.alpha = 0f
+            micOnlyOverlay.visibility = View.VISIBLE
+            micOnlyOverlay.animate().alpha(1f).setDuration(220L).start()
+            micOnlySubtitle.text = if (isLiveSessionActive()) {
+                "Camera off · streaming microphone to ${activeTargetName ?: "OBS"}"
+            } else {
+                "Camera off · mic active in background for OBS"
+            }
+            if (isLiveSessionActive()) {
+                Thread({
+                    synchronized(callerLifecycleLock) {
+                        runCatching { audioEncoder.start() }
+                    }
+                }, "shinMicOnlyStart").apply { isDaemon = true; start() }
+            }
+            showHudToast(if (fromObs) "OBS switched to Mic-Only mode" else "Mic-Only enabled · runs in background")
+        } else {
+            MicOnlyService.stop(this)
+            micOnlyOverlay.animate().alpha(0f).setDuration(180L)
+                .withEndAction { if (!micOnlyMode) micOnlyOverlay.visibility = View.GONE }.start()
+            startPreviewIfAllowed()
+            if (isLiveSessionActive()) {
+                Thread({
+                    synchronized(callerLifecycleLock) {
+                        runCatching {
+                            adaptiveSession = -1L
+                            encoder.start()
+                            camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
+                        }
+                    }
+                }, "shinMicOnlyResumeVideo").apply { isDaemon = true; start() }
+            }
+            showHudToast(if (fromObs) "OBS restored camera video" else "Camera restored")
+        }
+        renderMicOnlyUi()
+        renderQualityChip()
+    }
+
+    private fun renderMicOnlyUi() {
+        if (!::lensTrayScroll.isInitialized) return
+        if (micOnlyMode) {
+            lensTrayScroll.visibility = View.GONE
+            btnFlipCamera.visibility = View.GONE
+            btnTorch.visibility = View.GONE
+        } else {
+            if (!screenCaptureActive) {
+                lensTrayScroll.visibility = View.VISIBLE
+            }
+            btnFlipCamera.visibility = if (availableLenses.any { it.isFrontFacing } && availableLenses.any { it.isBackFacing }) {
+                View.VISIBLE
+            } else View.GONE
+            btnTorch.visibility = if (currentLens.isFrontFacing) View.GONE else View.VISIBLE
+        }
+    }
+
+    private fun flipFrontBackCamera() {
+        if (micOnlyMode || screenCaptureActive) return
+        val target = if (currentLens.isFrontFacing) {
+            lastBackLens.takeIf { it in availableLenses }
+                ?: availableLenses.firstOrNull { it.isBackFacing }
+        } else {
+            lastBackLens = currentLens
+            availableLenses.firstOrNull { it.isFrontFacing }
+        } ?: return
+        btnFlipCamera.animate().rotationBy(180f).setDuration(260L)
+            .setInterpolator(PathInterpolator(0.16f, 1f, 0.3f, 1f)).start()
+        selectLens(target)
+    }
+
+    private fun showHudToast(message: String, isWarn: Boolean = false) {
+        if (message.isBlank()) return
+        if (!controlsVisible) {
+            if (!isWarn) return
+            showPreviewControls()
+        }
+        hudToastHideRunnable?.let(mainHandler::removeCallbacks)
+        hudToast.text = message
+        hudToast.setTextColor(getColor(if (isWarn) R.color.os_warning else R.color.os_text_secondary))
+        val slideOffset = -6f * resources.displayMetrics.density
+        hudToast.animate().cancel()
+        if (hudToast.visibility != View.VISIBLE) {
+            hudToast.alpha = 0f
+            hudToast.translationY = slideOffset
+            hudToast.visibility = View.VISIBLE
+        }
+        hudToast.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(200L)
+            .setInterpolator(PathInterpolator(0.16f, 1f, 0.3f, 1f))
+            .start()
+        val hide = Runnable {
+            hudToast.animate().alpha(0f).setDuration(160L)
+                .withEndAction { hudToast.visibility = View.GONE }.start()
+        }
+        hudToastHideRunnable = hide
+        mainHandler.postDelayed(hide, if (isWarn) 5_500L else 3_500L)
     }
 
     private fun showScreenShareUnavailable() {
@@ -581,7 +1149,7 @@ class MainActivity : Activity() {
         val confirmed = reservationState.confirmedReservation
         val message = when {
             streamConfig.requiresUsb ->
-                "Screen sharing requires a standard SDR profile. Choose one in Settings, then connect to OBS."
+                "Screen sharing requires a standard SDR profile. Choose one in Settings, then connect from OBS."
             checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED ->
                 "Allow camera access in Android Settings so OpenStream can start an OBS session."
             IrlStreamService.isLive ->
@@ -590,14 +1158,11 @@ class MainActivity : Activity() {
                 "The OBS control server isn’t ready. Close any other OpenStream build running on this phone and try again."
             obsStartupError != null -> obsStartupError
             pending != null ->
-                "Waiting for ${pending.slotLabel.ifBlank { "OBS" }} to respond. In the OpenStream dock in OBS, select this phone for that source."
+                "Waiting for ${pending.slotLabel.ifBlank { "OBS" }} to respond. In OBS, open Docks → OpenStream Camera Control and select this phone."
             confirmed != null ->
-                "OBS accepted ${confirmed.slotLabel.ifBlank { "the source" }}, but video hasn’t started. Check the source status in the OpenStream dock."
-            currentDevices.isEmpty() ->
-                "No OBS sources found. Open the OpenStream dock in OBS and put both devices on the same Wi-Fi or connect with USB tethering."
-            currentDevices.all { it.busy } ->
-                "All discovered OBS sources are in use. Free one in the OpenStream dock or add another source."
-            else -> "Choose an available OBS source on the camera screen, then wait for video to go live."
+                "OBS accepted ${confirmed.slotLabel.ifBlank { "the source" }}, but video hasn’t started. Check the OpenStream Camera Control dock in OBS."
+            else ->
+                "Connect this phone from OBS first: open Docks → OpenStream Camera Control in OBS, add an OpenStream source, and select this phone."
         }
         android.app.AlertDialog.Builder(this)
             .setTitle("Screen sharing unavailable")
@@ -674,6 +1239,13 @@ class MainActivity : Activity() {
                 statusDetail.text = "$message. Stop and select an SDR profile to retry."
             }
         }
+        onPreviewFailure = { message ->
+            mainHandler.post {
+                if (!phoneConnected && activeTargetName == null) {
+                    statusDetail.text = message
+                }
+            }
+        }
     }
 
     private fun applyStreamConfig(next: StreamConfig) {
@@ -698,6 +1270,7 @@ class MainActivity : Activity() {
         encoder = createVideoEncoder(activeStreamBitrate)
         audioEncoder = createAudioEncoder()
         camera = createCameraController()
+        renderQualityChip()
         if (activityStarted && lifecycleStartGate.canStart() && !blockedByIrlLive()) {
             phoneAdvertiser.start()
             initializeLenses()
@@ -736,6 +1309,7 @@ class MainActivity : Activity() {
                 if (activeTargetName != null) {
                     statusText.text = "Connection lost"
                     statusText.setTextColor(getColor(R.color.os_warning))
+                    setStatusDotColor(R.color.os_warning)
                     statusDetail.text = "Waiting for OBS to reconnect"
                 }
                 return@post
@@ -746,6 +1320,7 @@ class MainActivity : Activity() {
             startPhoneServerIfAllowed()
             statusText.text = "Connection lost"
             statusText.setTextColor(getColor(R.color.os_warning))
+            setStatusDotColor(R.color.os_warning)
             statusDetail.text = getString(R.string.status_waiting)
         }
     }
@@ -765,7 +1340,13 @@ class MainActivity : Activity() {
 
     private fun setupGestureDetector() {
         val focusIndicator = findViewById<View>(R.id.focusIndicator)
+        var pinchHandled = false
         scaleGestureDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                pinchHandled = true
+                scheduleLiveAutoHideIfEligible()
+                return true
+            }
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 val newZoom = camera.scaleZoom(detector.scaleFactor)
                 showZoomLabel(newZoom)
@@ -773,56 +1354,206 @@ class MainActivity : Activity() {
             }
         })
 
-        val focusGestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+        val flingThresholdPxPerSec = 1_200f * resources.displayMetrics.density
+        val viewfinderGestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(event: MotionEvent): Boolean = true
-            override fun onSingleTapUp(event: MotionEvent): Boolean {
-                if (previewPaused.visibility != View.VISIBLE && !screenCaptureActive && ::camera.isInitialized) {
-                    @Suppress("DEPRECATION")
-                    val rotation = windowManager.defaultDisplay.rotation * 90
-                    val accepted = camera.focusAtPreview(event.x / cameraPreview.width.coerceAtLeast(1),
-                        event.y / cameraPreview.height.coerceAtLeast(1), rotation,
-                        previewBufferSize?.let { it.width.toFloat() / it.height } ?: 16f / 9f)
-                    if (accepted) {
-                        val point = floatArrayOf(event.x, event.y)
-                        cameraPreview.matrix.mapPoints(point)
-                        focusIndicator.animate().cancel()
-                        focusIndicator.x = cameraPreview.left + point[0] - focusIndicator.width / 2f
-                        focusIndicator.y = cameraPreview.top + point[1] - focusIndicator.height / 2f
-                        focusIndicator.alpha = 1f
-                        focusIndicator.visibility = View.VISIBLE
-                        focusIndicator.animate().alpha(0f).setStartDelay(650L).setDuration(220L)
-                            .withEndAction { focusIndicator.visibility = View.INVISIBLE }
-                    } else {
-                        statusDetail.text = "Tap to focus is unavailable in the current camera mode."
-                    }
+
+            override fun onFling(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                velocityX: Float,
+                velocityY: Float,
+            ): Boolean {
+                if (pinchHandled || e1 == null) return false
+                val dx = kotlin.math.abs(e2.x - e1.x)
+                val dy = e2.y - e1.y
+                if (kotlin.math.abs(dy) <= 2f * dx) return false
+                if (controlsVisible && velocityY > flingThresholdPxPerSec) {
+                    hidePreviewControls()
+                    return true
                 }
-                cameraPreview.performClick()
+                if (!controlsVisible && velocityY < -flingThresholdPxPerSec) {
+                    showPreviewControls()
+                    return true
+                }
+                return false
+            }
+
+            override fun onSingleTapUp(event: MotionEvent): Boolean {
+                if (pinchHandled) return true
+                // Rule 1: If HUD is hidden, first tap ONLY shows the HUD (no refocus).
+                if (!controlsVisible) {
+                    showPreviewControls()
+                    return true
+                }
+                // Rule 2: Tap in letterbox band (outside preview rect) or when focus unavailable -> hide HUD.
+                val inPreview = event.x >= cameraPreview.left && event.x <= cameraPreview.right &&
+                    event.y >= cameraPreview.top && event.y <= cameraPreview.bottom
+                if (!inPreview || previewPaused.visibility == View.VISIBLE || screenCaptureActive || !::camera.isInitialized) {
+                    hidePreviewControls()
+                    return true
+                }
+                // Rule 3: Tap inside preview -> focus ONLY (never toggles HUD).
+                val localX = event.x - cameraPreview.left
+                val localY = event.y - cameraPreview.top
+                @Suppress("DEPRECATION")
+                val rotation = windowManager.defaultDisplay.rotation * 90
+                val accepted = camera.focusAtPreview(
+                    localX / cameraPreview.width.coerceAtLeast(1),
+                    localY / cameraPreview.height.coerceAtLeast(1),
+                    rotation,
+                    previewBufferSize?.let { it.width.toFloat() / it.height } ?: 16f / 9f,
+                )
+                if (accepted) {
+                    focusIndicator.animate().cancel()
+                    focusIndicator.backgroundTintList = getColorStateList(R.color.os_brand_orange_hi)
+                    focusIndicator.x = event.x - focusIndicator.width / 2f
+                    focusIndicator.y = event.y - focusIndicator.height / 2f
+                    focusIndicator.scaleX = 1.42f
+                    focusIndicator.scaleY = 1.42f
+                    focusIndicator.alpha = 0f
+                    focusIndicator.visibility = View.VISIBLE
+                    focusIndicator.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .alpha(1f)
+                        .setDuration(190L)
+                        .setInterpolator(OvershootInterpolator(1.3f))
+                        .withEndAction {
+                            focusIndicator.backgroundTintList = getColorStateList(R.color.os_success)
+                            focusIndicator.animate()
+                                .alpha(0f)
+                                .setStartDelay(560L)
+                                .setDuration(240L)
+                                .setInterpolator(DecelerateInterpolator())
+                                .withEndAction { focusIndicator.visibility = View.INVISIBLE }
+                                .start()
+                        }
+                        .start()
+                    scheduleLiveAutoHideIfEligible()
+                } else {
+                    showHudToast("Tap to focus unavailable in this mode")
+                }
                 return true
             }
-        })
-        val toggleControls = View.OnClickListener {
-            if (topControls.visibility == View.VISIBLE) {
-                topControls.visibility = View.INVISIBLE
-                bottomControls.visibility = View.INVISIBLE
-                mainHandler.postDelayed(restorePreviewControls, PREVIEW_CONTROLS_HIDE_MS)
-            } else {
-                showPreviewControls()
-            }
+        }).apply {
+            setIsLongpressEnabled(false)
         }
-        cameraPreview.setOnClickListener(toggleControls)
-        previewContainer.setOnClickListener(toggleControls)
-        // Also handle pinch on the preview surface itself
-        cameraPreview.setOnTouchListener { _, event ->
+
+        gestureLayer.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                pinchHandled = false
+            }
+            if (event.pointerCount >= 2) {
+                pinchHandled = true
+            }
             scaleGestureDetector.onTouchEvent(event)
-            focusGestures.onTouchEvent(event)
+            if (!scaleGestureDetector.isInProgress) {
+                viewfinderGestures.onTouchEvent(event)
+            }
             true
         }
     }
 
+    private fun isLiveSessionActive(): Boolean = phoneConnected || activeTargetName != null
+
+    private fun cancelLiveAutoHide() {
+        mainHandler.removeCallbacks(autoHideHudRunnable)
+    }
+
+    private fun scheduleLiveAutoHideIfEligible() {
+        cancelLiveAutoHide()
+        if (!isLiveSessionActive() || !controlsVisible || proBarOpen) return
+        val a11y = getSystemService(AccessibilityManager::class.java)
+        if (a11y?.isTouchExplorationEnabled == true) return
+        val timeoutMs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && a11y != null) {
+            a11y.getRecommendedTimeoutMillis(
+                LIVE_AUTO_HIDE_MS.toInt(),
+                AccessibilityManager.FLAG_CONTENT_ICONS or AccessibilityManager.FLAG_CONTENT_CONTROLS,
+            ).toLong().coerceAtLeast(LIVE_AUTO_HIDE_MS)
+        } else {
+            LIVE_AUTO_HIDE_MS
+        }
+        mainHandler.postDelayed(autoHideHudRunnable, timeoutMs)
+    }
+
+    private fun setSystemBarsVisible(visible: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val controller = window.insetsController ?: return
+            controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (visible) {
+                controller.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            } else {
+                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (visible) {
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            } else {
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            }
+        }
+    }
+
+    private fun hidePreviewControls() {
+        cancelLiveAutoHide()
+        if (!controlsVisible) return
+        controlsVisible = false
+        val dyTop = -12f * resources.displayMetrics.density
+        val dyBottom = 16f * resources.displayMetrics.density
+        val hideEase = PathInterpolator(0.4f, 0f, 1f, 1f)
+        listOf(topControls, scrimTop).forEach { v ->
+            v.animate().cancel()
+            v.animate().alpha(0f).translationY(dyTop).setDuration(180L).setInterpolator(hideEase)
+                .withEndAction { if (!controlsVisible) v.visibility = View.INVISIBLE }.start()
+        }
+        listOf(bottomControls, scrimBottom).forEach { v ->
+            v.animate().cancel()
+            v.animate().alpha(0f).translationY(dyBottom).setDuration(180L).setInterpolator(hideEase)
+                .withEndAction { if (!controlsVisible) v.visibility = View.INVISIBLE }.start()
+        }
+        topControls.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        bottomControls.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        setSystemBarsVisible(false)
+        if (isLiveSessionActive()) {
+            cleanTally.animate().cancel()
+            cleanTally.alpha = 0f
+            cleanTally.visibility = View.VISIBLE
+            cleanTally.animate().alpha(1f).setStartDelay(180L).setDuration(200L).start()
+        }
+    }
+
     private fun showPreviewControls() {
-        mainHandler.removeCallbacks(restorePreviewControls)
-        topControls.visibility = View.VISIBLE
-        bottomControls.visibility = View.VISIBLE
+        cancelLiveAutoHide()
+        val showEase = PathInterpolator(0.16f, 1f, 0.3f, 1f)
+        controlsVisible = true
+        setSystemBarsVisible(true)
+        cleanTally.animate().cancel()
+        if (cleanTally.visibility == View.VISIBLE) {
+            cleanTally.animate().alpha(0f).setDuration(120L)
+                .withEndAction { if (controlsVisible) cleanTally.visibility = View.GONE }.start()
+        }
+        topControls.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        bottomControls.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        listOf(topControls, scrimTop).forEach { v ->
+            v.animate().cancel()
+            v.visibility = View.VISIBLE
+            v.animate().alpha(1f).translationY(0f).setDuration(240L).setInterpolator(showEase).start()
+        }
+        listOf(bottomControls, scrimBottom).forEach { v ->
+            v.animate().cancel()
+            v.visibility = View.VISIBLE
+            v.animate().alpha(1f).translationY(0f).setStartDelay(20L).setDuration(240L).setInterpolator(showEase).start()
+        }
+        scheduleLiveAutoHideIfEligible()
     }
 
     // ─────────────────────────── Lens switching ───────────────────────────
@@ -838,26 +1569,54 @@ class MainActivity : Activity() {
 
     private fun buildLensButtons() {
         lensSelectorRow.removeAllViews()
-        for (lens in availableLenses) {
+        val density = resources.displayMetrics.density
+        val btnHeight = (34 * density).toInt()
+        val minBtnWidth = (44 * density).toInt()
+        val hPad = (12 * density).toInt()
+        val gap = (2 * density).toInt()
+        val monoFont = resources.getFont(R.font.geist_mono)
+        if (currentLens.isBackFacing) {
+            lastBackLens = currentLens
+        }
+        // Show only back zoom lenses in the capsule (or a clean FRONT pill on front cam);
+        // front/back switching lives in the dedicated Flip button right beside it!
+        val shownLenses = if (currentLens.isFrontFacing) {
+            listOf(currentLens)
+        } else {
+            availableLenses.filter { it.isBackFacing }.ifEmpty { listOf(currentLens) }
+        }
+        for ((index, lens) in shownLenses.withIndex()) {
+            val selected = (lens == currentLens)
             val btn = TextView(this).apply {
-                text = lens.shortLabel
-                textSize = 14f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                text = if (lens.isFrontFacing) "FRONT" else lens.shortLabel
+                textSize = 11.5f
+                typeface = monoFont
                 gravity = Gravity.CENTER
-                val size = resources.getDimensionPixelSize(R.dimen.os_lens_btn_size)
-                layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                    marginEnd = resources.getDimensionPixelSize(R.dimen.os_spacing_sm)
+                minWidth = minBtnWidth
+                setPadding(hPad, 0, hPad, 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    btnHeight,
+                ).apply {
+                    if (index < shownLenses.lastIndex) {
+                        marginEnd = gap
+                    }
                 }
-                setBackgroundResource(R.drawable.bg_lens_selector)
-                isSelected = (lens == currentLens)
+                setBackgroundResource(R.drawable.bg_lens_item)
+                isSelected = selected
                 setTextColor(
-                    if (isSelected) getColor(R.color.os_black)
+                    if (selected) getColor(R.color.os_accent_on)
                     else getColor(R.color.os_text_secondary)
                 )
-                setOnClickListener { selectLens(lens) }
+                attachPressSpring(this)
+                setOnClickListener {
+                    selectLens(lens)
+                    scheduleLiveAutoHideIfEligible()
+                }
             }
             lensSelectorRow.addView(btn)
         }
+        renderMicOnlyUi()
     }
 
     private fun selectLens(lens: CameraLens) {
@@ -934,14 +1693,16 @@ class MainActivity : Activity() {
         keepScreenOn = !keepScreenOn
         if (keepScreenOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            btnKeepScreenOn.text = "STAY ✓"
-            btnKeepScreenOn.setBackgroundResource(R.drawable.bg_minimal_pill_active)
-            btnKeepScreenOn.setTextColor(getColor(R.color.os_black))
+            btnKeepScreenOn.text = "STAY ON ✓"
+            btnKeepScreenOn.setBackgroundResource(R.drawable.bg_hud_pill_active)
+            btnKeepScreenOn.setTextColor(getColor(R.color.os_accent_on))
+            btnKeepScreenOn.compoundDrawableTintList = getColorStateList(R.color.os_accent_on)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            btnKeepScreenOn.text = "STAY"
+            btnKeepScreenOn.text = "STAY ON"
             btnKeepScreenOn.setTextColor(getColor(R.color.os_text_secondary))
-            btnKeepScreenOn.setBackgroundResource(R.drawable.bg_minimal_pill)
+            btnKeepScreenOn.compoundDrawableTintList = getColorStateList(R.color.os_accent_dim)
+            btnKeepScreenOn.setBackgroundResource(R.drawable.bg_hud_pill)
         }
     }
 
@@ -957,153 +1718,82 @@ class MainActivity : Activity() {
 
     private fun setTorchUi(enabled: Boolean) {
         btnTorch.contentDescription = getString(if (enabled) R.string.torch_turn_off else R.string.torch_turn_on)
-        val pill = getDrawable(if (enabled) R.drawable.bg_minimal_pill_active else R.drawable.bg_minimal_pill)
-        btnTorch.background = InsetDrawable(pill, resources.getDimensionPixelSize(R.dimen.os_spacing_xs))
-        btnTorch.imageTintList = getColorStateList(if (enabled) R.color.os_black else R.color.os_text_primary)
+        btnTorch.setBackgroundResource(if (enabled) R.drawable.bg_hud_pill_active else R.drawable.bg_hud_pill)
+        btnTorch.imageTintList = getColorStateList(if (enabled) R.color.os_accent_on else R.color.os_accent_dim)
     }
 
     // ─────────────────────────── Zoom ───────────────────────────
 
     private fun showZoomLabel(zoom: Float) {
         zoomLabel.text = String.format("%.1f×", zoom)
-        zoomLabel.visibility = View.VISIBLE
+        if (zoomLabel.visibility != View.VISIBLE) {
+            zoomLabel.alpha = 0f
+            zoomLabel.scaleX = 0.88f
+            zoomLabel.scaleY = 0.88f
+            zoomLabel.visibility = View.VISIBLE
+            zoomLabel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160L)
+                .setInterpolator(OvershootInterpolator(1.3f)).start()
+        } else {
+            zoomLabel.animate().cancel()
+            zoomLabel.alpha = 1f
+            zoomLabel.scaleX = 1f
+            zoomLabel.scaleY = 1f
+        }
 
         // Auto-hide after 1.5s
         zoomHideRunnable?.let { mainHandler.removeCallbacks(it) }
-        val hideRunnable = Runnable { zoomLabel.visibility = View.GONE }
+        val hideRunnable = Runnable {
+            zoomLabel.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(180L)
+                .withEndAction { zoomLabel.visibility = View.GONE }.start()
+        }
         zoomHideRunnable = hideRunnable
         mainHandler.postDelayed(hideRunnable, 1_500)
     }
 
     // ─────────────────────────── Connection ───────────────────────────
 
-    private fun renderObsSlots(devices: List<DiscoveredObsDevice>) {
-        // Diff by sourceInstanceId + visible state instead of rebuilding views on
-        // every 1s discovery beacon. Beacons re-fire continuously while OBS is
-        // alive; without this, each beacon paid removeAllViews() + N TextView
-        // inflations on the UI thread even when nothing changed.
-        val renderKeys = devices.map { device ->
-            "${device.sourceInstanceId}|${device.displayLabel}|${device.isUsb}|${device.bitrateMbps}|${slotAvailabilityLabel(device, advertisedReservationId == device.sourceInstanceId)}"
-        }
-        if (renderKeys == lastObsSlotRenderKeys) return
-        lastObsSlotRenderKeys = renderKeys
-        obsSlotList.removeAllViews()
-        if (devices.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = getString(R.string.section_obs_slots) + "\n" + getString(R.string.status_no_slots)
-                textSize = 12f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(getColor(R.color.os_text_tertiary))
-                gravity = Gravity.CENTER
-                alpha = 0.8f
-            }
-            obsSlotList.addView(empty)
+    private fun renderQualityChip() {
+        if (!::qualityChip.isInitialized) return
+        if (micOnlyMode) {
+            qualityChip.text = "MIC ONLY"
             return
         }
-
-        val title = TextView(this).apply {
-            text = getString(R.string.section_obs_slots)
-            textSize = 10f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(getColor(R.color.os_text_secondary))
-            letterSpacing = 0.1f
-            setPadding(0, 0, resources.getDimensionPixelSize(R.dimen.os_spacing_md), 0)
+        val resLabel = when (streamConfig.height) {
+            2160 -> "4K"
+            else -> "${streamConfig.height}p"
         }
-        obsSlotList.addView(title)
-
-        devices.forEach { device ->
-            val isReservedForThisPhone = advertisedReservationId == device.sourceInstanceId
-            val enabled = !device.busy || isReservedForThisPhone
-            val card = TextView(this).apply {
-                val transportBadge = if (device.isUsb) " · USB" else ""
-                text = "${device.displayLabel}$transportBadge · ${slotAvailabilityLabel(device, isReservedForThisPhone)}"
-                textSize = 12f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                gravity = Gravity.CENTER
-                setTextColor(
-                    if (isReservedForThisPhone && phoneConnected) getColor(R.color.os_black)
-                    else if (enabled) getColor(R.color.os_text_primary)
-                    else getColor(R.color.os_text_tertiary)
-                )
-                setBackgroundResource(
-                    if (isReservedForThisPhone && phoneConnected) R.drawable.bg_minimal_pill_active
-                    else if (isReservedForThisPhone) R.drawable.bg_minimal_pill
-                    else R.drawable.bg_minimal_pill
-                )
-                alpha = if (enabled) 1f else 0.45f
-                minHeight = resources.getDimensionPixelSize(R.dimen.os_control_btn_size)
-                setPadding(
-                    resources.getDimensionPixelSize(R.dimen.os_spacing_lg),
-                    0,
-                    resources.getDimensionPixelSize(R.dimen.os_spacing_lg),
-                    0,
-                )
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    resources.getDimensionPixelSize(R.dimen.os_control_btn_size),
-                ).apply {
-                    marginEnd = resources.getDimensionPixelSize(R.dimen.os_spacing_sm)
-                }
-                setOnClickListener {
-                    val latest = currentDevices.firstOrNull { it.sourceInstanceId == device.sourceInstanceId }
-                    if (latest == null) {
-                        statusText.text = "OBS source unavailable"
-                        statusDetail.text = "Check that OBS is open and both devices are on the same network."
-                    } else {
-                        reserveForSlot(latest)
-                    }
-                }
-            }
-            obsSlotList.addView(card)
+        val modeSuffix = buildString {
+            if (streamConfig.hdr) append(" · HDR")
+            else if (streamConfig.requiresUsb) append(" · USB")
         }
+        qualityChip.text = "$resLabel${streamConfig.fps}$modeSuffix"
     }
 
-    private fun reserveForSlot(device: DiscoveredObsDevice) {
-        if (device.busy && advertisedReservationId != device.sourceInstanceId) {
-            statusDetail.text = "${device.displayLabel} is in use. Choose another source or free it in OBS."
-            return
-        }
-        if (reservedBy == device.sourceInstanceId) {
-            if (!phoneConnected) {
-                statusDetail.text = "OBS accepted ${device.displayLabel}. Waiting for video to start."
-            }
-            return
-        }
+    private fun setStatusDotColor(colorRes: Int) {
+        if (!::statusDot.isInitialized) return
+        statusDot.backgroundTintList = getColorStateList(colorRes)
+    }
 
-        // UI-initiated selection is pending-only: it is advertised so the
-        // matching OBS instance can POST /reserve, but it is not busy and
-        // cannot authorize camera controls until /reserve confirms it. The
-        // OBS host binds its peer IP on its next POST /reserve with the same
-        // sourceInstanceId (the server allows adoption while unbound), so no
-        // separate mirror call is needed and no network work happens here.
-        // If connected to someone else and user explicitly taps a new slot, disconnect the old stream
-        if (phoneConnected && reservedBy != device.sourceInstanceId) {
-            stopStream(updateStatus = false)
-        }
-
-        if (selectForSource(device.sourceInstanceId, device.displayLabel, device.bitrateMbps, device.host)) {
-            obsStartupError = null
-            statusText.text = "Selected ${device.displayLabel}"
-            statusDetail.text = "Waiting for OBS acknowledgement"
-            renderDisconnectVisibility()
-            renderObsSlots(currentDevices)
+    private fun renderStreamSourceButton() {
+        if (!::btnStreamSource.isInitialized) return
+        if (screenCaptureActive) {
+            btnStreamSource.text = "STOP"
+            btnStreamSource.setBackgroundResource(R.drawable.bg_hud_pill_active)
+            btnStreamSource.setTextColor(getColor(R.color.os_accent_on))
+            btnStreamSource.compoundDrawableTintList = getColorStateList(R.color.os_accent_on)
+            lensTrayScroll.visibility = View.GONE
+            btnStopSharingInline.visibility = View.VISIBLE
         } else {
-            statusDetail.text = "Disconnect from the current OBS source before switching to ${device.displayLabel}."
+            btnStreamSource.text = "SHARE"
+            btnStreamSource.setBackgroundResource(R.drawable.bg_hud_pill)
+            btnStreamSource.setTextColor(getColor(R.color.os_text_secondary))
+            btnStreamSource.compoundDrawableTintList = getColorStateList(R.color.os_accent_dim)
+            if (!micOnlyMode) lensTrayScroll.visibility = View.VISIBLE
+            btnStopSharingInline.visibility = View.GONE
         }
     }
 
-    private fun slotAvailabilityLabel(
-        device: DiscoveredObsDevice,
-        reservedForThisPhone: Boolean,
-    ): String {
-        return when {
-            reservedForThisPhone && phoneConnected -> "Live"
-            reservedForThisPhone && reservedBy == device.sourceInstanceId -> "Waiting for video"
-            reservedForThisPhone -> "Connecting"
-            device.busy -> "Busy"
-            else -> "Available"
-        }
-    }
+    private fun updateObsGuideVisibility() = Unit
 
     private fun handlePairingIntent(intent: Intent?) {
         val uri: Uri = intent?.data ?: return
@@ -1157,9 +1847,13 @@ class MainActivity : Activity() {
                 synchronized(callerLifecycleLock) {
                     check(callerGeneration == generation) { "SRT caller connection was cancelled" }
                     adaptiveSession = -1L
-                    encoder.start()
-                    startAudioIfAllowed()
-                    camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
+                    if (micOnlyMode) {
+                        startAudioIfAllowed()
+                    } else {
+                        encoder.start()
+                        startAudioIfAllowed()
+                        camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
+                    }
                 }
                 mainHandler.post {
                     if (callerGeneration != generation) return@post
@@ -1280,7 +1974,9 @@ class MainActivity : Activity() {
         activeTargetName = null
         statusText.text = getString(R.string.status_ready)
         statusText.setTextColor(getColor(R.color.os_text_primary))
+        setStatusDotColor(R.color.os_success)
         statusDetail.text = getString(R.string.status_waiting)
+        updateObsGuideVisibility()
         renderDisconnectVisibility()
 
         val thread = Thread({
@@ -1339,9 +2035,20 @@ class MainActivity : Activity() {
                         synchronized(callerLifecycleLock) {
                             check(isListenerActive(generation) && phoneConnected) { "Session startup cancelled" }
                             adaptiveSession = -1L
-                            encoder.start()
-                            startAudioIfAllowed()
-                            camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
+                            if (micOnlyMode) {
+                                startAudioIfAllowed()
+                                mainHandler.post {
+                                    if (phoneConnected && phoneServerRunning) {
+                                        showLiveState(liveTargetName)
+                                        mainHandler.removeCallbacks(statsTicker)
+                                        mainHandler.post(statsTicker)
+                                    }
+                                }
+                            } else {
+                                encoder.start()
+                                startAudioIfAllowed()
+                                camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
+                            }
                         }
                         while (isListenerActive(generation) && phoneConnected) {
                             if (streamConfig.requiresUsb) {
@@ -1391,6 +2098,7 @@ class MainActivity : Activity() {
                             hideLiveState()
                             if (startupError == null) {
                                 statusText.text = getString(R.string.status_ready)
+                                setStatusDotColor(R.color.os_success)
                                 statusDetail.text = highModeError ?: reservedSlotLabel?.let { "Holding $it for reconnect" }
                                     ?: getString(R.string.status_waiting)
                             }
@@ -1613,9 +2321,9 @@ class MainActivity : Activity() {
                     ) {
                         selectedObsHost = null
                         statusText.text = "OBS didn’t respond"
-                        obsStartupError = "In the OpenStream dock in OBS, select this phone for the source, then try again."
+                        setStatusDotColor(R.color.os_warning)
+                        obsStartupError = "In OBS, open Docks → OpenStream Camera Control and select this phone."
                         statusDetail.text = obsStartupError
-                        renderObsSlots(currentDevices)
                     }
                 }
             }
@@ -1641,9 +2349,9 @@ class MainActivity : Activity() {
                     ) {
                         selectedObsHost = null
                         statusText.text = "OBS video connection timed out"
-                        obsStartupError = "Check the source status in the OpenStream dock, then select the source again."
+                        setStatusDotColor(R.color.os_warning)
+                        obsStartupError = "Check Docks → OpenStream Camera Control in OBS, then select this phone again."
                         statusDetail.text = obsStartupError
-                        renderObsSlots(currentDevices)
                     }
                 }
             }
@@ -1670,28 +2378,55 @@ class MainActivity : Activity() {
 
     private fun showLiveState(targetName: String) {
         obsStartupError = null
-        liveBadge.visibility = View.VISIBLE
         btnStop.visibility = View.VISIBLE
-        previewPaused.visibility = if (streamConfig.requiresUsb) View.VISIBLE else View.GONE
-        startLiveDotAnimation()
-        statusText.text = getString(R.string.status_streaming, targetName)
+        previewPaused.visibility = if (streamConfig.requiresUsb && !micOnlyMode) View.VISIBLE else View.GONE
+        statusText.text = if (micOnlyMode) "MIC · $targetName" else getString(R.string.status_streaming, targetName)
         statusText.setTextColor(getColor(R.color.os_text_primary))
-        statusDetail.text = "${streamConfig.width}×${streamConfig.height}@${streamConfig.fps} · ${activeStreamBitrate / 1_000_000} Mbps"
+        setStatusDotColor(R.color.os_live_red)
+        connectedBanner.text = "You are connected to $targetName"
+        connectedBanner.visibility = View.VISIBLE
+        statusDetail.text = if (micOnlyMode) {
+            "Audio-only · microphone streaming to $targetName"
+        } else {
+            "${streamConfig.width}×${streamConfig.height}@${streamConfig.fps} · ${activeStreamBitrate / 1_000_000} Mbps"
+        }
+        if (micOnlyMode) MicOnlyService.startOrUpdate(this, targetName)
+        startLiveDotAnimation()
+        updateObsGuideVisibility()
+        scheduleLiveAutoHideIfEligible()
     }
 
     private fun hideLiveState() {
+        cancelLiveAutoHide()
+        cleanTally.visibility = View.GONE
+        connectedBanner.visibility = View.GONE
         previewPaused.visibility = View.GONE
-        liveBadge.visibility = View.GONE
         streamInfoChip.visibility = View.GONE
         stopLiveDotAnimation()
+        setStatusDotColor(R.color.os_accent_dim)
+        if (micOnlyMode) MicOnlyService.startOrUpdate(this, null)
+        updateObsGuideVisibility()
+        if (!controlsVisible) showPreviewControls()
     }
 
     private fun startLiveDotAnimation() {
         stopLiveDotAnimation()
-        liveDotAnimator = ObjectAnimator.ofFloat(liveDot, "alpha", 1f, 0.3f).apply {
-            duration = 800
-            repeatMode = ValueAnimator.REVERSE
+        statusTallyRing.visibility = View.VISIBLE
+        val sx = ObjectAnimator.ofFloat(statusTallyRing, "scaleX", 1f, 1.85f).apply {
             repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.RESTART
+        }
+        val sy = ObjectAnimator.ofFloat(statusTallyRing, "scaleY", 1f, 1.85f).apply {
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.RESTART
+        }
+        val alpha = ObjectAnimator.ofFloat(statusTallyRing, "alpha", 0.45f, 0f).apply {
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.RESTART
+        }
+        liveDotAnimator = AnimatorSet().apply {
+            playTogether(sx, sy, alpha)
+            duration = 2_400L
             start()
         }
     }
@@ -1699,6 +2434,12 @@ class MainActivity : Activity() {
     private fun stopLiveDotAnimation() {
         liveDotAnimator?.cancel()
         liveDotAnimator = null
+        if (::statusTallyRing.isInitialized) {
+            statusTallyRing.visibility = View.GONE
+            statusTallyRing.scaleX = 1f
+            statusTallyRing.scaleY = 1f
+            statusTallyRing.alpha = 0f
+        }
     }
 
     private fun stopScreenCapture() {
@@ -1709,7 +2450,8 @@ class MainActivity : Activity() {
             phoneServerRunning = false
             listenerGeneration += 1
             val updateUi = {
-                findViewById<TextView>(R.id.btnStreamSource).text = "Source · Camera"
+                renderStreamSourceButton()
+                updateObsGuideVisibility()
                 statusDetail.text = "Screen sharing ended. Reconnect and grant consent to share again."
             }
             if (Looper.myLooper() == Looper.getMainLooper()) updateUi() else mainHandler.post(updateUi)
@@ -1755,12 +2497,20 @@ class MainActivity : Activity() {
         if (forceFailure || stats.sendFailures > 0) {
             statusText.text = "Send issue"
             statusText.setTextColor(getColor(R.color.os_warning))
+            setStatusDotColor(R.color.os_warning)
+        } else if (micOnlyMode) {
+            statusText.text = "MIC · $targetName"
+            statusText.setTextColor(getColor(R.color.os_text_primary))
+            setStatusDotColor(R.color.os_live_red)
+            micOnlySubtitle.text = "Streaming microphone audio to $targetName"
         } else if (stats.accessUnitsSent == 0L) {
             statusText.text = "Waiting for frames…"
             statusText.setTextColor(getColor(R.color.os_text_primary))
+            setStatusDotColor(R.color.os_warning)
         } else {
             statusText.text = getString(R.string.status_streaming, targetName)
             statusText.setTextColor(getColor(R.color.os_text_primary))
+            setStatusDotColor(R.color.os_live_red)
         }
 
         streamInfoChip.visibility = View.VISIBLE
@@ -1782,7 +2532,7 @@ class MainActivity : Activity() {
     // ─────────────────────────── Utilities ───────────────────────────
 
     private fun startPreviewIfAllowed() {
-        if (!screenCaptureActive && !screenConsentPending && activityStarted && lifecycleStartGate.canStart() && !IrlStreamService.isLive &&
+        if (!micOnlyMode && !screenCaptureActive && !screenConsentPending && activityStarted && lifecycleStartGate.canStart() && !IrlStreamService.isLive &&
             checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
             cameraPreview.holder.surface.isValid
         ) {
@@ -1790,9 +2540,35 @@ class MainActivity : Activity() {
             val size = previewBufferSize
             val frame = cameraPreview.holder.surfaceFrame
             if (size == null || (frame.width() == size.width && frame.height() == size.height)) {
+                cancelPreviewStartFallback()
+                camera.startPreview()
+            } else {
+                // On some custom ROMs or with Developer Options display scaling,
+                // SurfaceHolder.setFixedSize() may not report matching surfaceFrame
+                // dimensions. Fall back to starting preview so we never stay black.
+                schedulePreviewStartFallback()
+            }
+        }
+    }
+
+    private fun schedulePreviewStartFallback() {
+        cancelPreviewStartFallback()
+        val fallback = Runnable {
+            previewStartFallbackRunnable = null
+            if (!screenCaptureActive && !screenConsentPending && activityStarted && lifecycleStartGate.canStart() && !IrlStreamService.isLive &&
+                checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
+                cameraPreview.holder.surface.isValid
+            ) {
                 camera.startPreview()
             }
         }
+        previewStartFallbackRunnable = fallback
+        mainHandler.postDelayed(fallback, PREVIEW_START_FALLBACK_MS)
+    }
+
+    private fun cancelPreviewStartFallback() {
+        previewStartFallbackRunnable?.let(mainHandler::removeCallbacks)
+        previewStartFallbackRunnable = null
     }
 
     private fun requestRuntimePermissions() {
@@ -1814,26 +2590,31 @@ class MainActivity : Activity() {
             val params = window.attributes
             params.screenBrightness = 0.001f // minimum possible brightness
             window.attributes = params
-            // Show black overlay to hide all UI (saves power on OLED)
+            // Show black overlay smoothly to hide all UI (saves power on OLED)
+            screenOffOverlay.alpha = 0f
             screenOffOverlay.visibility = View.VISIBLE
+            screenOffOverlay.animate().alpha(1f).setDuration(220L).start()
             // Ensure screen stays on even when dimmed
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            btnScreenOff.text = "DISPLAY ✓"
-            btnScreenOff.setBackgroundResource(R.drawable.bg_minimal_pill_active)
-            btnScreenOff.setTextColor(getColor(R.color.os_black))
+            btnScreenOff.text = "SCREEN OFF"
+            btnScreenOff.setBackgroundResource(R.drawable.bg_hud_pill_active)
+            btnScreenOff.setTextColor(getColor(R.color.os_accent_on))
+            btnScreenOff.compoundDrawableTintList = getColorStateList(R.color.os_accent_on)
         } else {
             // Restore original brightness
             val params = window.attributes
             params.screenBrightness = if (originalBrightness >= 0) originalBrightness else -1f
             window.attributes = params
-            screenOffOverlay.visibility = View.GONE
+            screenOffOverlay.animate().alpha(0f).setDuration(200L)
+                .withEndAction { screenOffOverlay.visibility = View.GONE }.start()
             // Restore keep-screen-on to user's toggle state
             if (!keepScreenOn) {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
-            btnScreenOff.text = "DISPLAY"
-            btnScreenOff.setBackgroundResource(R.drawable.bg_minimal_pill)
+            btnScreenOff.text = "SCREEN OFF"
+            btnScreenOff.setBackgroundResource(R.drawable.bg_hud_pill)
             btnScreenOff.setTextColor(getColor(R.color.os_text_secondary))
+            btnScreenOff.compoundDrawableTintList = getColorStateList(R.color.os_accent_dim)
         }
     }
 
@@ -1883,62 +2664,140 @@ class MainActivity : Activity() {
     }
 
     private fun adjustPreviewAspectRatio() {
-        val containerWidth = previewContainer.width
-        val containerHeight = previewContainer.height
-        if (containerWidth == 0 || containerHeight == 0) return
+        val w = previewContainer.width
+        val h = previewContainer.height
+        if (w == 0 || h == 0) return
 
-        val bufferAspect = previewBufferSize?.let { it.width.toFloat() / it.height } ?: 16f / 9f
+        val density = resources.displayMetrics.density
+        val topZone = (50f * density).toInt()
+        val bottomZone = (62f * density).toInt()
+        val availW = (w - stableSafeLeft - stableSafeRight).coerceAtLeast(1)
+        val availH = (h - stableSafeTop - stableSafeBottom).coerceAtLeast(1)
+
+        val bufferAspect = previewBufferSize?.let { it.width.toFloat() / it.height } ?: (16f / 9f)
         val displayRotation = (cameraPreview.display?.rotation ?: 0) * 90
         val swapsDimensions = (previewSensorOrientation - displayRotation) % 180 != 0
         val previewAspect = if (swapsDimensions) 1f / bufferAspect else bufferAspect
-        val targetWidth = minOf(containerWidth, (containerHeight * previewAspect).toInt()).coerceAtLeast(1)
-        val targetHeight = minOf(containerHeight, (containerWidth / previewAspect).toInt()).coerceAtLeast(1)
+
+        var previewW = availW
+        var previewH = (previewW / previewAspect).toInt().coerceAtLeast(1)
+        if (previewH > availH) {
+            previewH = availH
+            previewW = (previewH * previewAspect).toInt().coerceAtLeast(1)
+        }
+
+        val free = availH - previewH
+        val topMargin = if (free >= topZone + bottomZone) {
+            stableSafeTop + topZone + (free - topZone - bottomZone) / 2
+        } else {
+            stableSafeTop + (free / 2).coerceAtLeast(0)
+        }
 
         val lp = cameraPreview.layoutParams as FrameLayout.LayoutParams
-        if (lp.width == targetWidth && lp.height == targetHeight && lp.gravity == Gravity.CENTER) return
-        lp.width = targetWidth
-        lp.height = targetHeight
-        lp.gravity = Gravity.CENTER
+        if (lp.width == previewW && lp.height == previewH && lp.topMargin == topMargin && lp.gravity == (Gravity.TOP or Gravity.CENTER_HORIZONTAL)) {
+            return
+        }
+        lp.width = previewW
+        lp.height = previewH
+        lp.topMargin = topMargin
+        lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
         cameraPreview.layoutParams = lp
+        if (::framingGrid.isInitialized) {
+            val glp = framingGrid.layoutParams as FrameLayout.LayoutParams
+            glp.width = previewW
+            glp.height = previewH
+            glp.topMargin = topMargin
+            glp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            framingGrid.layoutParams = glp
+        }
     }
 
-    // ─────────────────────────── System bar insets ───────────────────────────
+    // ─────────────────────────── System bar insets (single root listener, stable insets) ───────────────────────────
 
     private fun setupWindowInsets() {
         val content = findViewById<View>(R.id.mainContent)
-        content.setOnApplyWindowInsetsListener { view, insets ->
-            val safeArea = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density + 0.5f).toInt()
+
+        content.setOnApplyWindowInsetsListener { _, insets ->
+            val left: Int
+            val top: Int
+            val right: Int
+            val bottom: Int
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val s = insets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+                )
+                left = s.left; top = s.top; right = s.right; bottom = s.bottom
             } else {
                 @Suppress("DEPRECATION")
-                insets.systemWindowInsets
-            }
-            view.setPadding(safeArea.left, safeArea.top, safeArea.right, 0)
-            insets
-        }
-        bottomControls.setOnApplyWindowInsetsListener { view, insets ->
-            val navBarHeight = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                insets.getInsets(WindowInsets.Type.systemBars()).bottom
-            } else {
+                val cutout = insets.displayCutout
                 @Suppress("DEPRECATION")
-                insets.systemWindowInsetBottom
+                left = maxOf(insets.stableInsetLeft, cutout?.safeInsetLeft ?: 0)
+                @Suppress("DEPRECATION")
+                top = maxOf(insets.stableInsetTop, cutout?.safeInsetTop ?: 0)
+                @Suppress("DEPRECATION")
+                right = maxOf(insets.stableInsetRight, cutout?.safeInsetRight ?: 0)
+                @Suppress("DEPRECATION")
+                bottom = maxOf(insets.stableInsetBottom, cutout?.safeInsetBottom ?: 0)
             }
-            view.setPadding(
-                view.paddingLeft,
-                view.paddingTop,
-                view.paddingRight,
-                resources.getDimensionPixelSize(R.dimen.os_spacing_md) + navBarHeight,
-            )
+
+            stableSafeLeft = left
+            stableSafeTop = top
+            stableSafeRight = right
+            stableSafeBottom = bottom
+
+            (topControls.layoutParams as FrameLayout.LayoutParams).apply {
+                topMargin = top + dp(2)
+                marginStart = left + dp(12)
+                marginEnd = right + dp(12)
+            }.also { topControls.layoutParams = it }
+
+            (bottomControls.layoutParams as FrameLayout.LayoutParams).apply {
+                bottomMargin = bottom + dp(8)
+                marginStart = left + dp(12)
+                marginEnd = right + dp(12)
+            }.also { bottomControls.layoutParams = it }
+
+            (proControlsBar.layoutParams as FrameLayout.LayoutParams).apply {
+                bottomMargin = bottom + dp(8)
+                marginStart = left + dp(12)
+                marginEnd = right + dp(12)
+            }.also { proControlsBar.layoutParams = it }
+
+            (hudToast.layoutParams as FrameLayout.LayoutParams).apply {
+                topMargin = top + dp(52)
+            }.also { hudToast.layoutParams = it }
+
+            (cleanTally.layoutParams as FrameLayout.LayoutParams).apply {
+                topMargin = top + dp(18)
+                marginStart = left + dp(18)
+            }.also { cleanTally.layoutParams = it }
+
+            (zoomLabel.layoutParams as FrameLayout.LayoutParams).apply {
+                bottomMargin = bottom + dp(132)
+            }.also { zoomLabel.layoutParams = it }
+
+            scrimTop.layoutParams = (scrimTop.layoutParams as FrameLayout.LayoutParams).apply {
+                height = top + dp(68)
+            }
+            scrimBottom.layoutParams = (scrimBottom.layoutParams as FrameLayout.LayoutParams).apply {
+                height = bottom + dp(152)
+            }
+            previewPaused.setPadding(left + dp(28), top + dp(28), right + dp(28), bottom + dp(28))
+
+            adjustPreviewAspectRatio()
             insets
         }
         content.requestApplyInsets()
     }
 
     companion object {
-        private const val PREVIEW_CONTROLS_HIDE_MS = 4_000L
+        private const val LIVE_AUTO_HIDE_MS = 6_000L
         private const val RECONNECT_RESERVATION_MS = 45_000L
         private const val IDENTIFY_OVERLAY_MS = 3_000L
         private const val LENS_RESTART_DELAY_MS = 500L
+        private const val PREVIEW_START_FALLBACK_MS = 200L
         private const val IRL_LIVE_RECHECK_MS = 1_000L
         private const val LISTENER_POLL_MS = 250L
         private const val LISTENER_RETRY_MS = 750L

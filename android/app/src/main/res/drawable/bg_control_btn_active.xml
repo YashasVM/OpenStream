@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- os.yash0.in .btn-primary (warm bone) -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="#260B0B0C">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/os_accent" />
+            <corners android:radius="10dp" />
+        </shape>
+    </item>
+</ripple>

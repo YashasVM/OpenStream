@@ -333,12 +333,21 @@ class MediaCodecVideoEncoder(
     ): Triple<String, String, Int> {
         val mime = preference.advertisedMimeType()
         val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        data class Candidate(
+            val mime: String,
+            val name: String,
+            val bitrateMode: Int,
+            val hardware: Boolean,
+            val supportsTarget: Boolean,
+        )
         val candidates = infos.mapNotNull { candidate ->
             if (!candidate.isEncoder ||
-                !candidate.isHardwareAccelerated ||
-                candidate.isSoftwareOnly ||
                 candidate.supportedTypes.none { it.equals(mime, true) }
             ) {
+                return@mapNotNull null
+            }
+            val hardware = candidate.isHardwareAccelerated && !candidate.isSoftwareOnly
+            if (preference == CodecPreference.HevcMain10 && !hardware) {
                 return@mapNotNull null
             }
 
@@ -374,30 +383,32 @@ class MediaCodecVideoEncoder(
                 videoCapabilities.areSizeAndRateSupported(width, height, fps.toDouble()) &&
                     videoCapabilities.bitrateRange.contains(bitrate)
             }.getOrDefault(false)
-            if (!supportsTarget) {
-                Log.d(
-                    "shinEncoder",
-                    "Skipping ${candidate.name}: cannot sustain ${width}x${height}@${fps} " +
-                        "at ${bitrate / 1_000_000} Mbps",
-                )
-                return@mapNotNull null
-            }
 
-            Triple(mime, candidate.name, bitrateMode)
+            Candidate(mime, candidate.name, bitrateMode, hardware, supportsTarget)
         }
 
-        return candidates.sortedByDescending {
-            it.third == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-        }.firstOrNull() ?: run {
+        val chosen = candidates.sortedWith(
+            compareByDescending<Candidate> { it.hardware }
+                .thenByDescending { it.supportsTarget }
+                .thenByDescending { it.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR },
+        ).firstOrNull() ?: run {
             Log.e(
                 "shinEncoder",
-                "No hardware surface encoder can satisfy ${width}x${height}@${fps} " +
+                "No surface encoder can satisfy ${width}x${height}@${fps} " +
                     "at ${bitrate / 1_000_000} Mbps",
             )
             throw IllegalStateException(
-                "OpenStream needs a hardware $mime encoder that supports the selected stream profile",
+                "OpenStream needs a $mime surface encoder that supports the selected stream profile",
             )
         }
+        if (!chosen.hardware || !chosen.supportsTarget) {
+            Log.w(
+                "shinEncoder",
+                "Using fallback encoder ${chosen.name} (hardware=${chosen.hardware}, " +
+                    "verifiedProfile=${chosen.supportsTarget}) for ${width}x${height}@${fps}",
+            )
+        }
+        return Triple(chosen.mime, chosen.name, chosen.bitrateMode)
     }
 
     companion object {
