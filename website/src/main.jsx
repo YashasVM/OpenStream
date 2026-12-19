@@ -1,389 +1,885 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
+import { motion, AnimatePresence } from "motion/react";
 import {
-  motion, AnimatePresence, useScroll, useTransform, useSpring, useVelocity, useMotionValue,
-  useAnimationFrame, useInView, animate,
-} from "motion/react";
-import "@fontsource-variable/unbounded";
-import "@fontsource-variable/inter";
-import { releaseVersion, links, specs, pipeline, ports, features, qualityModes, platforms, golive, faq } from "./shared/content.js";
-import { useSmoothScroll, usePlatform, useCopy, prefersReducedMotion } from "./shared/hooks.js";
+  releaseVersion,
+  links,
+  specs,
+  dockModes,
+  features,
+  pipeline,
+  ports,
+  qualityModes,
+  comparisonRows,
+  platforms,
+  golive,
+  faq,
+} from "./shared/content.js";
+import { useSmoothScroll, usePlatform, useCopy } from "./shared/hooks.js";
 import "./styles.css";
 
-const ease = [0.76, 0, 0.24, 1];
-const soft = [0.16, 1, 0.3, 1];
+const ease = [0.16, 1, 0.3, 1];
 
-/* ───────── Kinetic primitives ───────── */
+/* ───────── Icons ───────── */
 
-function SplitLine({ text, delay = 0, className }) {
-  let n = 0;
+function BrandMark() {
+  const [imgErr, setImgErr] = useState(false);
   return (
-    <span className={`split ${className || ""}`} aria-label={text}>
-      {text.split(" ").map((word, wi) => (
-        <span key={wi} className="sw" aria-hidden="true">
-          {[...word].map((ch, i) => (
-            <span key={i} className="mask">
-              <motion.span initial={{ y: "110%" }} animate={{ y: 0 }} transition={{ duration: 1, delay: delay + n++ * 0.035, ease }}>
-                {ch}
-              </motion.span>
-            </span>
-          ))}
-        </span>
-      ))}
+    <span className="brand-mark" aria-hidden="true">
+      {!imgErr ? (
+        <img
+          src="/logo-mark.png"
+          alt=""
+          width="28"
+          height="28"
+          onError={() => setImgErr(true)}
+        />
+      ) : (
+        <img src="/favicon.svg" alt="" width="28" height="28" />
+      )}
     </span>
   );
 }
 
-function wrap(min, max, v) {
-  const r = max - min;
-  return ((((v - min) % r) + r) % r) + min;
-}
-
-/** Marquee whose speed and direction respond to scroll velocity. */
-function Marquee({ items, base = -2, className }) {
-  const x = useMotionValue(0);
-  const { scrollY } = useScroll();
-  const vel = useSpring(useVelocity(scrollY), { damping: 50, stiffness: 400 });
-  const factor = useTransform(vel, [0, 1000], [0, 5], { clamp: false });
-  const skew = useTransform(vel, [-2000, 2000], [8, -8]);
-  const dir = useRef(1);
-  const pct = useTransform(x, (v) => `${wrap(-50, 0, v)}%`);
-  useAnimationFrame((_, delta) => {
-    if (prefersReducedMotion()) return;
-    let move = dir.current * base * (delta / 1000);
-    const f = factor.get();
-    if (f < 0) dir.current = -1; else if (f > 0) dir.current = 1;
-    move += dir.current * move * f;
-    x.set(x.get() + move);
-  });
+function GitHubIcon({ size = 16 }) {
   return (
-    <div className={`marquee ${className || ""}`}>
-      <motion.div className="mq-track" style={{ x: pct, skewX: skew }}>
-        {[0, 1].map((k) => (
-          <div key={k} className="mq-set" aria-hidden={k === 1}>
-            {items.map((it, i) => <span key={i}>{it}<i>✦</i></span>)}
-          </div>
-        ))}
-      </motion.div>
-    </div>
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.03c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.33-1.76-1.33-1.76-1.09-.74.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.5 1 .11-.78.42-1.3.76-1.6-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.49 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .5Z" />
+    </svg>
   );
 }
 
-function ScrollWords({ text }) {
-  const ref = useRef(null);
-  const { scrollYProgress } = useScroll({ target: ref, offset: ["start 85%", "end 45%"] });
-  const words = text.split(" ");
-  return (
-    <p className="scrollwords" ref={ref}>
-      {words.map((w, i) => (
-        <Word key={i} p={scrollYProgress} range={[i / words.length, (i + 1) / words.length]} hot={/OBS|phone|Wi-Fi|camera/.test(w)}>{w}</Word>
-      ))}
-    </p>
-  );
-}
-function Word({ children, p, range, hot }) {
-  const o = useTransform(p, range, [0.12, 1]);
-  return <motion.span style={{ opacity: o }} className={hot ? "hot" : ""}>{children} </motion.span>;
+function FeatureIcon({ kind }) {
+  const props = { width: 18, height: 18, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true };
+  switch (kind) {
+    case "multicam":
+      return (
+        <svg {...props}>
+          <rect x="2" y="5" width="14" height="14" rx="2.5" />
+          <path d="m16 10 6-3v10l-6-3" />
+        </svg>
+      );
+    case "hdr":
+      return (
+        <svg {...props}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 3v18M12 8l6.5 4M12 16l6.5-4" />
+        </svg>
+      );
+    case "pro":
+      return (
+        <svg {...props}>
+          <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3" />
+          <path d="M1 14h6M9 8h6M17 16h6" />
+        </svg>
+      );
+    case "abr":
+      return (
+        <svg {...props}>
+          <path d="M2 12h4l3-7 4 14 3-7h6" />
+        </svg>
+      );
+    case "screen":
+      return (
+        <svg {...props}>
+          <rect x="5" y="2" width="14" height="20" rx="2.5" />
+          <path d="M12 18h.01" />
+        </svg>
+      );
+    case "audio":
+      return (
+        <svg {...props}>
+          <rect x="9" y="2" width="6" height="11" rx="3" />
+          <path d="M5 10a7 7 0 0 0 14 0M12 17v4M8 21h8" />
+        </svg>
+      );
+    case "irl":
+    default:
+      return (
+        <svg {...props}>
+          <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5" />
+          <circle cx="12" cy="12" r="2" />
+          <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5M19.1 4.9C23 8.8 23 15.2 19.1 19.1" />
+        </svg>
+      );
+  }
 }
 
-function Count({ to, display }) {
-  const ref = useRef(null);
-  const inView = useInView(ref, { once: true });
-  const [n, setN] = useState(0);
-  useEffect(() => {
-    if (!inView) return;
-    const c = animate(0, to, { duration: 1.8, ease: soft, onUpdate: (v) => setN(Math.round(v)) });
-    return () => c.stop();
-  }, [inView, to]);
-  return <span ref={ref}>{display ?? n}</span>;
-}
-
-function Up({ children, delay = 0, className }) {
+function Reveal({ children, delay = 0, className }) {
   return (
-    <motion.div className={className} initial={{ opacity: 0, y: 50 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true, margin: "-60px" }} transition={{ duration: 1, delay, ease: soft }}>
+    <motion.div
+      className={className}
+      initial={{ opacity: 0, y: 18 }}
+      whileInView={{ opacity: 1, y: 0 }}
+      viewport={{ once: true, margin: "-60px" }}
+      transition={{ duration: 0.65, delay, ease }}
+    >
       {children}
     </motion.div>
   );
 }
 
-/* ───────── Sections ───────── */
+/* ───────── Navbar ───────── */
 
-function Hero() {
-  const ref = useRef(null);
-  const { scrollYProgress } = useScroll({ target: ref, offset: ["start start", "end start"] });
-  const y1 = useTransform(scrollYProgress, [0, 1], [0, -160]);
-  const y2 = useTransform(scrollYProgress, [0, 1], [0, -60]);
-  const rot = useTransform(scrollYProgress, [0, 1], [0, 180]);
+function Navbar() {
   return (
-    <header className="hero" ref={ref}>
-      <div className="hero-top">
-        <span className="logo"><img src="/logo.png" alt="" width="34" height="34" />OpenStream</span>
-        <span className="hero-tag">Android → OBS Studio · {releaseVersion}</span>
-        <a className="hero-gh" href={links.repo} target="_blank" rel="noreferrer">View source on GitHub</a>
-      </div>
+    <div className="nav-wrap">
+      <nav className="nav" aria-label="Primary">
+        <a href="#" className="brand">
+          <BrandMark />
+          <span>OpenStream</span>
+          <span className="brand-ver">{releaseVersion}</span>
+        </a>
 
-      <h1 className="hero-title" aria-label="Your phone is now an OBS camera.">
-        <motion.span className="hl" style={{ y: y1 }}><SplitLine text="YOUR PHONE" /></motion.span>
-        <motion.span className="hl hl-2" style={{ y: y2 }}>
-          <SplitLine text="IS NOW AN" delay={0.25} />
-          <motion.span className="badge" aria-hidden="true" style={{ rotate: rot }} initial={{ scale: 0 }} animate={{ scale: 1 }} transition={{ duration: 1, delay: 0.9, ease: soft }}>
-            <svg viewBox="0 0 120 120" aria-hidden="true">
-              <defs><path id="circ" d="M60 60 m-46 0 a46 46 0 1 1 92 0 a46 46 0 1 1 -92 0" /></defs>
-              <text><textPath href="#circ">FREE · OPEN SOURCE · MIT LICENSE · </textPath></text>
-            </svg>
-            <img src="/logo.png" alt="" width="54" height="54" />
-          </motion.span>
-        </motion.span>
-        <span className="hl hl-3"><SplitLine text="OBS CAMERA." delay={0.5} className="orange" /></span>
-      </h1>
-
-      <motion.div className="hero-foot" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 1, delay: 1.1, ease: soft }}>
-        <p>Stream multiple Android phones into OBS over Wi-Fi or USB tethering. Get up to 4K30 and ten-bit HLG HDR over USB on compatible phones.</p>
-        <div className="hero-btns">
-          <a href="#install" className="btn-o">Download <span>↓</span></a>
-          <a href={links.repo} className="btn-k">View on GitHub</a>
-          <a href={links.license} className="btn-k">MIT License</a>
+        <div className="nav-links">
+          <a href="#features">Features</a>
+          <a href="#pipeline">Pipeline</a>
+          <a href="#compare">Compare</a>
+          <a href="#install">Install</a>
+          <a href="#faq">FAQ</a>
         </div>
-      </motion.div>
 
-      <Marquee items={["USB 4K30", "10-bit HLG HDR", "1080p60 SDR", "Multi-camera OBS", "Adaptive bitrate", "Screen sharing", "Windows and Linux"]} />
-    </header>
-  );
-}
-
-function Manifesto() {
-  return (
-    <section className="manifesto">
-      <span className="label">(01) The idea</span>
-      <ScrollWords text="Bring your Android cameras directly into OBS on Windows or Linux. Connect over Wi-Fi or USB tethering, choose a phone for each source, and adjust the shot from the OBS dock." />
-    </section>
-  );
-}
-
-function Numbers() {
-  return (
-    <section className="numbers">
-      {specs.map((s, i) => (
-        <Up key={s.label} delay={i * 0.08} className={`num${i === 0 ? " num-o" : ""}`}>
-          <strong><Count to={s.value} display={s.display} /><small>{s.unit}</small></strong>
-          <span>{s.label}</span>
-        </Up>
-      ))}
-    </section>
-  );
-}
-
-function StackCard({ p, i, total, progress }) {
-  const target = 1 - (total - i) * 0.04;
-  const scale = useTransform(progress, [i / total, 1], [1, target]);
-  return (
-    <div className="stack-slot">
-      <motion.article className={`stack-card sc-${i}`} style={{ scale, top: `calc(-6vh + ${i * 28}px)` }}>
-        <div className="sc-head">
-          <span className="sc-n">0{i + 1}</span>
-          <span className="sc-k">{p.key}</span>
+        <div className="nav-actions">
+          <a
+            href={links.repo}
+            target="_blank"
+            rel="noreferrer"
+            className="btn btn-icon"
+            aria-label="OpenStream on GitHub"
+            title="View source on GitHub"
+          >
+            <GitHubIcon size={16} />
+          </a>
+          <a href="#install" className="btn btn-primary btn-sm">
+            Download
+          </a>
         </div>
-        <h3>{p.title}</h3>
-        <p>{p.body}</p>
-        <div className={`sc-art art-${p.key}`}>{Array.from({ length: 12 }, (_, k) => <i key={k} style={{ "--n": k }} />)}</div>
-      </motion.article>
+      </nav>
     </div>
   );
 }
 
-function How() {
-  const ref = useRef(null);
-  const { scrollYProgress } = useScroll({ target: ref, offset: ["start start", "end end"] });
+/* ───────── Interactive OBS Dock & Viewfinder ───────── */
+
+function StudioPreview() {
+  const [modeId, setModeId] = useState("usb-hdr");
+  const [lens, setLens] = useState("1×");
+  const [zoom, setZoom] = useState(1.2);
+  const [torch, setTorch] = useState(false);
+  const [dim, setDim] = useState(false);
+  const [imgFailed, setImgFailed] = useState(false);
+
+  const mode = dockModes.find((m) => m.id === modeId) || dockModes[0];
+  const lensScale = lens === "0.6×" ? 0.94 : lens === "3×" ? 1.24 : 1.0;
+  const totalScale = (lensScale * (0.9 + zoom * 0.14)).toFixed(3);
+  const liveBitrate = (mode.bitrate * (modeId === "screen" ? 1 : 0.96 + zoom * 0.03)).toFixed(1);
+
   return (
-    <section className="how" id="how">
-      <div className="how-head">
-        <span className="label">(02) How it works</span>
-        <Up><h2>FROM ANDROID.<br /><span className="orange">STRAIGHT TO OBS.</span></h2></Up>
-        <Up delay={0.1} className="how-ports">{ports.map((p) => <span key={p.name}><b>{p.name}</b>{p.value}</span>)}</Up>
+    <motion.div
+      className="studio-card"
+      initial={{ opacity: 0, y: 22 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.75, delay: 0.15, ease }}
+    >
+      <div className="studio-bar">
+        <div className="studio-bar-left">
+          <span className="win-dots" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
+          <span className="studio-bar-title">OBS Dock · OpenStream Camera Control</span>
+        </div>
+        <span className="live-pill">
+          <i />
+          LIVE · {mode.transport}
+        </span>
       </div>
-      <div className="stack" ref={ref}>
-        {pipeline.map((p, i) => <StackCard key={p.key} p={p} i={i} total={pipeline.length} progress={scrollYProgress} />)}
+
+      <div className="mode-tabs" role="tablist" aria-label="Preview stream profile">
+        {dockModes.map((m) => (
+          <button
+            key={m.id}
+            type="button"
+            role="tab"
+            aria-selected={modeId === m.id}
+            className={`mode-tab${modeId === m.id ? " active" : ""}`}
+            onClick={() => setModeId(m.id)}
+          >
+            {modeId === m.id && (
+              <motion.span
+                layoutId="studio-mode-pill"
+                className="mode-tab-bg"
+                transition={{ duration: 0.35, ease }}
+              />
+            )}
+            <span>{m.label}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="viewfinder">
+        <div className="vf-fallback" aria-hidden="true" />
+        {!imgFailed && (
+          <img
+            src="/hero-studio.png"
+            alt="Android phone mounted on a dark studio desk rig streaming via USB-C to OBS"
+            className="vf-img"
+            style={{
+              transform: `scale(${totalScale})`,
+              filter: `brightness(${torch ? 1.18 : 1}) contrast(${modeId === "usb-hdr" ? 1.08 : 1.02})`,
+            }}
+            onError={() => setImgFailed(true)}
+          />
+        )}
+        <div className="vf-scrim" />
+        <div className="vf-grid" />
+
+        {!dim && (
+          <div
+            className="vf-focus"
+            style={{ transform: `scale(${Math.max(0.72, 1.15 - zoom * 0.12)})` }}
+          />
+        )}
+
+        <div className="vf-hud-top">
+          <span className={`vf-chip ${modeId === "usb-hdr" ? "hdr" : "orange"}`}>
+            {mode.badge}
+          </span>
+          <span className="vf-chip tnum">
+            {mode.resolution} · {mode.fps}
+          </span>
+        </div>
+
+        <AnimatePresence>
+          {dim && (
+            <motion.div
+              className="vf-dim-overlay"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.2 }}
+            >
+              <span>SCREEN DIM ACTIVE</span>
+              <small>OLED display dimmed · stream continues to OBS</small>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <div className="vf-hud-bot tnum">
+          <span>{mode.route}</span>
+          <span>
+            {mode.codec} · {mode.color}
+          </span>
+        </div>
+      </div>
+
+      <div className="dock-body">
+        <div className="telem-row tnum">
+          <div className="telem-cell">
+            <span>Bitrate</span>
+            <strong>{liveBitrate} Mbps</strong>
+          </div>
+          <div className="telem-cell">
+            <span>SRT RTT</span>
+            <strong>{mode.rtt} ms</strong>
+          </div>
+          <div className="telem-cell">
+            <span>Packet loss</span>
+            <strong>{mode.loss}</strong>
+          </div>
+          <div className="telem-cell">
+            <span>Battery</span>
+            <strong>
+              {mode.battery}% · {mode.temp}
+            </strong>
+          </div>
+        </div>
+
+        <div className="dock-controls">
+          <div className="lens-group" role="group" aria-label="Camera lens">
+            {["0.6×", "1×", "3×"].map((l) => (
+              <button
+                key={l}
+                type="button"
+                className={`lens-btn${lens === l ? " on" : ""}`}
+                onClick={() => setLens(l)}
+              >
+                {l}
+              </button>
+            ))}
+          </div>
+
+          <div className="zoom-wrap">
+            <label htmlFor="zoom-range" className="tnum">
+              Zoom {zoom.toFixed(1)}×
+            </label>
+            <input
+              id="zoom-range"
+              type="range"
+              min="1"
+              max="4"
+              step="0.1"
+              value={zoom}
+              onChange={(e) => setZoom(parseFloat(e.target.value))}
+              className="zoom-slider"
+            />
+          </div>
+
+          <div className="dock-toggles">
+            <button
+              type="button"
+              className={`toggle-chip${torch ? " on" : ""}`}
+              onClick={() => setTorch((v) => !v)}
+              aria-pressed={torch}
+            >
+              Torch
+            </button>
+            <button
+              type="button"
+              className={`toggle-chip${dim ? " on" : ""}`}
+              onClick={() => setDim((v) => !v)}
+              aria-pressed={dim}
+            >
+              Dim
+            </button>
+          </div>
+        </div>
+
+        <div className="audio-strip">
+          <span>OBS MIXER · PHONE MIC (AAC)</span>
+          <div className="vu-meter" aria-hidden="true">
+            <div className="vu-fill" />
+          </div>
+          <span className="tnum">-12 dB</span>
+        </div>
+      </div>
+    </motion.div>
+  );
+}
+
+/* ───────── Hero ───────── */
+
+function Hero({ detectedPlatform }) {
+  const platLabel = platforms[detectedPlatform]?.label || "Windows";
+  return (
+    <header className="hero">
+      <div className="container hero-grid">
+        <motion.div
+          className="hero-copy"
+          initial={{ opacity: 0, y: 18 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.7, ease }}
+        >
+          <span className="eyebrow">
+            <i className="dot" />
+            {releaseVersion} · MIT Open Source · Android → OBS
+          </span>
+
+          <h1 className="hero-title">
+            Your phone is now a <span className="accent">native OBS camera.</span>
+          </h1>
+
+          <p className="hero-lead">
+            Multi-cam Android streaming built directly for <strong>OBS Studio</strong> on{" "}
+            <strong>Windows and Linux</strong>. Native C++/Qt6 plugin, SRT 1.5.7, Pro Camera2
+            controls, and up to <strong>4K30 10-bit HLG HDR over USB</strong>—no virtual webcam,
+            no watermarks, no subscriptions.
+          </p>
+
+          <div className="hero-cta">
+            <a href="#install" className="btn btn-primary">
+              Download for {platLabel} ↓
+            </a>
+            <a href={links.repo} target="_blank" rel="noreferrer" className="btn btn-ghost">
+              <GitHubIcon size={15} />
+              View on GitHub
+            </a>
+          </div>
+
+          <div className="hero-meta">
+            <span>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              Local LAN &amp; verified USB
+            </span>
+            <span>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              Zero cloud relays
+            </span>
+            <span>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              MIT License
+            </span>
+          </div>
+        </motion.div>
+
+        <StudioPreview />
+      </div>
+    </header>
+  );
+}
+
+/* ───────── Specs Strip ───────── */
+
+function SpecsStrip() {
+  return (
+    <section className="specs" aria-label="Key specifications">
+      <div className="container specs-grid">
+        {specs.map((s, i) => (
+          <Reveal key={s.label} delay={i * 0.05}>
+            <div className={`spec-card${s.accent ? " accent" : ""}`}>
+              <div className="spec-val tnum">
+                <strong>{s.value}</strong>
+                <small>{s.unit}</small>
+              </div>
+              <p>{s.label}</p>
+            </div>
+          </Reveal>
+        ))}
       </div>
     </section>
   );
 }
+
+/* ───────── Features Bento ───────── */
 
 function Features() {
   return (
-    <section className="features">
-      <span className="label">(03) Features</span>
-      <div className="frows">
-        {features.map((f, i) => (
-          <Up key={f.key} delay={0.03 * i}>
-            <div className="frow">
-              <span className="fn">0{i + 1}</span>
-              <h3>{f.title}</h3>
-              <p>{f.body}</p>
-              <span className="farrow">→</span>
-            </div>
-          </Up>
-        ))}
-      </div>
-    </section>
-  );
-}
+    <section className="section" id="features">
+      <div className="container">
+        <div className="sec-head">
+          <span className="eyebrow">
+            <i className="dot" />
+            Capabilities
+          </span>
+          <h2 className="sec-title">Built like a broadcast tool, not a webcam hack.</h2>
+          <p className="sec-sub">
+            Everything you need for multi-camera shoots, manual exposure, HDR capture, screen
+            sharing, and on-the-go IRL—engineered natively for OBS Studio.
+          </p>
+        </div>
 
-function Quality() {
-  return (
-    <section className="quality" aria-labelledby="quality-title">
-      <h2 id="quality-title" className="label">Quality modes</h2>
-      <dl className="quality-modes">
-        {qualityModes.map(({ connection, modes }) => (
-          <div key={connection}>
-            <dt>{connection}</dt>
-            <dd>
-              <ul>
-                {modes.map((mode) => <li key={mode}>{mode}</li>)}
-              </ul>
-            </dd>
-          </div>
-        ))}
-      </dl>
-      <p>4K and HDR require a compatible phone and the current OBS plugin.</p>
-    </section>
-  );
-}
-
-function Install() {
-  const [tab, setTab] = usePlatform();
-  const [copied, copy] = useCopy();
-  const p = platforms[tab];
-  return (
-    <section className="install" id="install">
-      <div className="inst-in">
-        <span className="label dark">(05) Install</span>
-        <div className="plats" role="tablist">
-          {Object.entries(platforms).map(([id, x]) => (
-            <button key={id} role="tab" aria-selected={tab === id} className={tab === id ? "on" : ""} onClick={() => setTab(id)}>
-              <span className="plat-name">{x.label}</span>
-              <span className="plat-side">{x.side}</span>
-              {tab === id && <motion.i layoutId="platline" className="plat-line" transition={{ duration: 0.6, ease }} />}
-            </button>
+        <div className="bento">
+          {features.map((f, i) => (
+            <Reveal
+              key={f.key}
+              delay={i * 0.04}
+              className={`bento-card${f.span === "wide" ? " wide" : f.span === "full" ? " full" : ""}`}
+            >
+              <div>
+                <div className="bento-top" style={{ marginBottom: 14 }}>
+                  <span className="bento-icon">
+                    <FeatureIcon kind={f.key} />
+                  </span>
+                  <span className="bento-tag">{f.tag}</span>
+                </div>
+                <h3>{f.title}</h3>
+                <p style={{ marginTop: 8 }}>{f.body}</p>
+              </div>
+              <div className="chip-row">
+                {f.chips.map((c) => (
+                  <span key={c} className="chip">
+                    {c}
+                  </span>
+                ))}
+              </div>
+            </Reveal>
           ))}
         </div>
-        <AnimatePresence mode="wait">
-          <motion.div key={tab} className="inst-body" initial={{ opacity: 0, y: 30 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: 0.5, ease: soft }}>
-            <div className="inst-dl">
-              <span className="req">{releaseVersion} · {p.need}</span>
-              {p.files.map((f) => (
-                <a key={f.name} href={f.href} className={`dl${f.primary ? " primary" : ""}`} {...(f.external ? { target: "_blank", rel: "noreferrer" } : {})}>
-                  <span className="dl-l"><strong>{f.name}</strong><small>.{f.ext} — {f.desc}</small></span>
-                  <span className="dl-i">{f.external ? "↗" : "↓"}</span>
-                </a>
-              ))}
-              {p.note && <p className="inst-note">{p.note}</p>}
-              <a className="inst-all" href={links.release} target="_blank" rel="noreferrer">All files &amp; release notes ↗</a>
-            </div>
-            <ol className="inst-steps">
-              {p.steps.map((s, i) => (
-                <li key={s.title}>
-                  <span className="isn">{i + 1}</span>
-                  <div>
-                    <h4>{s.title}</h4>
-                    <p>{s.body}</p>
-                    {s.cmds?.map((c) => (
-                      <button key={c} className="cmd" onClick={() => copy(c)}>
-                        <code>{c}</code><span>{copied === c ? "COPIED" : "COPY"}</span>
-                      </button>
-                    ))}
-                  </div>
-                </li>
-              ))}
-            </ol>
-          </motion.div>
-        </AnimatePresence>
       </div>
     </section>
   );
 }
 
-function GoLive() {
+/* ───────── Pipeline & Quality Matrix ───────── */
+
+function Pipeline() {
   return (
-    <section className="golive">
-      <span className="label">(06) Go live</span>
-      <Up><h2>FIVE MOVES.<br /><span className="orange">THEN YOU'RE ON.</span></h2></Up>
-      <div className="moves">
-        {golive.map((g, i) => (
-          <Up key={g.title} delay={i * 0.07} className="move">
-            <span className="mv-n">{i + 1}</span>
-            <h4>{g.title}</h4>
-            <p>{g.body}</p>
-          </Up>
-        ))}
+    <section className="section" id="pipeline">
+      <div className="container">
+        <div className="sec-head">
+          <span className="eyebrow">
+            <i className="dot" />
+            Architecture
+          </span>
+          <h2 className="sec-title">From Camera2 straight into OBS.</h2>
+          <p className="sec-sub">
+            No virtual webcam drivers, no browser wrappers. Hardware-encoded MPEG-TS over SRT 1.5.7
+            decoded natively inside OBS Studio.
+          </p>
+        </div>
+
+        <div className="pipe-grid">
+          {pipeline.map((p, i) => (
+            <Reveal key={p.key} delay={i * 0.05} className="pipe-card">
+              <div className="pipe-head">
+                <span className="pipe-num">{p.step}</span>
+                <span className="pipe-proto">{p.proto}</span>
+              </div>
+              <h3>{p.title}</h3>
+              <p>{p.body}</p>
+            </Reveal>
+          ))}
+        </div>
+
+        <div className="ports-bar">
+          {ports.map((port) => (
+            <div key={port.name} className="port-pill">
+              <div>
+                <strong>{port.name}</strong>
+                <small>{port.desc}</small>
+              </div>
+              <code>{port.value}</code>
+            </div>
+          ))}
+        </div>
+
+        <div className="quality-grid">
+          {qualityModes.map((q, idx) => (
+            <div key={q.connection} className={`quality-card${idx === 1 ? " hdr-card" : ""}`}>
+              <div className="quality-head">
+                <h3>{q.connection}</h3>
+                <span className="quality-badge">{q.badge}</span>
+              </div>
+              <div className="mode-pills">
+                {q.modes.map((m) => (
+                  <span key={m}>{m}</span>
+                ))}
+              </div>
+              <p>{q.note}</p>
+            </div>
+          ))}
+        </div>
       </div>
     </section>
   );
 }
+
+/* ───────── Comparison ───────── */
+
+function Compare() {
+  return (
+    <section className="section" id="compare">
+      <div className="container">
+        <div className="sec-head">
+          <span className="eyebrow">
+            <i className="dot" />
+            Why OpenStream
+          </span>
+          <h2 className="sec-title">No 480p caps. No $40/yr subscriptions.</h2>
+          <p className="sec-sub">
+            Most phone-camera apps lock 1080p, manual exposure, or clean feeds behind paywalls.
+            OpenStream ships the full stack under the MIT License.
+          </p>
+        </div>
+
+        <Reveal className="table-wrap">
+          <table className="cmp-table">
+            <thead>
+              <tr>
+                <th>Capability</th>
+                <th className="os-col">OpenStream</th>
+                <th>DroidCam OBS</th>
+                <th>Camo</th>
+                <th>Iriun</th>
+              </tr>
+            </thead>
+            <tbody>
+              {comparisonRows.map((row) => (
+                <tr key={row.feature}>
+                  <td>{row.feature}</td>
+                  <td className="os-col">{row.openstream}</td>
+                  <td>{row.droidcam}</td>
+                  <td>{row.camo}</td>
+                  <td>{row.iriun}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Reveal>
+      </div>
+    </section>
+  );
+}
+
+/* ───────── Install Hub & Go Live ───────── */
+
+function Install({ tab, setTab }) {
+  const [copied, copy] = useCopy();
+  const p = platforms[tab] || platforms.windows;
+
+  return (
+    <section className="section" id="install">
+      <div className="container">
+        <div className="sec-head">
+          <span className="eyebrow">
+            <i className="dot ok" />
+            Download &amp; Setup · {releaseVersion}
+          </span>
+          <h2 className="sec-title">Install in under two minutes.</h2>
+          <p className="sec-sub">
+            Grab the OBS plugin for Windows or Linux and the signed APK for Android.
+          </p>
+        </div>
+
+        <div className="install-box">
+          <div className="install-top">
+            <div className="plat-tabs" role="tablist" aria-label="Target platform">
+              {Object.entries(platforms).map(([id, item]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === id}
+                  className={`plat-tab${tab === id ? " on" : ""}`}
+                  onClick={() => setTab(id)}
+                >
+                  {tab === id && (
+                    <motion.span
+                      layoutId="install-plat-bg"
+                      className="plat-tab-bg"
+                      transition={{ duration: 0.35, ease }}
+                    />
+                  )}
+                  <span>{item.label}</span>
+                  <small>{item.side}</small>
+                </button>
+              ))}
+            </div>
+            <span className="install-req">{p.need}</span>
+          </div>
+
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={tab}
+              className="install-grid"
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.28, ease }}
+            >
+              <div className="dl-list">
+                {p.files.map((f) => (
+                  <a
+                    key={f.name}
+                    href={f.href}
+                    className={`dl-card${f.primary ? " primary" : ""}`}
+                    {...(f.external ? { target: "_blank", rel: "noreferrer" } : {})}
+                  >
+                    <div>
+                      <strong>{f.name}</strong>
+                      <small>
+                        .{f.ext} · {f.desc}
+                      </small>
+                    </div>
+                    <span className="dl-arrow" aria-hidden="true">
+                      {f.external ? "↗" : "↓"}
+                    </span>
+                  </a>
+                ))}
+
+                {p.note && <p className="inst-note">{p.note}</p>}
+
+                <a
+                  className="inst-all"
+                  href={links.release}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  All release assets &amp; changelog ({releaseVersion}) ↗
+                </a>
+              </div>
+
+              <ol className="steps-list">
+                {p.steps.map((s, i) => (
+                  <li key={s.title}>
+                    <span className="step-num">0{i + 1}</span>
+                    <div>
+                      <h4>{s.title}</h4>
+                      <p>{s.body}</p>
+                      {s.cmds?.map((c) => (
+                        <button
+                          key={c}
+                          type="button"
+                          className="cmd-btn"
+                          onClick={() => copy(c)}
+                        >
+                          <code>{c}</code>
+                          <span>{copied === c ? "COPIED" : "COPY"}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </motion.div>
+          </AnimatePresence>
+        </div>
+
+        <div className="golive-grid">
+          {golive.map((g) => (
+            <div key={g.step} className="move-card">
+              <span className="move-step">{g.step}</span>
+              <h4>{g.title}</h4>
+              <p>{g.body}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ───────── FAQ ───────── */
 
 function Faq() {
-  const [open, setOpen] = useState(-1);
+  const [open, setOpen] = useState(0);
   return (
-    <section className="faq">
-      <span className="label">(07) FAQ</span>
-      <div className="faq-list">
-        {faq.map((f, i) => (
-          <div key={f.q} className={`fq${open === i ? " open" : ""}`}>
-            <button onClick={() => setOpen(open === i ? -1 : i)} aria-expanded={open === i}>
-              <span>{f.q}</span><i>+</i>
-            </button>
-            <AnimatePresence initial={false}>
-              {open === i && (
-                <motion.div initial={{ height: 0 }} animate={{ height: "auto" }} exit={{ height: 0 }} transition={{ duration: 0.6, ease }}>
-                  <p>{f.a}</p>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-        ))}
+    <section className="section" id="faq">
+      <div className="container">
+        <div className="sec-head">
+          <span className="eyebrow">
+            <i className="dot" />
+            FAQ
+          </span>
+          <h2 className="sec-title">Common questions.</h2>
+        </div>
+
+        <div className="faq-list">
+          {faq.map((item, i) => (
+            <div key={item.q} className={`fq${open === i ? " open" : ""}`}>
+              <button
+                type="button"
+                onClick={() => setOpen(open === i ? -1 : i)}
+                aria-expanded={open === i}
+              >
+                <span>{item.q}</span>
+                <span className="fq-icon" aria-hidden="true">
+                  +
+                </span>
+              </button>
+              <AnimatePresence initial={false}>
+                {open === i && (
+                  <motion.div
+                    className="fq-body"
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: "auto", opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ duration: 0.32, ease }}
+                  >
+                    <p>{item.a}</p>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+          ))}
+        </div>
+
+        <p className="faq-more">
+          Hit a snag or want to request a feature?{" "}
+          <a href={links.issues} target="_blank" rel="noreferrer">
+            Open an issue on GitHub ↗
+          </a>
+        </p>
       </div>
-      <p className="faq-more">Still stuck? <a href={links.issues} target="_blank" rel="noreferrer">Open an issue ↗</a></p>
     </section>
   );
 }
+
+/* ───────── Footer ───────── */
 
 function Footer() {
   return (
     <footer className="footer">
-      <Marquee items={["Point", "Stream", "Repeat"]} base={-3} className="mq-big" />
-      <div className="foot-cta">
-        <a href="#install" className="btn-o big">Get OpenStream <span>↓</span></a>
-      </div>
-      <div className="foot-word" aria-hidden="true">
-        {[..."OPENSTREAM"].map((c, i) => <span key={i} style={{ "--i": i }}>{c}</span>)}
-      </div>
-      <div className="foot-row">
-        <span>© OpenStream — made by <a href={links.author} target="_blank" rel="noreferrer">yashas</a></span>
-        <nav>
-          <a href={links.repo} target="_blank" rel="noreferrer">Source code</a>
-          <a href={links.license}>MIT License</a>
-          <a href={links.release} target="_blank" rel="noreferrer">Releases</a>
-          <a href={links.issues} target="_blank" rel="noreferrer">Issues</a>
-        </nav>
+      <div className="container footer-in">
+        <div className="footer-cta">
+          <div>
+            <h3>Ready to replace your webcam?</h3>
+            <p>
+              Free, open source, local-first Android camera streaming for OBS Studio.
+            </p>
+          </div>
+          <div className="hero-cta" style={{ paddingTop: 0 }}>
+            <a href="#install" className="btn btn-primary">
+              Get OpenStream {releaseVersion} ↓
+            </a>
+            <a href={links.repo} target="_blank" rel="noreferrer" className="btn btn-ghost">
+              <GitHubIcon size={15} />
+              Star on GitHub
+            </a>
+          </div>
+        </div>
+
+        <div className="footer-row">
+          <div className="brand" style={{ fontSize: 14 }}>
+            <BrandMark />
+            <span>
+              OpenStream — built by{" "}
+              <a
+                href={links.author}
+                target="_blank"
+                rel="noreferrer"
+                className="footer-author"
+              >
+                yashas
+              </a>
+            </span>
+          </div>
+
+          <nav className="footer-nav" aria-label="Footer links">
+            <a href={links.repo} target="_blank" rel="noreferrer">
+              Source code
+            </a>
+            <a href={links.license} target="_blank" rel="noreferrer">
+              MIT License
+            </a>
+            <a href={links.release} target="_blank" rel="noreferrer">
+              Releases
+            </a>
+            <a href={links.issues} target="_blank" rel="noreferrer">
+              Issues
+            </a>
+          </nav>
+        </div>
       </div>
     </footer>
   );
 }
 
+/* ───────── App ───────── */
+
 function App() {
-  useSmoothScroll({ duration: 1.25 });
+  useSmoothScroll({ duration: 1.05 });
+  const [platform, setPlatform] = usePlatform();
+
   return (
-    <main>
-      <Hero />
-      <Manifesto />
-      <Numbers />
-      <How />
-      <Features />
-      <Quality />
-      <Install />
-      <GoLive />
-      <Faq />
+    <div className="page">
+      <div className="glass-field" aria-hidden="true">
+        <div className="glass-glow" />
+        <div className="glass-ribs" />
+        <div className="glass-fade" />
+      </div>
+
+      <Navbar />
+
+      <main>
+        <Hero detectedPlatform={platform} />
+        <SpecsStrip />
+        <Features />
+        <Pipeline />
+        <Compare />
+        <Install tab={platform} setTab={setPlatform} />
+        <Faq />
+      </main>
+
       <Footer />
-    </main>
+    </div>
   );
 }
 
