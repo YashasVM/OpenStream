@@ -1,0 +1,846 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>OpenStream-IRL · OBS receiver</title>
+  <link rel="preload" href="/fonts/geist-pixel.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/geist-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/geist-mono.woff2" as="font" type="font/woff2" crossorigin>
+  <style>
+    @font-face {
+      font-family: "Geist Pixel";
+      src: url("/fonts/geist-pixel.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "Geist Variable";
+      src: url("/fonts/geist-sans.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "Geist Mono Variable";
+      src: url("/fonts/geist-mono.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+
+    /* Exact tokens from os.yash0.in */
+    :root {
+      --bg: #0b0b0c;
+      --panel: #121213;
+      --panel-2: #0f0f10;
+      --raise: #18181a;
+      --ink: #f2f1ec;
+      --ink-2: #d6d3cc;
+      --mute: #b3aea6;
+      --faint: #8a847b;
+      --ghost: #67625b;
+      --line: #f2f1ec14;
+      --line-2: #f2f1ec26;
+      --accent: #ef5a00;
+      --accent-2: #ff8a3d;
+      --accent-soft: #ef5a001f;
+      --ok: #46c97d;
+      --sans: "Geist Variable", ui-sans-serif, system-ui, -apple-system, sans-serif;
+      --mono: "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --pixel: "Geist Pixel", "Geist Mono Variable", ui-monospace, monospace;
+      --ease: cubic-bezier(0.16, 1, 0.3, 1);
+      color-scheme: dark;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font: 400 16px/1.55 var(--sans);
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      font-feature-settings: "ss01", "cv11";
+    }
+    h1, h2, h3, p { margin: 0; }
+
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      transform: scale(1);
+      transition: transform 0.85s var(--ease), opacity 0.65s var(--ease);
+    }
+    video.going-live {
+      animation: videoReveal 0.85s var(--ease) both;
+    }
+    @keyframes videoReveal {
+      from { opacity: 0.25; transform: scale(1.028); }
+      to { opacity: 1; transform: scale(1); }
+    }
+
+    /* Smooth dissolve curtain when transitioning from countdown -> live video */
+    #live-curtain {
+      position: absolute;
+      inset: 0;
+      z-index: 9;
+      pointer-events: none;
+      opacity: 0;
+      display: grid;
+      place-items: center;
+      background:
+        radial-gradient(circle at 50% 48%, rgba(239, 90, 0, 0.32) 0%, rgba(11, 11, 12, 0.94) 55%, var(--bg) 100%);
+    }
+    #live-curtain.active {
+      animation: liveCurtainOut 0.82s var(--ease) forwards;
+    }
+    .live-curtain-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      font: 400 clamp(34px, 4.2vw, 72px)/1 var(--pixel);
+      letter-spacing: 0.08em;
+      color: var(--ink);
+      text-shadow: 0 0 36px rgba(255, 138, 61, 0.55);
+      transform: scale(0.92);
+    }
+    #live-curtain.active .live-curtain-badge {
+      animation: liveBadgeBurst 0.82s var(--ease) forwards;
+    }
+    @keyframes liveCurtainOut {
+      0% { opacity: 1; }
+      28% { opacity: 0.96; }
+      100% { opacity: 0; }
+    }
+    @keyframes liveBadgeBurst {
+      0% { opacity: 0; transform: scale(0.84); filter: blur(6px); }
+      24% { opacity: 1; transform: scale(1); filter: blur(0); }
+      100% { opacity: 0; transform: scale(1.16); filter: blur(10px); }
+    }
+
+    /* Subtle lower-left live watermark while video is playing */
+    #corner-vignette {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(
+        ellipse 40% 26% at 0% 100%,
+        rgba(11, 11, 12, 0.72) 0%,
+        rgba(11, 11, 12, 0.32) 52%,
+        rgba(11, 11, 12, 0) 100%
+      );
+      z-index: 2;
+    }
+    #brand-lower-left {
+      position: absolute;
+      left: 34px;
+      bottom: 28px;
+      z-index: 3;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      text-shadow: 0 2px 12px rgba(0, 0, 0, 0.8);
+    }
+    .brand-main {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 14.5px;
+      font-weight: 450;
+      letter-spacing: -0.01em;
+      color: var(--ink-2);
+    }
+    .brand-by {
+      color: var(--mute);
+      font-size: 13px;
+    }
+    .brand-sub {
+      padding-left: 15px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      letter-spacing: 0.02em;
+      color: var(--mute);
+    }
+    .brand-sub strong {
+      color: var(--accent-2);
+      font-weight: 600;
+    }
+
+    /* Brand tally light — exact os.yash0.in */
+    .tally {
+      display: inline-block;
+      flex: none;
+      border-radius: 2px;
+      background: var(--accent);
+      box-shadow: 0 0 0 3px #ef5a0033;
+    }
+    .tally-sm { width: 6px; height: 6px; border-radius: 1.5px; box-shadow: 0 0 0 2.5px #ef5a002e; }
+    .tally-md { width: 9px; height: 9px; }
+    .tally.pulse { animation: tally 2.4s ease-in-out infinite; }
+    @keyframes tally {
+      0%, 100% { box-shadow: 0 0 0 3px #ef5a0033; }
+      50% { box-shadow: 0 0 0 5px #ef5a0014, 0 0 14px #ef5a0066; }
+    }
+
+    .wordmark {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .wordmark-text {
+      font: 400 clamp(22px, 1.75vw, 32px)/1 var(--pixel);
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+    .wordmark-ver {
+      padding: 5px 8px;
+      border: 1px solid var(--line-2);
+      border-radius: 6px;
+      color: var(--faint);
+      font: 500 clamp(11px, 0.8vw, 13px)/1 var(--mono);
+      letter-spacing: 0.06em;
+    }
+
+    /* Fullscreen Broadcast Slate — os.yash0.in Editorial Aesthetic */
+    #overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 10;
+      background: var(--bg);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    #overlay[hidden] { display: none; }
+
+    /* Exact fluted glass backdrop from os.yash0.in */
+    .glass {
+      position: absolute;
+      inset: 0 0 auto;
+      height: 68%;
+      overflow: hidden;
+      pointer-events: none;
+      transition: height 0.7s var(--ease), opacity 0.7s var(--ease);
+    }
+    [data-screen="countdown"] .glass {
+      height: 100%;
+    }
+    .glass-glow {
+      position: absolute;
+      inset: -14%;
+      background:
+        radial-gradient(44% 62% at 50% 0%, #ff8a3d 0%, transparent 70%),
+        radial-gradient(40% 55% at 16% 8%, #ef5a00 0%, transparent 72%),
+        radial-gradient(38% 50% at 86% 12%, #d2402e 0%, transparent 70%),
+        linear-gradient(180deg, #7a2c0c 0%, #3a1a2c 45%, var(--bg) 85%);
+      opacity: 0.62;
+      animation: glow 22s ease-in-out infinite alternate;
+      transition: opacity 0.7s var(--ease);
+    }
+    [data-screen="countdown"] .glass-glow {
+      opacity: 0.74;
+      background:
+        radial-gradient(50% 54% at 50% 48%, rgba(239, 90, 0, 0.55) 0%, transparent 66%),
+        radial-gradient(42% 52% at 18% 12%, #ef5a00 0%, transparent 70%),
+        radial-gradient(40% 50% at 84% 16%, #d2402e 0%, transparent 70%),
+        linear-gradient(180deg, #5e220a 0%, #23121c 48%, var(--bg) 92%);
+    }
+    .glass-ribs {
+      position: absolute;
+      inset: 0;
+      background: repeating-linear-gradient(
+        90deg,
+        #00000059 0,
+        #00000014 5px,
+        #ffffff10 12px,
+        #ffffff1c 16px,
+        #00000010 22px,
+        #00000066 28px
+      );
+    }
+    .glass-sheen {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        105deg,
+        transparent 32%,
+        rgba(255, 138, 61, 0.11) 48%,
+        rgba(242, 241, 236, 0.06) 51%,
+        transparent 66%
+      );
+      animation: glassSheen 14s ease-in-out infinite alternate;
+    }
+    @keyframes glassSheen {
+      from { transform: translateX(-22%); }
+      to { transform: translateX(22%); }
+    }
+    .glass-fade {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(180deg, #0b0b0c2e 0%, #0b0b0c80 34%, #0b0b0ce8 64%, var(--bg) 86%);
+    }
+    [data-screen="countdown"] .glass-fade {
+      background: radial-gradient(circle at 50% 48%, rgba(11, 11, 12, 0.28) 0%, rgba(11, 11, 12, 0.78) 62%, rgba(11, 11, 12, 0.94) 100%);
+    }
+    .backdrop-grid {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 1;
+      background-image:
+        radial-gradient(rgba(242, 241, 236, 0.07) 1px, transparent 1px);
+      background-size: 32px 32px;
+      mask-image: radial-gradient(ellipse 75% 70% at 50% 45%, #000 10%, transparent 82%);
+      -webkit-mask-image: radial-gradient(ellipse 75% 70% at 50% 45%, #000 10%, transparent 82%);
+      opacity: 0.7;
+    }
+    @keyframes glow {
+      from { transform: translate3d(-3%, 0, 0) scale(1.02); }
+      to { transform: translate3d(3%, -2%, 0) scale(1.08); }
+    }
+
+    /* Main 3-band layout */
+    .os-wrap {
+      position: relative;
+      z-index: 2;
+      width: 100%;
+      max-width: 1620px;
+      height: 100%;
+      margin: 0 auto;
+      padding: clamp(32px, 5.4vh, 68px) clamp(36px, 5.5vw, 92px);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: clamp(24px, 4vh, 48px);
+      transition: opacity 0.55s var(--ease), transform 0.65s var(--ease), filter 0.55s var(--ease);
+    }
+    [data-screen="countdown"] .os-wrap {
+      opacity: 0;
+      transform: scale(0.96);
+      filter: blur(8px);
+      pointer-events: none;
+    }
+
+    /* Top Nav Bar */
+    .os-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+    }
+    .hero-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 15px;
+      border: 1px solid var(--line-2);
+      border-radius: 8px;
+      background: #0b0b0c7a;
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      color: var(--ink-2);
+      font: 500 clamp(11.5px, 0.85vw, 14px)/1 var(--mono);
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+    }
+    .hero-chip .chip-state {
+      color: var(--ink);
+    }
+    [data-screen="idle"] .hero-chip .chip-state,
+    [data-screen="starting"] .hero-chip .chip-state,
+    [data-screen="countdown"] .hero-chip .chip-state,
+    [data-screen="brb"] .hero-chip .chip-state {
+      color: var(--accent-2);
+    }
+
+    /* Center Hero Display */
+    .hero-main {
+      width: 100%;
+      margin: auto 0;
+      padding-bottom: clamp(8px, 2vh, 28px);
+    }
+    .hero-title {
+      font: 400 clamp(46px, 6.4vw, 118px)/1.02 var(--pixel);
+      letter-spacing: -0.04em;
+      color: var(--ink);
+      text-wrap: balance;
+    }
+    .hero-title::after {
+      content: ".";
+      color: var(--accent);
+    }
+    .hero-reason {
+      max-width: 44em;
+      margin-top: clamp(16px, 2.2vh, 26px);
+      color: var(--mute);
+      font: 400 clamp(17px, 1.55vw, 27px)/1.48 var(--sans);
+      letter-spacing: -0.015em;
+    }
+
+    /* Bottom Hairline Telemetry Strip (matches os.yash0.in .hero-foot + .pipe) */
+    .hero-foot {
+      position: relative;
+      display: grid;
+      grid-template-columns: minmax(0, 1.25fr) minmax(260px, 0.85fr);
+      align-items: end;
+      gap: clamp(20px, 4vw, 64px);
+      padding-top: clamp(22px, 3.2vh, 36px);
+      border-top: 1px solid var(--line-2);
+    }
+    .foot-signal {
+      position: absolute;
+      top: -1px;
+      left: 0;
+      width: 22%;
+      height: 1px;
+      background: linear-gradient(90deg, transparent, var(--accent-2), transparent);
+      animation: sweep 5.5s var(--ease) infinite;
+      pointer-events: none;
+    }
+    [data-screen="idle"] .foot-signal {
+      opacity: 0.35;
+    }
+    @keyframes sweep {
+      from { transform: translateX(-100%); }
+      to { transform: translateX(460%); }
+    }
+
+    /* Left: Status Section + Rotating Quip */
+    .status-section {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .status-kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font: 500 clamp(11px, 0.8vw, 13.5px)/1 var(--mono);
+      letter-spacing: 0.11em;
+      text-transform: uppercase;
+      color: var(--faint);
+    }
+    .status-kicker::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 1.5px;
+      background: var(--accent);
+    }
+    [data-screen="idle"] .status-kicker::after { content: "STARTING SOON"; }
+    [data-screen="starting"] .status-kicker::after { content: "INITIALIZING BUFFER"; }
+    [data-screen="brb"] .status-kicker::after { content: "SIGNAL RECOVERY"; }
+
+    #section-title {
+      font: 500 clamp(22px, 2.25vw, 40px)/1.14 var(--sans);
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+    .quip-line {
+      min-height: 1.5em;
+      font: 400 clamp(14px, 1.2vw, 21px)/1.48 var(--mono);
+      color: var(--mute);
+    }
+    .brb-quip {
+      display: inline-block;
+      transition: opacity 0.22s var(--ease), transform 0.24s var(--ease), filter 0.22s var(--ease);
+    }
+    .brb-quip.sw-out {
+      opacity: 0;
+      transform: translateY(-4px);
+      filter: blur(2px);
+    }
+    [data-screen="idle"] .quip-line {
+      display: none;
+    }
+
+    /* Right: Clean Progress & Countdown Rail */
+    .progress-rail {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+      width: 100%;
+    }
+    .progress-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    [data-screen="idle"] .progress-head {
+      justify-content: flex-end;
+    }
+    #progress-value {
+      color: var(--accent-2);
+      font: 400 clamp(40px, 4.2vw, 76px)/0.95 var(--pixel);
+      letter-spacing: -0.03em;
+      font-variant-numeric: tabular-nums;
+      order: 2;
+    }
+    .progress-meta {
+      font: 500 clamp(13px, 1.05vw, 18px)/1.3 var(--mono);
+      color: var(--faint);
+      letter-spacing: 0.02em;
+      order: 1;
+    }
+    [data-screen="idle"] .progress-meta {
+      padding: 10px 16px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #101011aa;
+      color: var(--mute);
+    }
+
+    .brb-bar-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--line);
+      overflow: hidden;
+    }
+    .brb-bar-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      box-shadow: 0 0 18px #ef5a0088;
+      transition: width 0.14s linear;
+    }
+    .brb-bar-fill.indeterminate {
+      width: 30%;
+      transition: none;
+      animation: slideBar 1.8s var(--ease) infinite;
+    }
+    @keyframes slideBar {
+      0% { transform: translateX(-115%); }
+      100% { transform: translateX(350%); }
+    }
+
+    /* Fullscreen Animated Countdown Stage (activates at 30s of 45s cache) */
+    #countdown-stage {
+      position: absolute;
+      inset: 0;
+      z-index: 3;
+      width: 100%;
+      max-width: 1620px;
+      height: 100%;
+      margin: 0 auto;
+      padding: clamp(32px, 5.4vh, 68px) clamp(36px, 5.5vw, 92px);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: center;
+      opacity: 0;
+      transform: scale(1.04);
+      pointer-events: none;
+      transition: opacity 0.6s var(--ease), transform 0.7s var(--ease);
+    }
+    [data-screen="countdown"] #countdown-stage {
+      opacity: 1;
+      transform: scale(1);
+      pointer-events: auto;
+    }
+    #countdown-stage .os-nav {
+      width: 100%;
+    }
+    .countdown-center {
+      position: relative;
+      display: grid;
+      place-items: center;
+      width: min(56vh, 540px);
+      height: min(56vh, 540px);
+      margin: auto 0;
+    }
+    .countdown-halo {
+      position: absolute;
+      inset: -14%;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(239, 90, 0, 0.24) 0%, rgba(255, 138, 61, 0.06) 46%, transparent 72%);
+      animation: haloBreath 2.6s ease-in-out infinite;
+      pointer-events: none;
+    }
+    #countdown-stage[data-urgent="true"] .countdown-halo {
+      background: radial-gradient(circle, rgba(239, 90, 0, 0.42) 0%, rgba(255, 138, 61, 0.14) 48%, transparent 72%);
+      animation-duration: 1s;
+    }
+    @keyframes haloBreath {
+      0%, 100% { transform: scale(0.95); opacity: 0.75; }
+      50% { transform: scale(1.06); opacity: 1; }
+    }
+    .countdown-ripple {
+      position: absolute;
+      inset: 6%;
+      border-radius: 50%;
+      border: 1.5px solid rgba(255, 138, 61, 0.55);
+      opacity: 0;
+      pointer-events: none;
+    }
+    .countdown-ripple.pulse-out {
+      animation: rippleOut 0.92s var(--ease) forwards;
+    }
+    #countdown-stage[data-urgent="true"] .countdown-ripple {
+      border-color: rgba(255, 138, 61, 0.9);
+      border-width: 2px;
+    }
+    @keyframes rippleOut {
+      0% { transform: scale(0.94); opacity: 0.75; }
+      100% { transform: scale(1.32); opacity: 0; }
+    }
+    .countdown-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      transform: rotate(-90deg);
+      overflow: visible;
+    }
+    .countdown-ticks {
+      fill: none;
+      stroke: rgba(242, 241, 236, 0.14);
+      stroke-width: 3;
+      stroke-dasharray: 2 14.55;
+    }
+    .countdown-track {
+      fill: none;
+      stroke: rgba(242, 241, 236, 0.09);
+      stroke-width: 6;
+    }
+    .countdown-arc {
+      fill: none;
+      stroke: url(#countdownGrad);
+      stroke-width: 7;
+      stroke-linecap: round;
+      stroke-dasharray: 992.74;
+      stroke-dashoffset: 992.74;
+      filter: drop-shadow(0 0 14px rgba(239, 90, 0, 0.75));
+      transition: stroke-dashoffset 0.16s linear;
+    }
+    .countdown-readout {
+      position: relative;
+      z-index: 2;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: clamp(8px, 1.4vh, 16px);
+      text-align: center;
+    }
+    .countdown-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      font: 500 clamp(12px, 1vw, 16px)/1 var(--mono);
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--accent-2);
+    }
+    #countdown-number {
+      font: 400 clamp(112px, 21vh, 236px)/0.88 var(--pixel);
+      letter-spacing: -0.04em;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+      text-shadow: 0 0 42px rgba(239, 90, 0, 0.35), 0 8px 28px rgba(0, 0, 0, 0.55);
+      will-change: transform, opacity;
+    }
+    #countdown-number.tick {
+      animation: numPop 0.52s var(--ease) both;
+    }
+    #countdown-stage[data-urgent="true"] #countdown-number {
+      color: #fff8f2;
+      text-shadow: 0 0 56px rgba(255, 138, 61, 0.7), 0 0 18px rgba(239, 90, 0, 0.6);
+    }
+    @keyframes numPop {
+      0% { transform: scale(1.22); opacity: 0.45; filter: blur(4px); }
+      100% { transform: scale(1); opacity: 1; filter: blur(0); }
+    }
+    .countdown-unit {
+      font: 500 clamp(12px, 0.95vw, 15px)/1 var(--mono);
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--mute);
+    }
+    .countdown-footer {
+      width: min(560px, 100%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+    .countdown-meta {
+      font: 500 clamp(13px, 1.05vw, 17px)/1.3 var(--mono);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink-2);
+    }
+    .countdown-meta strong {
+      color: var(--accent-2);
+      font-weight: 600;
+    }
+    .countdown-bar-track {
+      width: 100%;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--line-2);
+      overflow: hidden;
+    }
+    .countdown-bar-fill {
+      height: 100%;
+      width: 66.7%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      box-shadow: 0 0 16px rgba(239, 90, 0, 0.7);
+      transition: width 0.15s linear;
+    }
+
+    #badge {
+      position: absolute;
+      bottom: 16px;
+      right: 20px;
+      z-index: 4;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--accent-2);
+      opacity: 0.85;
+    }
+
+    @media (max-width: 720px) {
+      .os-wrap, #countdown-stage { padding: 20px; }
+      .hero-chip { display: none; }
+      .hero-foot { grid-template-columns: 1fr; gap: 18px; }
+      [data-screen="idle"] .progress-head { justify-content: flex-start; }
+      .countdown-center { width: min(74vw, 340px); height: min(74vw, 340px); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .tally.pulse, .glass-glow, .glass-sheen, .foot-signal, .brb-bar-fill.indeterminate,
+      .countdown-halo, .countdown-ripple.pulse-out, #countdown-number.tick,
+      video.going-live, #live-curtain.active, #live-curtain.active .live-curtain-badge { animation: none; }
+      .brb-quip, .os-wrap, #countdown-stage { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <video id="video" playsinline></video>
+  <audio id="elevator-audio" src="/audio/elevator.mp3" loop preload="auto"></audio>
+
+  <div id="live-curtain" aria-hidden="true">
+    <div class="live-curtain-badge">
+      <i class="tally tally-md pulse" aria-hidden="true"></i>
+      <span>LIVE</span>
+    </div>
+  </div>
+
+  <div id="corner-vignette"></div>
+  <div id="brand-lower-left">
+    <div class="brand-main">
+      <i class="tally tally-sm pulse" aria-hidden="true"></i>
+      <span>Streaming using</span>
+      <span class="wordmark-text" style="font-size:16px">openstream</span>
+      <span class="brand-by">· made by yashas</span>
+    </div>
+    <div class="brand-sub" id="delay-note">Stream is delayed <strong>45s</strong> for better quality</div>
+  </div>
+
+  <div id="overlay" data-screen="idle">
+    <div class="glass" aria-hidden="true">
+      <div class="glass-glow"></div>
+      <div class="glass-ribs"></div>
+      <div class="glass-sheen"></div>
+      <div class="glass-fade"></div>
+    </div>
+    <div class="backdrop-grid" aria-hidden="true"></div>
+
+    <div class="os-wrap">
+      <header class="os-nav">
+        <span class="wordmark">
+          <i class="tally tally-md pulse" aria-hidden="true"></i>
+          <span class="wordmark-text">openstream</span>
+          <span class="wordmark-ver">IRL</span>
+        </span>
+        <div class="hero-chip">
+          <i class="tally tally-sm pulse" aria-hidden="true"></i>
+          <span class="chip-state" id="chip-state">STARTING SOON</span>
+        </div>
+      </header>
+
+      <main class="hero-main">
+        <h1 class="hero-title" id="overlay-title">Starting Soon</h1>
+        <p class="hero-reason" id="overlay-reason">yashas is setting up the IRL camera — hang tight, going live shortly.</p>
+      </main>
+
+      <section class="hero-foot" aria-labelledby="section-title">
+        <span class="foot-signal" aria-hidden="true"></span>
+        <div class="status-section">
+          <span class="status-kicker" aria-hidden="true"></span>
+          <h2 id="section-title">Waiting for yashas</h2>
+          <p class="quip-line"><span class="brb-quip" id="brb-quip">wrapping each frame in bubble wrap&hellip;</span></p>
+        </div>
+        <div class="progress-rail">
+          <div class="progress-head">
+            <div class="progress-meta" id="status" role="status">Waiting for Go Live</div>
+            <strong id="progress-value" hidden></strong>
+          </div>
+          <div class="brb-bar-track" aria-hidden="true" hidden>
+            <div class="brb-bar-fill indeterminate" id="brb-bar"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div id="countdown-stage" aria-live="polite">
+      <header class="os-nav">
+        <span class="wordmark">
+          <i class="tally tally-md pulse" aria-hidden="true"></i>
+          <span class="wordmark-text">openstream</span>
+          <span class="wordmark-ver">IRL</span>
+        </span>
+        <div class="hero-chip">
+          <i class="tally tally-sm pulse" aria-hidden="true"></i>
+          <span class="chip-state">GOING LIVE</span>
+        </div>
+      </header>
+
+      <div class="countdown-center">
+        <div class="countdown-halo" aria-hidden="true"></div>
+        <div class="countdown-ripple" id="countdown-ripple" aria-hidden="true"></div>
+        <svg class="countdown-svg" viewBox="0 0 360 360" aria-hidden="true">
+          <defs>
+            <linearGradient id="countdownGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#ef5a00" />
+              <stop offset="100%" stop-color="#ff8a3d" />
+            </linearGradient>
+          </defs>
+          <circle class="countdown-ticks" cx="180" cy="180" r="172"></circle>
+          <circle class="countdown-track" cx="180" cy="180" r="158"></circle>
+          <circle class="countdown-arc" id="countdown-ring-fill" cx="180" cy="180" r="158"></circle>
+        </svg>
+        <div class="countdown-readout">
+          <span class="countdown-eyebrow">
+            <i class="tally tally-sm pulse" aria-hidden="true"></i>
+            <span>Going Live In</span>
+          </span>
+          <strong id="countdown-number">15</strong>
+          <span class="countdown-unit">seconds</span>
+        </div>
+      </div>
+
+      <footer class="countdown-footer">
+        <div class="countdown-meta" id="countdown-meta">Buffer ready &middot; <strong>30s</strong> / 45s</div>
+        <div class="countdown-bar-track" aria-hidden="true">
+          <div class="countdown-bar-fill" id="countdown-bar"></div>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <span id="badge"></span>
+  <script src="/vendor/hls.min.js"></script>
+  <script type="module" src="/watch.js"></script>
+</body>
+</html>

@@ -33,21 +33,34 @@ class LiveTimeline(private val clock: () -> MediaClockSample) {
     val started: Boolean get() = synchronized(lock) { baseUs != null }
 
     /** Rebased PTS for a video frame, or null when it must be dropped. */
-    fun video(ptsUs: Long, keyframe: Boolean): Long? = synchronized(lock) {
+    fun video(ptsUs: Long, keyframe: Boolean, sample: MediaClockSample = clock()): Long? = synchronized(lock) {
         if (baseUs == null && !keyframe) return null
-        val offset = videoOffsetUs ?: monotonicOffsetUs(ptsUs, clock()).also { videoOffsetUs = it }
+        val offset = videoOffsetUs ?: monotonicOffsetUs(ptsUs, sample).also { videoOffsetUs = it }
         val mapped = ptsUs + offset
         val base = baseUs ?: mapped.also { baseUs = it }
         nextAfter(mapped - base, lastVideoUs).also { lastVideoUs = it }
     }
 
     /** Rebased PTS for an audio frame, or null when it precedes the first keyframe. */
-    fun audio(ptsUs: Long): Long? = synchronized(lock) {
+    fun audio(ptsUs: Long, sample: MediaClockSample = clock()): Long? = synchronized(lock) {
         val base = baseUs ?: return null
-        val offset = audioOffsetUs ?: monotonicOffsetUs(ptsUs, clock()).also { audioOffsetUs = it }
+        val offset = audioOffsetUs ?: monotonicOffsetUs(ptsUs, sample).also { audioOffsetUs = it }
         val rebased = ptsUs + offset - base
         if (rebased < 0) return null
         nextAfter(rebased, lastAudioUs).also { lastAudioUs = it }
+    }
+
+    /**
+     * Shifts the shared A/V origin forward by [droppedGapUs] after an intentional
+     * GOP eviction on an active connection, keeping live RTMP timestamps continuous
+     * while preserving exact A/V sync.
+     */
+    fun adjustForDiscontinuity(droppedGapUs: Long) {
+        synchronized(lock) {
+            val currentBase = baseUs ?: return
+            if (droppedGapUs <= 0L) return
+            baseUs = currentBase + droppedGapUs
+        }
     }
 
     private fun nextAfter(value: Long, last: Long): Long = if (value <= last) last + 1 else value

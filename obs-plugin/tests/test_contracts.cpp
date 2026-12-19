@@ -17,6 +17,21 @@ int main() {
   }
 
   {
+    // A phone can have a longer uptime than the OBS host. A timestamp
+    // reset would map before host boot under the previous clock origin.
+    MediaClock clock;
+    using Stream = MediaClock::Stream;
+    const uint64_t now = 10'000'000'000ULL;
+    check(clock.map(60'000'000'000LL, now, nullptr, Stream::Video) == now);
+    check(!clock.map(0, now, nullptr, Stream::Audio));
+    bool reset = false;
+    check(clock.map(0, now + 1, &reset, Stream::Video) == now + 1);
+    check(reset && clock.gap_count() == 1);
+    check(clock.map(20'000'000, now + 2, nullptr, Stream::Audio) ==
+          now + 20'000'001);
+  }
+
+  {
     AsyncControlClient client;
     std::promise<void> started;
     std::promise<void> release;

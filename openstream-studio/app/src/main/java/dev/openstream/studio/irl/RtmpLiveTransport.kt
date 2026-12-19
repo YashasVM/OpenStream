@@ -48,8 +48,8 @@ class RtmpLiveTransport : LiveTransport {
                 tlsHostVerification = true
                 setReTries(0)
                 setLogs(false)
-                // Allow brief jitter while bounding queued media to about two seconds.
-                resizeCache(current.congestionThreshold * 8)
+                // Allow brief cellular jitter (~4s at 1080p60+AAC) without premature P-frame drops.
+                resizeCache(maxOf(current.congestionThreshold * 16, 480))
                 setVideoResolution(video.width, video.height)
                 setFps(video.fps)
                 setAudioInfo(audio.sampleRate, audio.channelCount > 1)
@@ -61,15 +61,22 @@ class RtmpLiveTransport : LiveTransport {
         }
     }
 
-    override fun sendVideo(accessUnit: EncodedAccessUnit) = send(accessUnit, video = true)
+    override fun sendVideo(accessUnit: EncodedAccessUnit) {
+        send(accessUnit, video = true)
+    }
 
-    override fun sendAudio(accessUnit: EncodedAccessUnit) = send(accessUnit, video = false)
+    override fun trySendVideo(accessUnit: EncodedAccessUnit): Boolean = send(accessUnit, video = true)
 
-    private fun send(accessUnit: EncodedAccessUnit, video: Boolean) {
+    override fun sendAudio(accessUnit: EncodedAccessUnit) {
+        send(accessUnit, video = false)
+    }
+
+    private fun send(accessUnit: EncodedAccessUnit, video: Boolean): Boolean {
         var failedSession: Session? = null
         var failure = LiveFailure.TRANSIENT
+        var accepted = true
         synchronized(lock) {
-            val current = session ?: return
+            val current = session ?: return false
             try {
                 val config = if (video) current.gate.videoConfig(accessUnit) else null
                 if (config != null) {
@@ -88,27 +95,63 @@ class RtmpLiveTransport : LiveTransport {
                     val info = MediaCodec.BufferInfo().apply {
                         set(0, accessUnit.data.size, accessUnit.presentationTimeUs, accessUnit.flags)
                     }
-                    if (video) current.client.sendVideo(buffer, info) else current.client.sendAudio(buffer, info)
+                    if (video) {
+                        if (!current.firstVideoAccepted) {
+                            val before = current.client.getItemsInCache().toLong() +
+                                current.client.sentVideoFrames + current.client.droppedVideoFrames
+                            current.client.sendVideo(buffer, info)
+                            val after = current.client.getItemsInCache().toLong() +
+                                current.client.sentVideoFrames + current.client.droppedVideoFrames
+                            accepted = after > before
+                            if (accepted) current.firstVideoAccepted = true
+                        } else {
+                            current.client.sendVideo(buffer, info)
+                        }
+                    } else {
+                        current.client.sendAudio(buffer, info)
+                    }
+                } else {
+                    accepted = false
                 }
             } catch (error: Exception) {
                 failedSession = current
                 failure = FailureClassifier.classify(error.message.orEmpty())
+                accepted = false
             }
         }
         failedSession?.let { fail(it, failure) }
+        return accepted
     }
 
     override fun stats(): LiveTransportStats = synchronized(lock) {
         val current = session ?: return LiveTransportStats()
         if (!current.gate.isConnected) return LiveTransportStats()
         val queued = current.client.getItemsInCache()
+        val congested = updateCongestionLocked(current, queued)
         LiveTransportStats(
             sentBitrate = current.gate.sentBitrate,
             // cacheSize is the capacity; getItemsInCache is the current queue depth.
             queuedFrames = queued,
             droppedVideoFrames = current.client.droppedVideoFrames,
-            congested = queued >= minOf(current.congestionThreshold, current.client.cacheSize),
+            congested = congested,
         )
+    }
+
+    override fun isCongested(): Boolean = synchronized(lock) {
+        val current = session ?: return false
+        if (!current.gate.isConnected) return false
+        updateCongestionLocked(current, current.client.getItemsInCache())
+    }
+
+    private fun updateCongestionLocked(current: Session, queued: Int): Boolean {
+        val high = minOf(current.congestionThreshold, current.client.cacheSize)
+        val low = minOf(current.lowWatermark, high)
+        if (queued >= high) {
+            current.congested = true
+        } else if (queued <= low) {
+            current.congested = false
+        }
+        return current.congested
     }
 
     override fun disconnect() {
@@ -139,7 +182,10 @@ class RtmpLiveTransport : LiveTransport {
         val listener: LiveTransportListener,
         val congestionThreshold: Int,
     ) {
+        val lowWatermark: Int = rtmpQueueLowWatermark(congestionThreshold)
         val gate = RtmpPublishGate()
+        var congested = false
+        var firstVideoAccepted = false
         lateinit var client: RtmpClient
     }
 }
@@ -149,6 +195,10 @@ internal fun rtmpQueueThreshold(fps: Int, audio: LiveAudioParams): Int {
     val audioFps = if (audio.enabled) audio.sampleRate / 1024.0 else 0.0
     return kotlin.math.ceil((fps + audioFps) / 4).toInt()
 }
+
+// Resume draining once the RTMP queue drops to ~100ms (~40% of high watermark) to avoid chatter.
+internal fun rtmpQueueLowWatermark(highWatermark: Int): Int =
+    maxOf(4, (highWatermark * 2) / 5).coerceAtMost(highWatermark)
 
 /** Android-free decisions; the transport holds its lock for every access to this state. */
 internal class RtmpPublishGate {

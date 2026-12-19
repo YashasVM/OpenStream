@@ -49,6 +49,7 @@ class StudioService : Service(), AudioPipelineHook {
     private lateinit var session: IrlSession
     private lateinit var network: NetworkMonitor
     private lateinit var power: PowerManager
+    private var wakeLock: PowerManager.WakeLock? = null
     private val thermal = PowerManager.OnThermalStatusChangedListener {
         session.setThermalWarning(ThermalPolicy.at(it).warning)
         canvas.thermal(it)
@@ -57,6 +58,8 @@ class StudioService : Service(), AudioPipelineHook {
     private var liveHud = LiveHud()
     private var warning = ""
     private var listener: ((LiveHud, String) -> Unit)? = null
+    private var cachedChatVersion = Long.MIN_VALUE
+    private var cachedChatSlot: BitmapOverlaySlot? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -71,10 +74,21 @@ class StudioService : Service(), AudioPipelineHook {
         }
         canvas.chat {
             val snap = chatRenderer.snapshot()
-            val bmp = snap.bitmap ?: return@chat null
+            val bmp = snap.bitmap
+            if (bmp == null) {
+                cachedChatVersion = Long.MIN_VALUE
+                cachedChatSlot = null
+                return@chat null
+            }
+            if (snap.version == cachedChatVersion && cachedChatSlot?.bitmap === bmp) {
+                return@chat cachedChatSlot
+            }
             val widthNorm = 0.36f
             val heightNorm = (widthNorm * STUDIO_WIDTH * bmp.height / bmp.width / STUDIO_HEIGHT).coerceIn(0.12f, 0.72f)
-            BitmapOverlaySlot(SourceRect(0.03f, (0.94f - heightNorm).coerceAtLeast(0.04f), widthNorm, heightNorm), bmp, snap.version)
+            BitmapOverlaySlot(SourceRect(0.03f, (0.94f - heightNorm).coerceAtLeast(0.04f), widthNorm, heightNorm), bmp, snap.version).also {
+                cachedChatVersion = snap.version
+                cachedChatSlot = it
+            }
         }
         session = IrlSession(LiveTransports::forSettings, Pipeline(), ExecutorSessionScheduler(executor),
             SystemClock::elapsedRealtime,
@@ -89,11 +103,13 @@ class StudioService : Service(), AudioPipelineHook {
                 mainExecutor.execute {
                     if (run == ended) {
                         run = 0
+                        releaseWakeLock()
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     }
                 }
-            })
+            },
+            cameraMetrics = { canvas.drainCapturedFrames() to (canvas.activeCaptureSize()?.height ?: 0) })
         network = NetworkMonitor(this, session::onNetworkChanged).also { it.start() }
         power = getSystemService(PowerManager::class.java)
         runCatching {
@@ -128,9 +144,11 @@ class StudioService : Service(), AudioPipelineHook {
             (if (microphone) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
         startService(Intent(this, StudioService::class.java))
         try {
+            acquireWakeLock()
             startForeground(NOTIFICATION, notification(), serviceType)
             run = session.start(settings)
         } catch (error: Exception) {
+            releaseWakeLock()
             stopSelf()
             throw error
         }
@@ -143,11 +161,13 @@ class StudioService : Service(), AudioPipelineHook {
     fun preview(surface: Surface?, rotation: Int) = canvas.preview(surface, rotation)
     fun rotate(rotation: Int) = canvas.rotate(rotation)
     fun mirror(enabled: Boolean) = canvas.mirror(enabled)
+    fun setPreviewMuted(muted: Boolean) = canvas.setPreviewMuted(muted)
     fun select(scene: Scene, effect: Effect, stinger: Stinger?) = canvas.select(scene, effect, stinger)
     fun sources(): List<Source> = canvas.editable
     fun edit(id: SourceId, rect: SourceRect) = canvas.edit(id, rect)
     fun swapPip() = canvas.swapPip()
     fun backLenses(): List<StudioLensOption> = canvas.backLenses
+    fun supportsNative1080p60(): Boolean = canvas.supportsNative1080p60
     fun zoomRange(): ClosedFloatingPointRange<Float> = canvas.zoomRange
     fun currentZoom(): Float = canvas.currentZoom
     fun selectLens(option: StudioLensOption, onApplied: ((Float) -> Unit)? = null) =
@@ -176,6 +196,7 @@ class StudioService : Service(), AudioPipelineHook {
 
     override fun onDestroy() {
         listener = null
+        releaseWakeLock()
         power.removeThermalStatusListener(thermal)
         network.stop()
         session.stop()
@@ -211,11 +232,14 @@ class StudioService : Service(), AudioPipelineHook {
             val encoder = MediaCodecVideoEncoder(
                 preference = CodecPreference.ForceAvc, width = video.width, height = video.height,
                 fps = video.fps, bitrate = video.bitrate, keyframeIntervalSeconds = video.keyframeIntervalSeconds,
-                avcProfile = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, onEncodedAccessUnit = onVideo,
+                avcProfile = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                highQualityMode = video.highQualityMode,
+                preferVbr = video.preferVbr,
+                onEncodedAccessUnit = onVideo,
             )
             videoEncoder = encoder
-            encoder.start()
-            canvas.encoder(encoder.inputSurface(), video.fps)
+            encoder.start(repeatPreviousFrameAfterUs = 100_000L)
+            canvas.encoder(encoder.inputSurface(), video.fps, video.height)
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return null
             val params = audio.copy(sampleRate = audioProcessor.sampleRate, channelCount = audioProcessor.channels)
             val mic = StudioAudioEncoder(
@@ -250,6 +274,22 @@ class StudioService : Service(), AudioPipelineHook {
         override fun setVideoBitrate(bitrate: Int): Boolean = videoEncoder?.setBitrate(bitrate) == true
         override fun requestKeyframe() { videoEncoder?.requestKeyframe() }
         override fun setMuted(muted: Boolean) = this@StudioService.setMuted(muted)
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            val lock = wakeLock ?: power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OpenStreamStudio::LiveStream").apply {
+                setReferenceCounted(false)
+                wakeLock = this
+            }
+            if (!lock.isHeld) lock.acquire()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        }
     }
 
     companion object {

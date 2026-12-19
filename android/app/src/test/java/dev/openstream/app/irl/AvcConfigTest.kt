@@ -26,6 +26,14 @@ class AvcConfigTest {
     }
 
     @Test
+    fun excludesAnnexBPaddingBetweenAndAfterParameterSets() {
+        val padding = ByteArray(5)
+        val result = requireNotNull(AvcConfig.split(start4 + sps + padding + start4 + pps + padding))
+        assertArrayEquals(start4 + sps, result.sps)
+        assertArrayEquals(start4 + pps, result.pps)
+    }
+
+    @Test
     fun findsParameterSetsAmongOtherNalsInEitherOrder() {
         val result = requireNotNull(AvcConfig.split(start3 + byteArrayOf(9, 0x10) + start4 + pps + start3 + sps))
         assertArrayEquals(start4 + sps, result.sps)

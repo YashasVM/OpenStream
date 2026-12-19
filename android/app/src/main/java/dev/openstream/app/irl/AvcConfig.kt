@@ -16,7 +16,11 @@ data class AvcConfig(val sps: ByteArray, val pps: ByteArray) {
                     if (size > 0) { starts += i to size; i += size } else i++
                 }
                 if (starts.isEmpty()) listOf(bytes) else starts.mapIndexed { index, (offset, size) ->
-                    bytes.copyOfRange(offset + size, starts.getOrNull(index + 1)?.first ?: bytes.size)
+                    val begin = offset + size
+                    var end = starts.getOrNull(index + 1)?.first ?: bytes.size
+                    // Annex-B trailing_zero_8bits are outside the NAL length used by RTMP.
+                    while (end > begin && bytes[end - 1] == 0.toByte()) end--
+                    bytes.copyOfRange(begin, end)
                 }
             }.filter { it.isNotEmpty() }
             val sps = nals.firstOrNull { it[0].toInt() and 31 == 7 } ?: return null

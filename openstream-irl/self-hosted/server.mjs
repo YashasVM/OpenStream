@@ -10,7 +10,7 @@ const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12
 const ROUTE = new RegExp(`^/api/sessions/(${UUID})(/.*)$`);
 const UPLOAD = new RegExp(`^/runs/(${UUID})/segments/(0|[1-9][0-9]*)$`);
 const IDLE = 86_400_000;
-const LIMIT = 8 * 1024 * 1024;
+const LIMIT = 32 * 1024 * 1024;
 const PRIVATE = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
 const WEB = fileURLToPath(new URL('../web/', import.meta.url));
 const STATIC = new Set(['/index.html', '/watch.html', '/pair.js', '/watch.js', '/style.css', '/vendor/hls.min.js', '/vendor/hls.LICENSE.txt']);
@@ -27,19 +27,23 @@ function integer(value, min, max) {
   if (!Number.isSafeInteger(result) || result < min || result > max) throw new HttpError(400, 'Integer out of range');
   return result;
 }
+async function syncDirectory(path) {
+  if (process.platform === 'win32') return;
+  const directory = await open(path, 'r');
+  try { await directory.sync(); } finally { await directory.close(); }
+}
 async function atomicWrite(path, body) {
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
     const file = await open(temp, 'wx', 0o600);
     try { await file.writeFile(body); await file.sync(); } finally { await file.close(); }
     await rename(temp, path);
-    const directory = await open(dirname(path), 'r');
-    try { await directory.sync(); } finally { await directory.close(); }
+    await syncDirectory(dirname(path));
   } finally { await rm(temp, { force: true }); }
 }
 function body(req, timeoutMs) {
   const declared = req.headers['content-length'];
-  if (declared !== undefined && integer(declared, 0, Number.MAX_SAFE_INTEGER) > LIMIT) throw new HttpError(413, 'Segment exceeds 8 MiB');
+  if (declared !== undefined && integer(declared, 0, Number.MAX_SAFE_INTEGER) > LIMIT) throw new HttpError(413, 'Segment exceeds 32 MiB');
   return new Promise((resolveBody, reject) => {
     let total = 0;
     const chunks = [];
@@ -52,7 +56,7 @@ function body(req, timeoutMs) {
     };
     const data = chunk => {
       total += chunk.length;
-      if (total > LIMIT) return finish(new HttpError(413, 'Segment exceeds 8 MiB'));
+      if (total > LIMIT) return finish(new HttpError(413, 'Segment exceeds 32 MiB'));
       chunks.push(chunk);
     };
     const end = () => finish(!total || (declared !== undefined && Number(declared) !== total) ? new HttpError(400, 'Invalid segment length') : null);
@@ -67,11 +71,12 @@ function body(req, timeoutMs) {
 function json(value, status = 200) { return { status, headers: { ...PRIVATE, 'Content-Type': 'application/json' }, body: JSON.stringify(value) }; }
 
 // One server process owns a data directory; session queues coordinate all its requests and cleanup.
-export async function createRelay({ dataDir, adminToken = '', webDir = WEB, now = Date.now, bodyTimeoutMs = 15_000, cleanupIntervalMs = 60_000 }) {
+export async function createRelay({ dataDir, adminToken = '', webDir = WEB, now = Date.now, bodyTimeoutMs = 45_000, cleanupIntervalMs = 60_000 }) {
   dataDir = resolve(dataDir);
   webDir = resolve(webDir);
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
   const queues = new Map();
+  const receiving = new Map();
   async function serial(id, action) {
     let queue = queues.get(id);
     if (!queue) { queue = { tail: Promise.resolve(), count: 0 }; queues.set(id, queue); }
@@ -122,8 +127,8 @@ export async function createRelay({ dataDir, adminToken = '', webDir = WEB, now 
       });
     }
   }
-  async function session(req, url, id, path) {
-    const state = await load(id);
+  async function session(req, url, id, path, snapshot) {
+    const state = snapshot ?? await load(id);
     if (req.method === 'GET') {
       const view = url.searchParams.get('token') ?? '';
       if (!authorized(view, state.viewHash)) throw new HttpError(401, 'Unauthorized');
@@ -160,7 +165,15 @@ export async function createRelay({ dataDir, adminToken = '', webDir = WEB, now 
     if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'video/mp2t') throw new HttpError(415, 'Expected video/mp2t');
     const duration = integer(req.headers['x-duration-ms'], 200, 6000);
     const capture = integer(req.headers['x-capture-time-ms'], 0, 8_640_000_000_000_000);
-    const bytes = await body(req, bodyTimeoutMs);
+    // Readers can use committed state until the upload body arrives. Finish
+    // opening their files before changing the window or pruning old segments.
+    receiving.set(id, state);
+    let bytes;
+    try { bytes = await body(req, bodyTimeoutMs); }
+    finally {
+      receiving.delete(id);
+      await queues.get(`read:${id}`)?.tail;
+    }
     if (bytes.length % 188) throw new HttpError(400, 'Expected 188-byte MPEG-TS packets');
     for (let offset = 0; offset < bytes.length; offset += 188) if (bytes[offset] !== 0x47) throw new HttpError(400, 'Invalid MPEG-TS sync byte');
     const checksum = hash(bytes).toString('hex');
@@ -193,15 +206,17 @@ export async function createRelay({ dataDir, adminToken = '', webDir = WEB, now 
       await serial(sessionId, async () => {
         await mkdir(join(dataDir, sessionId), { mode: 0o700 });
         await save({ sessionId, publishHash: hash(publishToken).toString('hex'), viewHash: hash(viewToken).toString('hex'), runId: null, nextSequence: 0, globalNext: 0, discontinuities: 0, segments: [], ended: false, lastUploadAt: null, lastActivity: now() });
-        const directory = await open(dataDir, 'r');
-        try { await directory.sync(); } finally { await directory.close(); }
+        await syncDirectory(dataDir);
       });
       return json({ sessionId, publishToken, viewToken }, 201);
     }
     if (url.pathname.startsWith('/api/')) {
       const match = ROUTE.exec(url.pathname);
       if (!match) throw new HttpError(404, 'Not found');
-      return serial(match[1], () => session(req, url, match[1], match[2]));
+      const [, id, path] = match;
+      const snapshot = req.method === 'GET' && receiving.get(id);
+      if (snapshot) return serial(`read:${id}`, () => session(req, url, id, path, snapshot));
+      return serial(id, () => session(req, url, id, path));
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
     const path = url.pathname === '/' ? '/index.html' : url.pathname;
@@ -209,7 +224,8 @@ export async function createRelay({ dataDir, adminToken = '', webDir = WEB, now 
     let file;
     try {
       const actual = await realpath(join(webDir, path));
-      if (!actual.startsWith(await realpath(webDir) + '/')) throw new HttpError(404, 'Not found');
+      const root = await realpath(webDir);
+      if (!actual.startsWith(root + '/') && !actual.startsWith(root + '\\')) throw new HttpError(404, 'Not found');
       file = await open(actual, 'r');
     } catch (error) { if (error.code === 'ENOENT') throw new HttpError(404, 'Not found'); throw error; }
     const size = (await file.stat()).size;
@@ -231,7 +247,7 @@ export async function createRelay({ dataDir, adminToken = '', webDir = WEB, now 
       res.writeHead(result.status, { ...result.headers, Connection: 'close' }); res.end(result.body);
     }
   });
-  server.requestTimeout = 30_000; server.headersTimeout = 20_000;
+  server.requestTimeout = 60_000; server.headersTimeout = 20_000;
   await cleanup();
   const timer = setInterval(() => { void cleanup().catch(() => console.error(JSON.stringify({ event: 'relay_cleanup_failed' }))); }, cleanupIntervalMs);
   timer.unref();

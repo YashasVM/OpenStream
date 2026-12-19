@@ -71,14 +71,16 @@ class MediaCodecVideoEncoder(
         if (codec != null || callbackThread != null) {
             stop()
         }
-        val (resolvedMime, resolvedCodecName) = chooseEncoder(width, height, fps, bitrate)
-        mimeType = resolvedMime
+        val selected = chooseEncoder(width, height, fps, bitrate)
+        mimeType = selected.mime
         Log.i(
             "shinEncoder",
-            "Using hardware encoder $resolvedCodecName for $mimeType " +
-                "${width}x${height}@${fps} (${bitrate / 1_000_000} Mbps)",
+            "Using hardware encoder ${selected.name} for $mimeType " +
+                "${width}x${height}@${fps} (${bitrate / 1_000_000} Mbps, " +
+                "${if (selected.preferVbr) "VBR" else "CBR"}, " +
+                "${if (selected.highProfileLevel != null) "High" else "Default"} profile)",
         )
-        val encoder = createConfiguredEncoder(resolvedCodecName)
+        val encoder = createConfiguredEncoder(selected)
         codec = encoder
 
         val thread = HandlerThread("shinEncoder").apply { start() }
@@ -196,13 +198,20 @@ class MediaCodecVideoEncoder(
         stopCallbackThread()
     }
 
-    private fun createConfiguredEncoder(codecName: String): MediaCodec {
+    private data class SelectedEncoder(
+        val mime: String,
+        val name: String,
+        val preferVbr: Boolean,
+        val highProfileLevel: Int?,
+    )
+
+    private fun createConfiguredEncoder(selected: SelectedEncoder): MediaCodec {
         var firstError: Throwable? = null
         for (applyOptionalTuning in listOf(true, false)) {
-            val encoder = MediaCodec.createByCodecName(codecName)
+            val encoder = MediaCodec.createByCodecName(selected.name)
             try {
                 encoder.configure(
-                    createVideoFormat(applyOptionalTuning),
+                    createVideoFormat(selected, applyOptionalTuning),
                     null,
                     null,
                     MediaCodec.CONFIGURE_FLAG_ENCODE,
@@ -211,7 +220,7 @@ class MediaCodecVideoEncoder(
                 if (!applyOptionalTuning && firstError != null) {
                     Log.w(
                         "shinEncoder",
-                        "Encoder rejected optional low-latency hints; using core profile",
+                        "Encoder rejected optional high-quality profile hints; using core profile",
                         firstError,
                     )
                 }
@@ -230,19 +239,27 @@ class MediaCodecVideoEncoder(
         error("Encoder configuration retry exhausted")
     }
 
-    private fun createVideoFormat(applyOptionalTuning: Boolean): MediaFormat {
+    private fun createVideoFormat(selected: SelectedEncoder, applyOptionalTuning: Boolean): MediaFormat {
         return MediaFormat.createVideoFormat(mimeType, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, keyframeIntervalSeconds)
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            setInteger(
+                MediaFormat.KEY_BITRATE_MODE,
+                if (selected.preferVbr) {
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                } else {
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                },
+            )
+            if (applyOptionalTuning && selected.highProfileLevel != null) {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                setInteger(MediaFormat.KEY_LEVEL, selected.highProfileLevel)
+            }
             if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setFloat(MediaFormat.KEY_OPERATING_RATE, fps.toFloat())
-            }
-            if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                setInteger(MediaFormat.KEY_LATENCY, 0)
             }
             if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
@@ -276,53 +293,8 @@ class MediaCodecVideoEncoder(
         height: Int,
         fps: Int,
         bitrate: Int,
-    ): Pair<String, String> {
-        val mime = MediaFormat.MIMETYPE_VIDEO_AVC
-        val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-        val candidates = infos.mapNotNull { candidate ->
-            if (!candidate.isEncoder ||
-                !candidate.isHardwareAccelerated ||
-                candidate.isSoftwareOnly ||
-                candidate.supportedTypes.none { it.equals(mime, true) }
-            ) {
-                return@mapNotNull null
-            }
-
-            val capabilities = runCatching {
-                candidate.getCapabilitiesForType(mime)
-            }.getOrNull() ?: return@mapNotNull null
-            if (!capabilities.colorFormats.contains(
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-                )
-            ) {
-                return@mapNotNull null
-            }
-            if (!capabilities.encoderCapabilities.isBitrateModeSupported(
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
-                )
-            ) {
-                Log.d("shinEncoder", "Skipping ${candidate.name}: CBR is unsupported")
-                return@mapNotNull null
-            }
-
-            val videoCapabilities = capabilities.videoCapabilities
-            val supportsTarget = runCatching {
-                videoCapabilities.areSizeAndRateSupported(width, height, fps.toDouble()) &&
-                    videoCapabilities.bitrateRange.contains(bitrate)
-            }.getOrDefault(false)
-            if (!supportsTarget) {
-                Log.d(
-                    "shinEncoder",
-                    "Skipping ${candidate.name}: cannot sustain ${width}x${height}@${fps} " +
-                        "at ${bitrate / 1_000_000} Mbps",
-                )
-                return@mapNotNull null
-            }
-
-            mime to candidate.name
-        }
-
-        return candidates.firstOrNull() ?: run {
+    ): SelectedEncoder {
+        return findEncoder(width, height, fps, bitrate) ?: run {
             Log.e(
                 "shinEncoder",
                 "No hardware surface encoder can satisfy ${width}x${height}@${fps} " +
@@ -336,5 +308,87 @@ class MediaCodecVideoEncoder(
 
     companion object {
         private const val CALLBACK_THREAD_JOIN_TIMEOUT_MS = 500L
+
+        fun isProfileSupported(width: Int, height: Int, fps: Int, bitrate: Int): Boolean {
+            return runCatching { findEncoder(width, height, fps, bitrate) != null }.getOrDefault(false)
+        }
+
+        private fun targetHighLevel(width: Int, height: Int, fps: Int): Int = when {
+            width >= 3840 || height >= 2160 -> MediaCodecInfo.CodecProfileLevel.AVCLevel51
+            (width >= 1920 || height >= 1080) && fps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
+            else -> MediaCodecInfo.CodecProfileLevel.AVCLevel41
+        }
+
+        private fun findEncoder(
+            width: Int,
+            height: Int,
+            fps: Int,
+            bitrate: Int,
+        ): SelectedEncoder? {
+            val mime = MediaFormat.MIMETYPE_VIDEO_AVC
+            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val desiredLevel = targetHighLevel(width, height, fps)
+            val candidates = infos.mapNotNull { candidate ->
+                if (!candidate.isEncoder ||
+                    !candidate.isHardwareAccelerated ||
+                    candidate.isSoftwareOnly ||
+                    candidate.supportedTypes.none { it.equals(mime, true) }
+                ) {
+                    return@mapNotNull null
+                }
+
+                val capabilities = runCatching {
+                    candidate.getCapabilitiesForType(mime)
+                }.getOrNull() ?: return@mapNotNull null
+                if (!capabilities.colorFormats.contains(
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                    )
+                ) {
+                    return@mapNotNull null
+                }
+                val supportsVbr = capabilities.encoderCapabilities.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                )
+                val supportsCbr = capabilities.encoderCapabilities.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                )
+                if (!supportsVbr && !supportsCbr) {
+                    Log.d("shinEncoder", "Skipping ${candidate.name}: neither VBR nor CBR is supported")
+                    return@mapNotNull null
+                }
+
+                val videoCapabilities = capabilities.videoCapabilities
+                val supportsTarget = runCatching {
+                    videoCapabilities.areSizeAndRateSupported(width, height, fps.toDouble()) &&
+                        videoCapabilities.bitrateRange.contains(bitrate)
+                }.getOrDefault(false)
+                if (!supportsTarget) {
+                    Log.d(
+                        "shinEncoder",
+                        "Skipping ${candidate.name}: cannot sustain ${width}x${height}@${fps} " +
+                            "at ${bitrate / 1_000_000} Mbps",
+                    )
+                    return@mapNotNull null
+                }
+
+                val maxHighLevel = capabilities.profileLevels
+                    .filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh }
+                    .maxOfOrNull { it.level }
+                val chosenHighLevel = maxHighLevel?.takeIf { it >= desiredLevel }?.let { desiredLevel }
+                    ?: maxHighLevel
+
+                SelectedEncoder(
+                    mime = mime,
+                    name = candidate.name,
+                    preferVbr = supportsVbr,
+                    highProfileLevel = chosenHighLevel,
+                )
+            }
+
+            return candidates.sortedWith(
+                compareByDescending<SelectedEncoder> { it.preferVbr }
+                    .thenByDescending { it.highProfileLevel != null },
+            ).firstOrNull()
+        }
     }
 }

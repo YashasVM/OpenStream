@@ -86,6 +86,14 @@ class SrtLiveTransport internal constructor(
         }
     }
 
+    override fun isCongested(): Boolean {
+        val attempt = sendableAttempt() ?: return false
+        val counters = backend.stats()
+        return synchronized(lock) {
+            if (isCurrentLocked(attempt) && connected && !failed) sampler.peekCongested(counters) else false
+        }
+    }
+
     override fun disconnect() {
         val callback = synchronized(lock) {
             ++generation
@@ -155,6 +163,7 @@ internal fun srtFailure(error: Throwable): Pair<String, LiveFailure> = when {
 internal class SrtStatsSampler(private var previousNs: Long) {
     private var previous = SrtPublisherStats()
     private var bitrate = 0L
+    private var lastCongested = false
 
     fun sample(current: SrtPublisherStats, nowNs: Long): LiveTransportStats {
         val elapsed = nowNs - previousNs
@@ -162,13 +171,28 @@ internal class SrtStatsSampler(private var previousNs: Long) {
             bitrate = ((current.sentBytes - previous.sentBytes).coerceAtLeast(0).toDouble() *
                 8_000_000_000.0 / elapsed).toLong()
         }
-        val growing = current.bufferedPackets > previous.bufferedPackets + 16 ||
-            current.bufferedMs > previous.bufferedMs + 100 ||
-            current.queuedAccessUnits > previous.queuedAccessUnits + 5
+        val growing = (current.bufferedMs >= 250 && current.bufferedMs > previous.bufferedMs + 100) ||
+            (current.queuedAccessUnits >= 10 && current.queuedAccessUnits > previous.queuedAccessUnits + 5)
         val congested = growing || current.droppedPackets > previous.droppedPackets
+        lastCongested = congested
         previous = current
         previousNs = nowNs
         // Native drops count TS packets, not video frames; do not misreport them as frames.
         return LiveTransportStats(sentBitrate = bitrate, queuedFrames = current.queuedAccessUnits, congested = congested)
+    }
+
+    /**
+     * Non-consuming congestion peek for 16ms cache drains.
+     * Avoids comparing instantaneous in-flight SRT packets against a stale 1s baseline
+     * (which throttles healthy 100ms-RTT links); relies on the last 1s verdict, genuine
+     * local send-queue buildup, or fresh native packet drops.
+     */
+    fun peekCongested(current: SrtPublisherStats): Boolean =
+        lastCongested ||
+            current.queuedAccessUnits >= SRT_HIGH_QUEUED_UNITS ||
+            current.droppedPackets > previous.droppedPackets
+
+    private companion object {
+        const val SRT_HIGH_QUEUED_UNITS = 24
     }
 }

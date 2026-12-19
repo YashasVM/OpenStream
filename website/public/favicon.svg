@@ -1,7 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="14" fill="#0b0b0c"/>
-  <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" stroke="#f2f1ec" stroke-opacity="0.16" stroke-width="2"/>
-  <path d="M16 24V18C16 16.9 16.9 16 18 16H24M40 16H46C47.1 16 48 16.9 48 18V24M48 40V46C48 47.1 47.1 48 46 48H40M24 48H18C16.9 48 16 47.1 16 46V40" stroke="#f2f1ec" stroke-opacity="0.72" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="23" y="23" width="18" height="18" rx="4" fill="#ef5a00" fill-opacity="0.24"/>
-  <rect x="26" y="26" width="12" height="12" rx="2.5" fill="#ef5a00"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-60 -60 120 120">
+  <rect x="-60" y="-60" width="120" height="120" rx="26" fill="#0b0b0c"/>
+  <path fill="#f2f1ec" transform="rotate(0)" d="M 2 -50 A 50 50 0 0 1 42.25 -26.75 L 14.65 -20.4 L -10.5 -22.5 Z"/>
+  <path fill="#ef5a00" transform="rotate(60)" d="M 2 -50 A 50 50 0 0 1 42.25 -26.75 L 14.65 -20.4 L -10.5 -22.5 Z"/>
+  <path fill="#f2f1ec" transform="rotate(120)" d="M 2 -50 A 50 50 0 0 1 42.25 -26.75 L 14.65 -20.4 L -10.5 -22.5 Z"/>
+  <path fill="#f2f1ec" transform="rotate(180)" d="M 2 -50 A 50 50 0 0 1 42.25 -26.75 L 14.65 -20.4 L -10.5 -22.5 Z"/>
+  <path fill="#f2f1ec" transform="rotate(240)" d="M 2 -50 A 50 50 0 0 1 42.25 -26.75 L 14.65 -20.4 L -10.5 -22.5 Z"/>
+  <path fill="#f2f1ec" transform="rotate(300)" d="M 2 -50 A 50 50 0 0 1 42.25 -26.75 L 14.65 -20.4 L -10.5 -22.5 Z"/>
+  <path fill="#ef5a00" d="M -8 -13 Q -8 -16 -5 -14 L 15 -2 Q 18 0 15 2 L -5 14 Q -8 16 -8 13 Z"/>
 </svg>

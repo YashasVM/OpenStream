@@ -39,12 +39,12 @@ internal class DiskQueue(private val root: File) {
             Chunk(dir.name.toLong(), File(dir, "media.ts"), json.getInt("duration"), json.getLong("captureTime"))
         }
     @Synchronized fun append(bytes: ByteArray, duration: Int, captureTime: Long) {
-        require(duration in 200..6000 && bytes.size <= 8 * 1024 * 1024)
+        require(duration in 200..6000 && bytes.size <= MAX_SEGMENT_BYTES)
         val run = checkNotNull(run())
         val pending = chunks().filter { it.sequence >= run.next }
         check(pending.sumOf { it.file.length() } + bytes.size <= MAX_BYTES &&
             pending.sumOf { it.duration.toLong() } + duration <= MAX_DURATION) {
-            "Disk queue full (256 MiB / 120 seconds). Capture stopped; pending video will upload."
+            "Disk queue full (1 GiB / 120 seconds). Capture stopped; pending video will upload."
         }
         val sequence = maxOf(run.next, (pending.lastOrNull()?.sequence ?: -1) + 1)
         val stage = File(root, ".segment").apply { mkdirs() }
@@ -74,10 +74,13 @@ internal class DiskQueue(private val root: File) {
     }
     @Synchronized fun pendingDescription(): String {
         val pending = chunks()
-        return "${pending.size} queued · ${pending.sumOf { it.duration } / 1000}s on disk"
+        val seconds = pending.sumOf { it.duration } / 1000
+        val megabytes = pending.sumOf { it.file.length() } / (1024.0 * 1024.0)
+        return String.format(java.util.Locale.ROOT, "%d queued · %ds (%.1f MB) on disk", pending.size, seconds, megabytes)
     }
     companion object {
-        const val MAX_BYTES = 256L * 1024 * 1024
+        const val MAX_SEGMENT_BYTES = 32 * 1024 * 1024
+        const val MAX_BYTES = 1024L * 1024 * 1024
         const val MAX_DURATION = 120_000L
         private fun syncWrite(file: File, bytes: ByteArray) {
             FileOutputStream(file).use { it.write(bytes); it.fd.sync() }

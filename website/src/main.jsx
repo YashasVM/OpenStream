@@ -89,14 +89,14 @@ function PullEmoji() {
 
 /* ───────── Brand ───────── */
 
-function Tally({ size = "md", pulse = false }) {
-  return <i className={`tally tally-${size}${pulse ? " pulse" : ""}`} aria-hidden="true" />;
+function Tally() {
+  return <i className="tally" aria-hidden="true" />;
 }
 
 function Wordmark({ version = false }) {
   return (
     <span className="wordmark">
-      <Tally pulse />
+      <img className="brand-mark" src="/favicon.svg?v=aperture" width="28" height="28" alt="" />
       <span className="wordmark-text">openstream</span>
       {version && <span className="wordmark-ver">{releaseVersion}</span>}
     </span>
@@ -220,7 +220,7 @@ function Hero({ platform }) {
 
       <div className="container hero-inner">
         <div className="hero-chip rise" style={{ "--d": "0ms" }}>
-          <Tally size="sm" />
+          <Tally />
           <span>{releaseVersion}</span>
           <span className="sep" />
           <span>mit open source</span>
@@ -281,7 +281,7 @@ function Ticker() {
   const row = ticker.map((t, i) => (
     <span key={i} className="tick">
       {t}
-      <Tally size="sm" />
+      <Tally />
     </span>
   ));
   return (
@@ -803,7 +803,7 @@ function Download({ detectedPlatform }) {
 
         <div className="dl-bar" data-reveal>
           <div className="dl-bar-info">
-            <Tally size="sm" />
+            <Tally />
             <span><strong>{releaseVersion}</strong> · MIT License · SHA-256 checksums included</span>
           </div>
           <div className="dl-bar-links">
@@ -938,7 +938,7 @@ function Footer() {
 
         <div className="footer-row">
           <span className="footer-by">
-            <Tally size="sm" /> built by{" "}
+            <Tally /> built by{" "}
             <a href={links.author} target="_blank" rel="noreferrer">yashas</a>
             <span className="ro-dim"> · surely this can be simpler</span>
           </span>

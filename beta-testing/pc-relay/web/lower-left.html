@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OpenStream · Lower Left Overlay</title>
+  <style>
+    @font-face {
+      font-family: "Geist Pixel";
+      src: url("./fonts/geist-pixel.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "Geist Variable";
+      src: url("./fonts/geist-sans.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "Geist Mono Variable";
+      src: url("./fonts/geist-mono.woff2") format("woff2");
+      font-weight: 100 900;
+      font-display: swap;
+    }
+
+    :root {
+      --bg: #0b0b0c;
+      --ink: #f2f1ec;
+      --ink-2: #dedbd4;
+      --mute: #b3aea6;
+      --accent: #ef5a00;
+      --accent-2: #ff8a3d;
+      --sans: "Geist Variable", ui-sans-serif, system-ui, -apple-system, sans-serif;
+      --mono: "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --pixel: "Geist Pixel", "Geist Mono Variable", ui-monospace, monospace;
+      --ease: cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      width: 1920px;
+      height: 1080px;
+      background: transparent;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+      font-feature-settings: "ss01", "cv11";
+    }
+
+    /* Subtle feathered black vignette anchored to bottom-left */
+    .corner-vignette {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background:
+        radial-gradient(
+          ellipse 48% 32% at 0% 100%,
+          rgba(11, 11, 12, 0.84) 0%,
+          rgba(11, 11, 12, 0.48) 44%,
+          rgba(11, 11, 12, 0.14) 72%,
+          rgba(11, 11, 12, 0) 100%
+        );
+    }
+
+    .lower-left {
+      position: absolute;
+      left: 44px;
+      bottom: 36px;
+      z-index: 2;
+      width: 720px;
+      height: 68px;
+      pointer-events: none;
+      text-shadow: 0 2px 16px rgba(0, 0, 0, 0.88);
+    }
+
+    .slide {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      gap: 6px;
+      opacity: 0;
+      transform: translateY(8px);
+      filter: blur(4px);
+      transition:
+        opacity 0.55s var(--ease),
+        transform 0.65s var(--ease),
+        filter 0.55s var(--ease);
+    }
+    .slide.active {
+      opacity: 1;
+      transform: translateY(0);
+      filter: blur(0);
+    }
+    .slide.exit {
+      opacity: 0;
+      transform: translateY(-7px);
+      filter: blur(4px);
+    }
+
+    .line-main {
+      display: inline-flex;
+      align-items: center;
+      gap: 11px;
+      font: 500 22px/1.15 var(--sans);
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+    .dot-accent {
+      color: var(--accent);
+    }
+    .wordmark {
+      font: 400 23px/1 var(--pixel);
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+    .byline {
+      font: 400 17px/1 var(--sans);
+      color: var(--mute);
+    }
+
+    .line-sub {
+      padding-left: 20px;
+      font: 500 13px/1.2 var(--mono);
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--mute);
+    }
+    .line-sub strong {
+      color: var(--accent-2);
+      font-weight: 600;
+    }
+
+    .tally {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      flex: none;
+      background: var(--accent);
+      box-shadow: 0 0 0 3px rgba(239, 90, 0, 0.28);
+      animation: tallyPulse 2.4s ease-in-out infinite;
+    }
+    @keyframes tallyPulse {
+      0%, 100% { box-shadow: 0 0 0 3px rgba(239, 90, 0, 0.28); }
+      50% { box-shadow: 0 0 0 5px rgba(239, 90, 0, 0.12), 0 0 14px rgba(239, 90, 0, 0.65); }
+    }
+  </style>
+</head>
+<body>
+  <div class="corner-vignette"></div>
+
+  <div class="lower-left">
+    <div class="slide active" id="slide-0">
+      <div class="line-main">
+        <i class="tally" aria-hidden="true"></i>
+        <span>The meet hasn&rsquo;t officially started yet<span class="dot-accent">.</span></span>
+      </div>
+      <div class="line-sub">Pre-meet hangout &middot; <strong>Starting soon</strong></div>
+    </div>
+  </div>
+</body>
+</html>

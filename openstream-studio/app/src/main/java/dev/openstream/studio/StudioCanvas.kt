@@ -19,9 +19,14 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
     private var gl: StudioGl? = null
     private var cameras: StudioCameras? = null
     private var policy = ThermalPolicy.at(PowerManager.THERMAL_STATUS_NONE)
+    private var thermalLevel = PowerManager.THERMAL_STATUS_NONE
+    private var pendingCoolDown: Runnable? = null
+    private var lastPreviewSwapNs = 0L
     private var previewing = false
+    private var previewMuted = false
     private var encoding = false
     private var streamFps = 30
+    private var streamHeight = STUDIO_HEIGHT
     private var mirror = false
     private var rotation = Surface.ROTATION_90
     private var scene = Scene.Main
@@ -42,6 +47,11 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
         private set
     @Volatile var zoomRange: ClosedFloatingPointRange<Float> = 1f..4f
         private set
+    @Volatile var supportsNative1080p60: Boolean = false
+        private set
+
+    fun drainCapturedFrames(): Int = cameras?.drainCapturedFrames() ?: 0
+    fun activeCaptureSize(): FrameSize? = cameras?.activeCaptureSize
 
     private data class Animation(
         val from: List<Source>,
@@ -69,6 +79,7 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
         }.also { cam ->
             backLenses = cam.backLenses
             zoomRange = cam.zoomRangeFor(SourceId.Back)
+            supportsNative1080p60 = cam.supportsNative1080p60()
         }
     }
 
@@ -94,12 +105,21 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
 
     fun mirror(value: Boolean) { handler.post { mirror = value; gl?.mirror(value) } }
 
-    fun encoder(surface: Surface?, fps: Int = 30) {
+    /** Pauses GPU preview blits while keeping the stream encoder running at full quality (Cool/Pocket Mode). */
+    fun setPreviewMuted(muted: Boolean) {
+        handler.post {
+            previewMuted = muted
+            lastPreviewSwapNs = 0L
+        }
+    }
+
+    fun encoder(surface: Surface?, fps: Int = 30, height: Int = STUDIO_HEIGHT) {
         // Attach/detach before the session thread starts using or releases the codec surface.
         val task = FutureTask {
             if (surface == null) gl?.encode(null) else ensureGl().encode(surface)
             encoding = surface != null
             streamFps = fps
+            streamHeight = if (surface != null) height else STUDIO_HEIGHT
             updateSources()
             schedule()
         }
@@ -114,11 +134,28 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
 
     fun thermal(status: Int) {
         handler.post {
-            policy = ThermalPolicy.at(status)
-            if (policy.warning) report("Device is warm. Reducing camera and render load as needed.")
-            else report("")
-            updateSources()
+            pendingCoolDown?.let { handler.removeCallbacks(it) }
+            pendingCoolDown = null
+            if (status >= thermalLevel) {
+                applyThermalLevel(status)
+            } else {
+                // Recovery dwell (20s hysteresis) prevents reopening cameras on brief cooling dips.
+                val cool = Runnable {
+                    pendingCoolDown = null
+                    applyThermalLevel(status)
+                }
+                pendingCoolDown = cool
+                handler.postDelayed(cool, THERMAL_RECOVERY_DWELL_MS)
+            }
         }
+    }
+
+    private fun applyThermalLevel(status: Int) {
+        thermalLevel = status
+        policy = ThermalPolicy.at(status)
+        if (policy.warning) report("Device is warm. Throttling preview and reducing thermal load.")
+        else report("")
+        updateSources()
     }
 
     fun chat(renderer: ChatOverlayRenderer?) {
@@ -215,8 +252,13 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
             .ifEmpty { starterScene(Scene.Pause) }
         effective = sources
         editable = withChat(sources)
-        camera.use(if (previewing || encoding) sources else emptyList(), policy,
-            policy.frameRate(streamFps), concurrentPrimaryLimit)
+        camera.use(
+            if (previewing || encoding) sources else emptyList(),
+            policy,
+            policy.frameRate(streamFps),
+            concurrentPrimaryLimit,
+            requestedHeight = if (encoding) streamHeight else STUDIO_HEIGHT,
+        )
         if (scene.dual && !camera.supportsDual) report("Concurrent front and back cameras are unavailable on this device.")
     }
 
@@ -235,28 +277,49 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
         return sources + Source(SourceId.Chat, chatPlacement ?: slot.rect)
     }
 
+    private fun shouldRenderPreview(nowNs: Long): Boolean {
+        if (!previewing || previewMuted) return false
+        if (!encoding) return true
+        // Proactively shed preview GPU/display load as thermal level rises, before ever
+        // touching stream FPS or resolution. Direct-to-encoder fast path activates on skipped ticks!
+        val targetPreviewFps = previewFpsForThermal(thermalLevel)
+        val minIntervalNs = 1_000_000_000L / targetPreviewFps
+        if (nowNs - lastPreviewSwapNs < minIntervalNs) return false
+        lastPreviewSwapNs = nowNs
+        return true
+    }
+
     private var scheduled = false
     private val framePacer = StudioFramePacer()
     private val frame = Runnable {
         scheduled = false
         val begin = System.nanoTime()
         val timestamp = framePacer.frameAt(begin, policy.frameRate(streamFps))
+        val renderPreview = shouldRenderPreview(begin)
         safely {
             val engine = gl ?: return@safely
-            chatSlot = chat?.frame()?.takeUnless { it.bitmap.isRecycled }
-            engine.updateChat(chatSlot)
-            editable = withChat(effective)
+            val nextChat = chat?.frame()?.takeUnless { it.bitmap.isRecycled }
+            val chatChanged = engine.updateChat(nextChat)
+            if (chatChanged || (nextChat == null) != (chatSlot == null)) {
+                chatSlot = nextChat
+                editable = withChat(effective)
+            }
             val current = animation
+            // Idle framing thermal optimization: skip redundant GPU draws when only previewing
+            // and no new camera/stinger/chat/transition frame has arrived.
+            if (!encoding && current == null && !chatChanged && !engine.hasDirtyInput()) {
+                return@safely
+            }
             if (current == null) {
-                engine.draw(emptyList(), editable, Effect.Cut, 1f, null, timestamp, cleanCamera())
+                engine.draw(emptyList(), editable, Effect.Cut, 1f, null, timestamp, cleanCamera(), renderPreview = renderPreview)
             } else {
-                drawTransition(engine, current, begin, timestamp)
+                drawTransition(engine, current, begin, timestamp, renderPreview)
             }
         }
         schedule(framePacer.delayMillis(System.nanoTime()))
     }
 
-    private fun drawTransition(engine: StudioGl, current: Animation, now: Long, timestamp: Long) {
+    private fun drawTransition(engine: StudioGl, current: Animation, now: Long, timestamp: Long, renderPreview: Boolean) {
         val stinger = current.stinger
         if (stinger != null) {
             val phase = if (current.start == 0L) {
@@ -269,14 +332,14 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
             }
             val layers = if (phase == StingerPhase.BeforeCut) withChat(current.from) else editable
             engine.draw(emptyList(), layers, Effect.Cut, 1f,
-                stinger.matte.takeIf { phase != StingerPhase.Complete && current.start != 0L }, timestamp, cleanCamera(), current.start)
+                stinger.matte.takeIf { phase != StingerPhase.Complete && current.start != 0L }, timestamp, cleanCamera(), current.start, renderPreview = renderPreview)
         } else {
             val progress = ((now - current.start) / 520_000_000f).coerceIn(0f, 1f)
             if (progress >= 1f) animation = null
             if (current.effect == Effect.Move) {
                 current.moved = smoothMove(current.from, effective, progress)
-                engine.draw(emptyList(), withChat(current.moved), Effect.Cut, 1f, null, timestamp, cleanCamera())
-            } else engine.draw(withChat(current.from), editable, current.effect, easeOut(progress), null, timestamp, cleanCamera())
+                engine.draw(emptyList(), withChat(current.moved), Effect.Cut, 1f, null, timestamp, cleanCamera(), renderPreview = renderPreview)
+            } else engine.draw(withChat(current.from), editable, current.effect, easeOut(progress), null, timestamp, cleanCamera(), renderPreview = renderPreview)
         }
     }
 
@@ -296,12 +359,24 @@ internal class StudioCanvas(context: Context, private val report: (String) -> Un
 
     fun close() {
         handler.post {
+            pendingCoolDown?.let { handler.removeCallbacks(it) }
+            pendingCoolDown = null
             handler.removeCallbacks(frame)
             decoder.close()
             val finish: () -> Unit = {
                 try { gl?.close() } finally { thread.quitSafely() }
             }
             cameras?.close(finish) ?: finish()
+        }
+    }
+
+    companion object {
+        private const val THERMAL_RECOVERY_DWELL_MS = 20_000L
+
+        internal fun previewFpsForThermal(thermalStatus: Int): Int = when {
+            thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE -> 10
+            thermalStatus >= PowerManager.THERMAL_STATUS_LIGHT -> 15
+            else -> 24
         }
     }
 }

@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OpenStream IRL Dock</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 12px;
+      background: #14171f;
+      color: #eef2f6;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+    }
+    .wrap { display: flex; flex-direction: column; gap: 10px; }
+    .head { display: flex; align-items: center; justify-content: space-between; }
+    .title { font-weight: 700; font-size: 14px; letter-spacing: -0.02em; }
+    .title span { color: #38bdf8; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-family: ui-monospace, monospace; font-size: 11px; font-weight: 600;
+      padding: 3px 8px; border-radius: 999px;
+      background: #1d2330; border: 1px solid #2b3548; color: #94a3b8;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #64748b; }
+    .dot.live { background: #22c55e; box-shadow: 0 0 8px #22c55e99; }
+    .qr-box {
+      background: #0d1016; border: 1px solid #232b3a; border-radius: 10px;
+      padding: 12px; display: flex; flex-direction: column; align-items: center; gap: 8px;
+    }
+    #qr { width: 164px; height: 164px; background: #fff; border-radius: 8px; padding: 4px; }
+    .url {
+      font-family: ui-monospace, monospace; font-size: 11.5px; color: #38bdf8;
+      word-break: break-all; text-align: center;
+    }
+    .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    button {
+      background: #38bdf8; color: #081018; border: 0; border-radius: 8px;
+      padding: 9px 10px; font-size: 12.5px; font-weight: 700; cursor: pointer;
+    }
+    button.sec { background: #1f2633; color: #e2e8f0; border: 1px solid #2e384b; }
+    button:hover { filter: brightness(1.08); }
+    .hint { color: #8b97ab; font-size: 11.5px; text-align: center; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <div class="title">OpenStream <span>IRL</span></div>
+      <span class="pill"><span class="dot" id="dot"></span><span id="status">Waiting…</span></span>
+    </div>
+
+    <div class="qr-box">
+      <img id="qr" alt="Scan QR in OpenStream Beta" />
+      <div class="url" id="url">Loading…</div>
+      <div class="hint">Tap <strong>Scan QR</strong> in OpenStream Beta → Home PC Relay</div>
+    </div>
+
+    <div class="btns">
+      <button id="copy" type="button">Copy URL</button>
+      <button id="regen" type="button" class="sec">New QR</button>
+    </div>
+    <button id="jump-live" type="button" style="width:100%;background:#ef5a00;color:#fff">⚡ Clear Cache (→20s backup)</button>
+
+    <div class="hint" id="meta">OBS Scene: <strong>IRL Camera</strong> (auto-connected)</div>
+  </div>
+  <script>
+    const qr = document.getElementById('qr');
+    const urlEl = document.getElementById('url');
+    const dot = document.getElementById('dot');
+    const statusEl = document.getElementById('status');
+    const metaEl = document.getElementById('meta');
+    let currentUrl = '';
+
+    async function loadState() {
+      try {
+        const res = await fetch('/api/dock/state', { cache: 'no-store' });
+        if (!res.ok) throw new Error();
+        const s = await res.json();
+        if (s.phoneUrl && s.phoneUrl !== currentUrl) {
+          currentUrl = s.phoneUrl;
+          urlEl.textContent = s.phoneUrl;
+          qr.src = `/api/qr/${s.shortCode}?t=${Date.now()}`;
+        }
+        if (s.ageSeconds !== null && s.ageSeconds < 15) {
+          dot.classList.add('live');
+          const delayText = s.player ? ` · ${s.player.actualDelaySec}s delay` : '';
+          statusEl.textContent = `LIVE${delayText}`;
+          metaEl.innerHTML = `Receiving crisp segments (${s.ageSeconds}s ago)`;
+        } else if (s.segmentCount > 0) {
+          dot.classList.remove('live');
+          statusEl.textContent = `Paused · ${s.segmentCount} chunks`;
+        } else {
+          dot.classList.remove('live');
+          statusEl.textContent = 'Waiting for phone';
+        }
+      } catch {
+        dot.classList.remove('live');
+        statusEl.textContent = 'Relay offline';
+      }
+    }
+
+    document.getElementById('copy').onclick = async () => {
+      if (!currentUrl) return;
+      try { await navigator.clipboard.writeText(currentUrl); } catch {}
+      const b = document.getElementById('copy');
+      b.textContent = 'Copied!';
+      setTimeout(() => b.textContent = 'Copy URL', 1200);
+    };
+
+    document.getElementById('regen').onclick = async () => {
+      const b = document.getElementById('regen');
+      b.disabled = true;
+      b.textContent = 'Creating…';
+      try {
+        await fetch('/api/dock/new', { method: 'POST' });
+        await loadState();
+      } finally {
+        b.disabled = false;
+        b.textContent = 'New QR';
+      }
+    };
+
+    document.getElementById('jump-live').onclick = async () => {
+      const b = document.getElementById('jump-live');
+      b.disabled = true;
+      b.textContent = 'Jumping to Live…';
+      try {
+        await fetch('/api/dock/jump-live', { method: 'POST' });
+        b.textContent = 'Jumped to Live!';
+      } finally {
+        setTimeout(() => {
+          b.disabled = false;
+          b.textContent = '⚡ Clear Cache (→20s backup)';
+        }, 1200);
+      }
+    };
+
+    loadState();
+    setInterval(loadState, 2500);
+  </script>
+</body>
+</html>

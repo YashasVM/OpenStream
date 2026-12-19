@@ -21,8 +21,8 @@
       <label for="pairing">Private camera pairing link</label><input id="pairing" type="password" readonly autocomplete="off"><div class="actions"><button id="copy-pairing" type="button">Copy pairing link</button><a id="open-phone" class="button secondary">Open Android app</a></div>
       <p class="note">This link lets a phone publish to your camera connection. Keep it private.</p>
       <hr><p class="step">03 / IN OBS</p><h2>Add your camera to a scene</h2><p>Add a Browser Source in OBS. Paste this receiver URL, set the canvas to 1920 × 1080, and enable <strong>Control audio via OBS</strong>.</p>
-      <label for="delay">Recovery delay <output id="delay-value">10 seconds</output></label><input id="delay" type="range" min="6" max="30" step="1" value="10">
-      <p class="note">More delay gives uploads time to catch up after a handoff. It also delays the picture and sound in OBS.</p>
+      <label for="delay">Recording cache <output id="delay-value">10 seconds</output></label><input id="delay" type="range" min="5" max="20" step="1" value="10">
+      <p class="note">5–20 seconds of recording cache lets your phone upload full-quality 1080p/4K chunks without dropping bitrate on network dips.</p>
       <label for="receiver">Private OBS receiver URL</label><input id="receiver" type="password" readonly autocomplete="off"><div class="actions"><button id="copy-receiver" type="button">Copy OBS URL</button><a id="preview" class="button secondary" target="_blank" rel="noreferrer">Preview feed</a></div>
       <p id="feed-status" role="status">Waiting for your phone.</p>
     </section>

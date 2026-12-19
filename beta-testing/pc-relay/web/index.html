@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>OpenStream IRL · Personal Relay</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">OpenStream<span>IRL</span></div>
+      <span class="pill" id="live-pill">PRIVATE RELAY</span>
+    </header>
+
+    <section class="card" id="auth-card">
+      <form id="create-form">
+        <label for="admin-token">ACCESS KEY</label>
+        <div class="row">
+          <input id="admin-token" type="password" autocomplete="off" required placeholder="Paste key from access-key.txt">
+          <button id="create" type="submit">Create Link</button>
+        </div>
+      </form>
+      <p id="message" class="muted" role="status" aria-live="polite">Personal relay · links stay private to your device.</p>
+    </section>
+
+    <section class="card" id="connection" hidden>
+      <div class="qr-row">
+        <img id="qr-img" alt="Scan with phone camera to pair OpenStream Beta" width="148" height="148">
+        <div class="qr-info">
+          <label for="pairing">SCAN QR OR PASTE IN OPENSTREAM BETA</label>
+          <div class="row">
+            <input id="pairing" type="text" readonly autocomplete="off" class="mono">
+            <button id="copy-pairing" type="button">Copy</button>
+          </div>
+          <p class="muted" style="margin-top:8px">Point your phone camera at this QR to auto-pair OpenStream Beta.</p>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="field">
+        <div class="label-row">
+          <label for="receiver">OBS BROWSER SOURCE URL</label>
+          <span class="delay-tag">Buffer: <strong id="delay-value">45s</strong></span>
+        </div>
+        <div class="row">
+          <input id="receiver" type="text" readonly autocomplete="off" class="mono">
+          <button id="copy-receiver" type="button" class="secondary">Copy</button>
+          <a id="preview" class="btn secondary" target="_blank" rel="noreferrer">Open</a>
+        </div>
+        <input id="delay" type="range" min="5" max="60" step="5" value="45">
+      </div>
+
+      <div class="status-bar">
+        <span class="dot" id="status-dot"></span>
+        <span id="feed-status" role="status">Waiting for phone…</span>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="/pair.js"></script>
+</body>
+</html>

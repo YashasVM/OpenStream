@@ -50,8 +50,9 @@ class Camera2Controller(
     context: Context,
     private val previewSurfaceProvider: () -> Surface,
     private val lensProvider: () -> CameraLens = { CameraLens.Back },
-    private val targetFps: Int = 30,
+    targetFps: Int = 30,
 ) {
+    private var desiredTargetFps: Int = targetFps
     private data class CamInfo(
         val id: String,
         val chars: CameraCharacteristics,
@@ -375,9 +376,11 @@ class Camera2Controller(
         }
     }
 
-    fun startStreaming(encodedSurface: Surface) {
+    fun startStreaming(encodedSurface: Surface, fps: Int = desiredTargetFps) {
         synchronized(lifecycleLock) {
+            desiredTargetFps = fps
             streamingSurface = encodedSurface
+            activeCameraId?.let { loadZoomCapabilities(it) }
             if (camera == null) {
                 startPreview()
             } else {
@@ -532,21 +535,22 @@ class Camera2Controller(
         val availableFpsRanges = chars
             .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             .orEmpty()
+        val target = desiredTargetFps
         captureFpsRange = availableFpsRanges
-            .filter { range -> targetFps in range.lower..range.upper }
+            .filter { range -> target in range.lower..range.upper }
             .minWithOrNull(
                 compareBy<Range<Int>>(
-                    { if (it.lower == targetFps && it.upper == targetFps) 0 else 1 },
+                    { if (it.lower == target && it.upper == target) 0 else 1 },
                     { it.upper - it.lower },
                     { -it.lower },
                 ),
             )
             ?: availableFpsRanges
-                .filter { range -> range.upper <= targetFps }
+                .filter { range -> range.upper <= target }
                 .maxWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
         captureFpsRange?.let { range ->
-            Log.i(TAG, "Camera $cameraId using AE FPS range ${range.lower}-${range.upper} for ${targetFps}fps target")
-        } ?: Log.w(TAG, "Camera $cameraId exposes no AE FPS range suitable for ${targetFps}fps target")
+            Log.i(TAG, "Camera $cameraId using AE FPS range ${range.lower}-${range.upper} for ${target}fps target")
+        } ?: Log.w(TAG, "Camera $cameraId exposes no AE FPS range suitable for ${target}fps target")
         sensorRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

@@ -41,6 +41,14 @@ class MediaClock {
       return obs_now_ns;
     }
 
+    // Detect resets before applying the old origin. A rewind larger than
+    // host uptime would otherwise underflow and discard subsequent frames.
+    const auto last = last_source_ns_[stream_index];
+    if (last && *last - source_ns > kMaxJumpNs) {
+      if (discontinuity_out) *discontinuity_out = true;
+      return reanchor(source_ns, obs_now_ns, stream);
+    }
+
     const int64_t delta = source_ns - *source_origin_ns_;
     std::optional<uint64_t> mapped;
     if (delta < 0) {
@@ -56,47 +64,20 @@ class MediaClock {
       mapped = obs_origin_ns_ + offset;
     }
 
-    // Discontinuity detector: compare the mapped timestamp against the OBS
-    // arrival clock. A large divergence means the phone clock restarted,
-    // the encoder re-based timestamps, or a multi-second gap occurred.
-    // Stale (mapped far behind now) is left to the caller's backlog drop;
-    // only re-anchor when the jump would otherwise freeze or teleport the
-    // timeline by more than kMaxJumpNs.
+    // Leave stale frames to the caller's backlog policy. Only timestamps
+    // far ahead of the arrival clock require a new origin here.
     const uint64_t mapped_ns = *mapped;
-    // Re-anchor on large forward jumps (mapped far ahead of arrival) and on
-    // large source-clock rewinds (delta < 0 with magnitude > threshold).
-    // Backward mapped-behind-now is the normal stale/backlog case and is not
-    // re-anchored here so the caller's stale-frame drop still surfaces it.
-    bool source_rewound = false;
     const bool mapped_ahead = mapped_ns > obs_now_ns &&
                               mapped_ns - obs_now_ns >
                                   static_cast<uint64_t>(kMaxJumpNs);
-    bool source_gap = false;
-    if (last_source_ns_[stream_index].has_value()) {
-      const int64_t last = *last_source_ns_[stream_index];
-      source_gap = source_ns > last &&
-                   static_cast<uint64_t>(source_ns) -
-                           static_cast<uint64_t>(last) >
-                       static_cast<uint64_t>(kMaxJumpNs);
-      source_rewound = source_ns < last &&
-                       static_cast<uint64_t>(last) -
-                               static_cast<uint64_t>(source_ns) >
-                           static_cast<uint64_t>(kMaxJumpNs);
+    if (mapped_ahead) {
+      if (discontinuity_out) *discontinuity_out = true;
+      return reanchor(source_ns, obs_now_ns, stream);
     }
-    if (source_rewound || mapped_ahead || source_gap) {
+    // Preserve the source-derived timing of real forward gaps.
+    if (last && source_ns - *last > kMaxJumpNs) {
       ++gap_count_;
       if (discontinuity_out) *discontinuity_out = true;
-
-      // A rewind or timestamp that would land far in the future indicates an
-      // epoch reset. A real-time forward gap is already correctly represented
-      // by the source timestamp, so surface it without replacing the epoch.
-      if (source_rewound || mapped_ahead) {
-        source_origin_ns_ = source_ns;
-        obs_origin_ns_ = obs_now_ns;
-        last_source_ns_.fill(std::nullopt);
-        last_source_ns_[stream_index] = source_ns;
-        return obs_now_ns;
-      }
     }
 
     last_source_ns_[stream_index] = source_ns;

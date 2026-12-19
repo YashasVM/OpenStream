@@ -9,13 +9,21 @@ import dev.openstream.studio.encoder.EncodedAccessUnit
  * are built independently against these types; change them only deliberately.
  */
 
-data class LiveVideoParams(val width: Int, val height: Int, val fps: Int, val bitrate: Int, val keyframeIntervalSeconds: Int = 2)
+data class LiveVideoParams(
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val bitrate: Int,
+    val keyframeIntervalSeconds: Int = 2,
+    val highQualityMode: Boolean = false,
+    val preferVbr: Boolean = false,
+)
 
 /** [enabled] is false when the stream is video-only (e.g. microphone permission denied). */
 data class LiveAudioParams(
     val sampleRate: Int = 48_000,
     val channelCount: Int = 2,
-    val bitrate: Int = 128_000,
+    val bitrate: Int = 192_000,
     val enabled: Boolean = true,
 )
 
@@ -46,8 +54,15 @@ interface LiveTransportListener {
 interface LiveTransport {
     fun connect(publishUrl: String, video: LiveVideoParams, audio: LiveAudioParams, listener: LiveTransportListener)
     fun sendVideo(accessUnit: EncodedAccessUnit)
+    /** Sends video and returns false if the sender is not yet ready and discarded it. */
+    fun trySendVideo(accessUnit: EncodedAccessUnit): Boolean {
+        sendVideo(accessUnit)
+        return true
+    }
     fun sendAudio(accessUnit: EncodedAccessUnit)
     fun stats(): LiveTransportStats
+    /** Non-consuming congestion check for high-frequency cache drain loops. */
+    fun isCongested(): Boolean = stats().congested
     fun disconnect()
 }
 
@@ -76,6 +91,13 @@ data class LiveHud(
     val thermalWarning: Boolean = false,
     val muted: Boolean = false,
     val lens: CameraLens? = null,
+    val cacheTargetSeconds: Int = 0,
+    val cacheBufferedMs: Long = 0,
+    val cacheBufferedBytes: Long = 0,
+    val cacheDroppedGops: Long = 0,
+    val cachePrimed: Boolean = true,
+    val cameraFps: Int = 0,
+    val cameraHeight: Int = 0,
 )
 
 internal enum class SenderHealth(val label: String) {
@@ -87,6 +109,22 @@ internal fun LiveHud.senderHealth(): SenderHealth = when {
     droppedThisSample > 0 || fps < targetFps * 0.85 || sentBitrate == 0L -> SenderHealth.LAGGING
     congested || currentBitrate < targetBitrate -> SenderHealth.CONGESTED
     else -> SenderHealth.OK
+}
+
+internal enum class StreamLook(val label: String) {
+    BUFFERING("Buffering"),
+    GOOD("Looking Good"),
+    DEGRADING("Degrading"),
+    BAD("Looking Bad"),
+}
+
+internal fun LiveHud.streamLook(): StreamLook = when {
+    status !is LiveStatus.Live || !statsSampled || !cachePrimed -> StreamLook.BUFFERING
+    droppedThisSample > 0 || fps < targetFps * 0.80 || sentBitrate == 0L ||
+        (cameraFps > 0 && cameraFps < targetFps * 0.75) ||
+        currentBitrate <= targetBitrate * 60L / 100 -> StreamLook.BAD
+    congested || currentBitrate < targetBitrate || thermalWarning -> StreamLook.DEGRADING
+    else -> StreamLook.GOOD
 }
 
 /** Local-binder API exposed by IrlStreamService to IrlActivity. */

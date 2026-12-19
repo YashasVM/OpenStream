@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/watch.js', import.meta.url), 'utf8');
 
-function receiver() {
+function receiver(delayParam = '10') {
   const intervals = [];
   const timeouts = [];
   const elements = new Map();
@@ -27,7 +27,7 @@ function receiver() {
     loads = [];
     starts = 0;
     handlers = new Map();
-    constructor() { Player.instance = this; }
+    constructor(config) { this.config = config; Player.instance = this; }
     on(event, handler) { this.handlers.set(event, handler); }
     attachMedia() {}
     loadSource(url) { this.loads.push(url); }
@@ -37,7 +37,7 @@ function receiver() {
   vm.runInNewContext(source, {
     document: { querySelector: selector => elements.get(selector) },
     window: { addEventListener() {} },
-    location: { origin: 'https://relay.example', hash: `#session=123e4567-e89b-42d3-a456-426614174000&token=${'a'.repeat(64)}&delay=10` },
+    location: { origin: 'https://relay.example', hash: `#session=123e4567-e89b-42d3-a456-426614174000&token=${'a'.repeat(64)}&delay=${delayParam}` },
     URL, URLSearchParams, Hls: Player,
     setInterval: callback => { intervals.push(callback); return intervals.length; },
     setTimeout: callback => { timeouts.push(callback); return timeouts.length; },
@@ -77,4 +77,12 @@ test('playback waits for the requested recovery buffer', async () => {
   await new Promise(setImmediate);
   assert.equal(app.played(), 1);
   assert.equal(app.elements.get('#overlay').hidden, true);
+});
+
+test('recording cache delay clamps to 5-20 seconds with 256 MiB high-bitrate buffer', () => {
+  const low = receiver('2');
+  assert.equal(low.player.config.liveSyncDuration, 5);
+  assert.equal(low.player.config.maxBufferSize, 256 * 1024 * 1024);
+  const high = receiver('45');
+  assert.equal(high.player.config.liveSyncDuration, 20);
 });

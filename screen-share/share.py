@@ -15,10 +15,16 @@ def command(app=None, serial=None):
     return args
 
 
+def nonblank(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError('expected a non-empty value')
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--app', help='Android package to open on a separate display')
-    parser.add_argument('--serial', help='Device serial when multiple phones are connected')
+    parser.add_argument('--app', type=nonblank, help='Android package to open on a separate display')
+    parser.add_argument('--serial', type=nonblank, help='Device serial when multiple phones are connected')
     args = parser.parse_args()
     if not shutil.which('scrcpy'):
         parser.exit(1, 'Install scrcpy 3+ from https://github.com/Genymobile/scrcpy then retry.\n')

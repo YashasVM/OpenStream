@@ -51,4 +51,16 @@ class QueueTest {
             assertEquals(0L, queue.head()!!.sequence)
         } finally { dir.deleteRecursively() }
     }
+    @Test fun queueAcceptsHighBitrateSegmentsUpTo32MiB() {
+        val dir = Files.createTempDirectory("irl-high-bitrate").toFile()
+        try {
+            val queue = DiskQueue(dir)
+            queue.begin(pairing, runId)
+            val nineMiB = ByteArray(9 * 1024 * 1024).also { it[0] = 0x47 }
+            queue.append(nineMiB, 2000, 1000L)
+            assertEquals(1, queue.chunks().size)
+            assertEquals(nineMiB.size.toLong(), queue.head()!!.file.length())
+            assertTrue(queue.pendingDescription().contains("9.0 MB"))
+        } finally { dir.deleteRecursively() }
+    }
 }

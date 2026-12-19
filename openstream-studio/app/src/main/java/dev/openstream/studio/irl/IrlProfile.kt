@@ -15,13 +15,18 @@ enum class LivePlatform(val label: String, val server: String, val ceilingKbps: 
 }
 
 enum class LiveQuality(val label: String, val width: Int, val height: Int, val fps: Int, val kbps: Int) {
-    P480("480p30", 854, 480, 30, 1800),
-    P720("720p30", 1280, 720, 30, 3500),
-    P720_60("720p60", 1280, 720, 60, 5500),
-    P1080("1080p30", 1920, 1080, 30, 6500);
+    P480("480p30", 854, 480, 30, 2_500),
+    P720("720p30", 1280, 720, 30, 5_000),
+    P720_60("720p60", 1280, 720, 60, 7_500),
+    P1080("1080p30 (High)", 1920, 1080, 30, 10_000),
+    P1080_60("1080p60 (Best)", 1920, 1080, 60, 14_000);
 
     fun bitrate(platform: LivePlatform): Int {
-        val targetKbps = if (this == P1080 && platform == LivePlatform.YOUTUBE) 8_000 else kbps
+        val targetKbps = when {
+            this == P1080_60 && platform == LivePlatform.YOUTUBE -> 18_000
+            this == P1080 && platform == LivePlatform.YOUTUBE -> 12_000
+            else -> kbps
+        }
         return minOf(targetKbps, platform.ceilingKbps) * 1000
     }
 }
@@ -31,13 +36,24 @@ data class LiveSettings(
     val server: String = LivePlatform.TWITCH.server,
     val key: String = "",
     val quality: LiveQuality = LiveQuality.P1080,
+    val cacheSeconds: Int = DEFAULT_CACHE_SECONDS,
+    val preferVbr: Boolean = false,
 ) {
+    val normalizedCacheSeconds: Int
+        get() = if (cacheSeconds <= 0) 0 else cacheSeconds.coerceIn(MIN_CACHE_SECONDS, MAX_CACHE_SECONDS)
+
     fun publishUrl(): String = if (platform == LivePlatform.CUSTOM_SRT) {
         require(key.isBlank()) { "Put SRT credentials in the server URL; leave stream key empty." }
         PublishUrl.srt(server).url
     } else {
         require(platform == LivePlatform.CUSTOM_RTMP || key.isNotBlank()) { "Enter your stream key." }
         PublishUrl.rtmp(server, key)
+    }
+
+    companion object {
+        const val MIN_CACHE_SECONDS = 5
+        const val MAX_CACHE_SECONDS = 20
+        const val DEFAULT_CACHE_SECONDS = 10
     }
 }
 

@@ -67,10 +67,12 @@ internal class StudioGl(handler: Handler) {
     private val anchor: EGLSurface
     private var preview = EGL_NO_SURFACE
     private var encoder = EGL_NO_SURFACE
+    private var currentSurface = EGL_NO_SURFACE
     private var mirror = false
     private var rotation = Surface.ROTATION_90
     private val dimensions = IntArray(2)
     private val program: Int
+    private val fastProgram: Int
     private val outputs = IntArray(2)
     private val framebuffer: Int
     private val names = IntArray(5)
@@ -78,6 +80,7 @@ internal class StudioGl(handler: Handler) {
     val front: ExternalInput
     val stinger: ExternalInput
     private val uniforms = mutableMapOf<String, Int>()
+    private val fastUniforms = mutableMapOf<String, Int>()
     private val drawBuffers = intArrayOf(GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1)
     private val rects = FloatArray(16)
     private val crops = FloatArray(16)
@@ -116,22 +119,33 @@ internal class StudioGl(handler: Handler) {
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + index, GL_TEXTURE_2D, name, 0)
         }
         check(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
-        program = glCreateProgram()
-        val vertex = compile(GL_VERTEX_SHADER, VERTEX)
-        val fragment = compile(GL_FRAGMENT_SHADER, FRAGMENT)
-        glAttachShader(program, vertex)
-        glAttachShader(program, fragment)
-        glLinkProgram(program)
-        val linked = IntArray(1)
-        glGetProgramiv(program, GL_LINK_STATUS, linked, 0)
-        check(linked[0] == GL_TRUE) { glGetProgramInfoLog(program) }
-        glDeleteShader(vertex)
-        glDeleteShader(fragment)
+        program = linkProgram(VERTEX, FRAGMENT)
         glUseProgram(program)
         listOf("backTex", "frontTex", "slateTex", "chatTex", "stingerTex").forEachIndexed { i, uniform ->
             glUniform1i(location(uniform), i)
         }
+        fastProgram = linkProgram(VERTEX, FAST_FRAGMENT)
+        glUseProgram(fastProgram)
+        glUniform1i(fastLocation("camTex"), 0)
+        glUseProgram(program)
     }
+
+    private fun linkProgram(vertexSource: String, fragmentSource: String): Int {
+        val prog = glCreateProgram()
+        val vertex = compile(GL_VERTEX_SHADER, vertexSource)
+        val fragment = compile(GL_FRAGMENT_SHADER, fragmentSource)
+        glAttachShader(prog, vertex)
+        glAttachShader(prog, fragment)
+        glLinkProgram(prog)
+        val linked = IntArray(1)
+        glGetProgramiv(prog, GL_LINK_STATUS, linked, 0)
+        check(linked[0] == GL_TRUE) { glGetProgramInfoLog(prog) }
+        glDeleteShader(vertex)
+        glDeleteShader(fragment)
+        return prog
+    }
+
+    fun hasDirtyInput(): Boolean = back.dirty || front.dirty || stinger.dirty
 
     private fun target(index: Int) = if (index == 2 || index == 3) GL_TEXTURE_2D else GL_TEXTURE_EXTERNAL_OES
     private fun bindTexture(index: Int, name: Int, target: Int) {
@@ -149,15 +163,19 @@ internal class StudioGl(handler: Handler) {
         GLUtils.texImage2D(GL_TEXTURE_2D, 0, bitmap, 0)
     }
 
-    fun updateChat(slot: BitmapOverlaySlot?) {
+    fun updateChat(slot: BitmapOverlaySlot?): Boolean {
         if (slot == null || slot.bitmap.isRecycled) {
+            val changed = chatRevision != null || chatBitmap != null
             chatRevision = null
             chatBitmap = null
+            return changed
         } else if (chatRevision != slot.revision || chatBitmap !== slot.bitmap) {
             upload(3, slot.bitmap)
             chatRevision = slot.revision
             chatBitmap = slot.bitmap
+            return true
         }
+        return false
     }
 
     fun preview(surface: Surface?, mirror: Boolean, rotation: Int) {
@@ -183,29 +201,144 @@ internal class StudioGl(handler: Handler) {
     }
 
     private fun makeCurrent(surface: EGLSurface) {
+        if (currentSurface == surface && surface != EGL_NO_SURFACE) return
         check(surface != EGL_NO_SURFACE && eglMakeCurrent(display, surface, surface, context))
+        currentSurface = surface
     }
 
-    fun draw(a: List<Source>, b: List<Source>, effect: Effect, progress: Float, matte: Matte?, now: Long, cameraOnly: SourceId?, stingerStart: Long = 0) {
+    private fun singleFullCamera(
+        b: List<Source>,
+        effect: Effect,
+        matte: Matte?,
+        clean: Boolean,
+    ): ExternalInput? {
+        if (clean || effect != Effect.Cut || matte != null || b.size != 1) return null
+        val s = b[0]
+        if (s.rect != SourceRect.Full || s.crop != SourceRect.Full || s.radius != 0f || s.alpha != 1f) return null
+        return when (s.id) {
+            SourceId.Back -> back
+            SourceId.Front -> front
+            else -> null
+        }
+    }
+
+    fun draw(
+        a: List<Source>,
+        b: List<Source>,
+        effect: Effect,
+        progress: Float,
+        matte: Matte?,
+        now: Long,
+        cameraOnly: SourceId?,
+        stingerStart: Long = 0,
+        renderPreview: Boolean = true,
+    ) {
         for (input in listOf(back, front, stinger)) input.latch()
         if (preview == EGL_NO_SURFACE && encoder == EGL_NO_SURFACE) return
+        val drawPreview = renderPreview && preview != EGL_NO_SURFACE
+        if (!drawPreview && encoder == EGL_NO_SURFACE) return
+        val clean = mirror && drawPreview
+        val activeMatte = if (stinger.ready && stinger.texture.timestamp >= stingerStart) matte else null
+        val fastCam = singleFullCamera(b, effect, activeMatte, clean)
+
+        // Zero-copy direct-to-encoder fast path: when preview is throttled/off, render
+        // directly into the encoder EGLSurface and skip the 1080p offscreen FBO + blit.
+        if (!drawPreview && encoder != EGL_NO_SURFACE && !clean) {
+            encoder = drawDirectToEncoder(encoder, now, fastCam, a, b, effect, progress, activeMatte)
+            return
+        }
+
+        makeCurrent(anchor)
         glBindFramebuffer(GL_FRAMEBUFFER, framebuffer)
         glViewport(0, 0, STUDIO_WIDTH, STUDIO_HEIGHT)
+        glDrawBuffers(if (clean) 2 else 1, drawBuffers, 0)
+        if (fastCam != null) {
+            renderFastCamera(fastCam)
+        } else {
+            renderScene(a, b, effect, progress, activeMatte, if (clean) cameraOnly?.ordinal ?: -1 else -1)
+        }
+        encoder = output(encoder, now, false)
+        if (drawPreview) preview = output(preview, null, mirror)
+    }
+
+    private fun drawDirectToEncoder(
+        window: EGLSurface,
+        timestamp: Long,
+        fastCam: ExternalInput?,
+        a: List<Source>,
+        b: List<Source>,
+        effect: Effect,
+        progress: Float,
+        activeMatte: Matte?,
+    ): EGLSurface {
+        if (!eglMakeCurrent(display, window, window, context)) {
+            currentSurface = EGL_NO_SURFACE
+            eglDestroySurface(display, window)
+            return EGL_NO_SURFACE
+        }
+        currentSurface = window
+        if (!eglQuerySurface(display, window, EGL_WIDTH, dimensions, 0) ||
+            !eglQuerySurface(display, window, EGL_HEIGHT, dimensions, 1)
+        ) {
+            makeCurrent(anchor)
+            eglDestroySurface(display, window)
+            return EGL_NO_SURFACE
+        }
+        val (width, height) = dimensions
+        if (width <= 0 || height <= 0) return window
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
+        glViewport(0, 0, width, height)
+        if (fastCam != null) {
+            renderFastCamera(fastCam)
+        } else {
+            renderScene(a, b, effect, progress, activeMatte, -1)
+        }
+        EGLExt.eglPresentationTimeANDROID(display, window, timestamp)
+        val swapped = eglSwapBuffers(display, window)
+        if (swapped) return window
+        makeCurrent(anchor)
+        eglDestroySurface(display, window)
+        return EGL_NO_SURFACE
+    }
+
+    private fun renderFastCamera(input: ExternalInput) {
+        glUseProgram(fastProgram)
+        val texUnit = if (input === back) 0 else 1
+        glUniform1i(fastLocation("camTex"), texUnit)
+        val turns = cameraQuarterTurns(input.rotation, displayDegrees(), input.front)
+        cameraUvMatrix(input.matrix, turns, input.cameraMatrix)
+        glUniformMatrix3fv(fastLocation("camMatrix"), 1, false, input.cameraMatrix, 0)
+        glUniform2f(fastLocation("camInfo"), orientedCameraAspect(input.width, input.height, turns),
+            if (input.ready) 1f else 0f)
+        glDrawArrays(GL_TRIANGLES, 0, 3)
+    }
+
+    private fun renderScene(
+        a: List<Source>,
+        b: List<Source>,
+        effect: Effect,
+        progress: Float,
+        activeMatte: Matte?,
+        cleanSourceOrdinal: Int,
+    ) {
         glUseProgram(program)
         layers("a", a)
         layers("b", b)
         camera("back", back)
         camera("front", front)
         glUniformMatrix4fv(location("stingerMatrix"), 1, false, stinger.matrix, 0)
-        val clean = mirror && preview != EGL_NO_SURFACE
-        glDrawBuffers(if (clean) 2 else 1, drawBuffers, 0)
-        glUniform1i(location("cleanSource"), if (clean) cameraOnly?.ordinal ?: -1 else -1)
+        glUniform1i(location("cleanSource"), cleanSourceOrdinal)
         glUniform1i(location("effect"), effect.ordinal)
         glUniform1f(location("progress"), progress)
-        glUniform1i(location("matte"), if (stinger.ready && stinger.texture.timestamp >= stingerStart) matte?.ordinal ?: -1 else -1)
+        glUniform1i(location("matte"), activeMatte?.ordinal ?: -1)
         glDrawArrays(GL_TRIANGLES, 0, 3)
-        encoder = output(encoder, now, false)
-        preview = output(preview, null, mirror)
+    }
+
+    private fun displayDegrees() = when (rotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
     }
 
     private fun layers(prefix: String, sources: List<Source>) {
@@ -232,13 +365,7 @@ internal class StudioGl(handler: Handler) {
     }
 
     private fun camera(prefix: String, input: ExternalInput) {
-        val degrees = when (rotation) {
-            Surface.ROTATION_90 -> 90
-            Surface.ROTATION_180 -> 180
-            Surface.ROTATION_270 -> 270
-            else -> 0
-        }
-        val turns = cameraQuarterTurns(input.rotation, degrees, input.front)
+        val turns = cameraQuarterTurns(input.rotation, displayDegrees(), input.front)
         cameraUvMatrix(input.matrix, turns, input.cameraMatrix)
         glUniformMatrix3fv(location(prefix + "Matrix"), 1, false, input.cameraMatrix, 0)
         glUniform2f(location(prefix + "Info"), orientedCameraAspect(input.width, input.height, turns),
@@ -248,9 +375,11 @@ internal class StudioGl(handler: Handler) {
     private fun output(window: EGLSurface, timestamp: Long?, flipped: Boolean): EGLSurface {
         if (window == EGL_NO_SURFACE) return window
         if (!eglMakeCurrent(display, window, window, context)) {
+            currentSurface = EGL_NO_SURFACE
             eglDestroySurface(display, window)
             return EGL_NO_SURFACE
         }
+        currentSurface = window
         if (!eglQuerySurface(display, window, EGL_WIDTH, dimensions, 0) ||
             !eglQuerySurface(display, window, EGL_HEIGHT, dimensions, 1)
         ) {
@@ -260,7 +389,6 @@ internal class StudioGl(handler: Handler) {
         }
         val (width, height) = dimensions
         if (width <= 0 || height <= 0) {
-            makeCurrent(anchor)
             return window
         }
         // Preview windows can briefly report an intermediate size during relayout.
@@ -280,8 +408,8 @@ internal class StudioGl(handler: Handler) {
         )
         if (timestamp != null) EGLExt.eglPresentationTimeANDROID(display, window, timestamp)
         val swapped = eglSwapBuffers(display, window)
-        makeCurrent(anchor)
         if (swapped) return window
+        makeCurrent(anchor)
         eglDestroySurface(display, window)
         return EGL_NO_SURFACE
     }
@@ -291,6 +419,7 @@ internal class StudioGl(handler: Handler) {
         encode(null)
         listOf(back, front, stinger).forEach { it.texture.release() }
         eglDestroySurface(display, anchor)
+        currentSurface = EGL_NO_SURFACE
         eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)
         eglDestroyContext(display, context)
         eglReleaseThread()
@@ -298,6 +427,7 @@ internal class StudioGl(handler: Handler) {
     }
 
     private fun location(name: String) = uniforms.getOrPut(name) { glGetUniformLocation(program, name) }
+    private fun fastLocation(name: String) = fastUniforms.getOrPut(name) { glGetUniformLocation(fastProgram, name) }
 
     private fun compile(kind: Int, source: String): Int {
         val shader = glCreateShader(kind)
@@ -329,61 +459,91 @@ internal class StudioGl(handler: Handler) {
                 uv = vec2(corner.x, 1.0 - corner.y);
             }
         """
+        const val FAST_FRAGMENT = """#version 300 es
+            #extension GL_OES_EGL_image_external_essl3 : require
+            precision mediump float;
+            uniform samplerExternalOES camTex;
+            uniform highp mat3 camMatrix;
+            uniform highp vec2 camInfo;
+            const highp float canvasAspect = $STUDIO_ASPECT;
+            in highp vec2 uv;
+            layout(location = 0) out vec4 pixel;
+            void main() {
+                if (camInfo.y <= 0.0) {
+                    pixel = vec4(0.035, 0.045, 0.075, 1.0);
+                    return;
+                }
+                highp float ratio = canvasAspect / camInfo.x;
+                highp vec2 sampleUv = abs(ratio - 1.0) < 0.002
+                    ? uv
+                    : (uv - 0.5) * max(vec2(ratio, 1.0 / ratio), vec2(1.0)) + 0.5;
+                if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0)))) {
+                    pixel = vec4(0.0, 0.0, 0.0, 1.0);
+                    return;
+                }
+                pixel = vec4(texture(camTex, (camMatrix * vec3(sampleUv, 1.0)).xy).rgb, 1.0);
+            }
+        """
         const val FRAGMENT = """#version 300 es
             #extension GL_OES_EGL_image_external_essl3 : require
-            precision highp float;
+            precision mediump float;
             uniform samplerExternalOES backTex, frontTex, stingerTex;
             uniform sampler2D slateTex, chatTex;
-            uniform mat3 backMatrix, frontMatrix;
-            uniform mat4 stingerMatrix;
-            uniform vec2 backInfo, frontInfo;
-            const float canvasAspect = $STUDIO_ASPECT;
+            uniform highp mat3 backMatrix, frontMatrix;
+            uniform highp mat4 stingerMatrix;
+            uniform highp vec2 backInfo, frontInfo;
+            const highp float canvasAspect = $STUDIO_ASPECT;
             uniform int aCount, bCount, effect, matte;
             uniform float progress;
-            uniform vec4 aRects[4], aCrops[4], aStyles[4];
-            uniform vec4 bRects[4], bCrops[4], bStyles[4];
-            in vec2 uv;
+            uniform highp vec4 aRects[4], aCrops[4];
+            uniform vec4 aStyles[4];
+            uniform highp vec4 bRects[4], bCrops[4];
+            uniform vec4 bStyles[4];
+            in highp vec2 uv;
             uniform int cleanSource;
             layout(location = 0) out vec4 pixel;
             layout(location = 1) out vec4 cleanPixel;
 
-            vec2 cameraUv(vec2 p, float boxAspect, float cameraAspect, bool fit) {
+            highp vec2 cameraUv(highp vec2 p, highp float boxAspect, highp float cameraAspect, bool fit) {
                 // Fit a full-frame camera. PiP and split panes use a centered cover crop.
-                float ratio = boxAspect / cameraAspect;
+                highp float ratio = boxAspect / cameraAspect;
                 if (abs(ratio - 1.0) < 0.002) return p;
-                vec2 scale = fit ? max(vec2(ratio, 1.0 / ratio), vec2(1.0))
-                                 : min(vec2(ratio, 1.0 / ratio), vec2(1.0));
+                highp vec2 scale = fit ? max(vec2(ratio, 1.0 / ratio), vec2(1.0))
+                                       : min(vec2(ratio, 1.0 / ratio), vec2(1.0));
                 return (p - 0.5) * scale + 0.5;
             }
 
-            vec4 sampleBack(vec2 p, float boxAspect, bool fit) {
-                vec2 sampleUv = cameraUv(p, boxAspect, backInfo.x, fit);
+            vec4 sampleBack(highp vec2 p, highp float boxAspect, bool fit) {
+                highp vec2 sampleUv = cameraUv(p, boxAspect, backInfo.x, fit);
                 if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0)))) {
                     return vec4(0.0);
                 }
                 return texture(backTex, (backMatrix * vec3(sampleUv, 1.0)).xy);
             }
 
-            vec4 sampleFront(vec2 p, float boxAspect, bool fit) {
-                vec2 sampleUv = cameraUv(p, boxAspect, frontInfo.x, fit);
+            vec4 sampleFront(highp vec2 p, highp float boxAspect, bool fit) {
+                highp vec2 sampleUv = cameraUv(p, boxAspect, frontInfo.x, fit);
                 if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0)))) {
                     return vec4(0.0);
                 }
                 return texture(frontTex, (frontMatrix * vec3(sampleUv, 1.0)).xy);
             }
 
-            vec3 sceneAt(vec2 samplePos, int count, vec4 rects[4], vec4 crops[4], vec4 styles[4]) {
+            vec3 sceneAt(highp vec2 samplePos, int count, highp vec4 rects[4], highp vec4 crops[4], vec4 styles[4]) {
                 vec3 color = vec3(0.035, 0.045, 0.075);
                 for (int i = 0; i < count; i++) {
-                    vec2 p = (samplePos - rects[i].xy) / rects[i].zw;
+                    highp vec2 p = (samplePos - rects[i].xy) / rects[i].zw;
                     if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) continue;
                     float radius = styles[i].y;
-                    vec2 box = vec2(rects[i].z * canvasAspect, rects[i].w);
-                    vec2 q = abs(p - 0.5) * box / min(box.x, box.y);
-                    q -= 0.5 * box / min(box.x, box.y) - radius;
-                    float edge = radius - length(max(q, 0.0));
-                    if (radius > 0.0 && edge < -0.003) continue;
-                    float coverage = radius == 0.0 ? 1.0 : smoothstep(-0.003, 0.003, edge);
+                    highp vec2 box = vec2(rects[i].z * canvasAspect, rects[i].w);
+                    float coverage = 1.0;
+                    if (radius > 0.0) {
+                        highp vec2 q = abs(p - 0.5) * box / min(box.x, box.y);
+                        q -= 0.5 * box / min(box.x, box.y) - radius;
+                        float edge = radius - length(max(q, 0.0));
+                        if (edge < -0.003) continue;
+                        coverage = smoothstep(-0.003, 0.003, edge);
+                    }
                     p = crops[i].xy + p * crops[i].zw;
                     bool fit = all(equal(rects[i], vec4(0.0, 0.0, 1.0, 1.0)));
                     float id = styles[i].x;
@@ -403,7 +563,7 @@ internal class StudioGl(handler: Handler) {
                 return color;
             }
 
-            vec4 stinger(vec2 p) {
+            vec4 stinger(highp vec2 p) {
                 return texture(stingerTex, (stingerMatrix * vec4(p.x, 1.0 - p.y, 0.0, 1.0)).xy);
             }
 
@@ -415,10 +575,10 @@ internal class StudioGl(handler: Handler) {
                         sceneAt(uv, bCount, bRects, bCrops, bStyles), t);
                 } else if (effect == 2) {
                     if (uv.x < progress) {
-                        vec2 inUv = vec2(uv.x + (1.0 - progress), uv.y);
+                        highp vec2 inUv = vec2(uv.x + (1.0 - progress), uv.y);
                         color = sceneAt(inUv, bCount, bRects, bCrops, bStyles);
                     } else {
-                        vec2 outUv = vec2(uv.x - progress, uv.y);
+                        highp vec2 outUv = vec2(uv.x - progress, uv.y);
                         color = sceneAt(outUv, aCount, aRects, aCrops, aStyles);
                     }
                 } else {
@@ -434,12 +594,14 @@ internal class StudioGl(handler: Handler) {
                     color = mix(color, clip.rgb, alpha);
                 }
                 pixel = vec4(color, 1.0);
-                if (cleanSource == 1 && frontInfo.y > 0.0) {
-                    cleanPixel = sampleFront(uv, canvasAspect, true);
-                } else if (cleanSource == 0 && backInfo.y > 0.0) {
-                    cleanPixel = sampleBack(uv, canvasAspect, true);
-                } else {
-                    cleanPixel = vec4(0.035, 0.045, 0.075, 1.0);
+                if (cleanSource >= 0) {
+                    if (cleanSource == 1 && frontInfo.y > 0.0) {
+                        cleanPixel = sampleFront(uv, canvasAspect, true);
+                    } else if (cleanSource == 0 && backInfo.y > 0.0) {
+                        cleanPixel = sampleBack(uv, canvasAspect, true);
+                    } else {
+                        cleanPixel = vec4(0.035, 0.045, 0.075, 1.0);
+                    }
                 }
             }
         """

@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Home PC IRL Relay Architecture</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground);
+    line-height: 1.45;
+  }
+  .stack {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 10px);
+    padding: 16px;
+  }
+  .section-label {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted-foreground);
+    margin: 0 0 10px 0;
+  }
+  .pipeline {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr auto 1fr;
+    gap: 8px;
+    align-items: stretch;
+  }
+  .node {
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .node.highlight {
+    border-color: var(--primary);
+  }
+  .node-tag {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--primary);
+  }
+  .node-title {
+    font-size: 14px;
+    font-weight: 700;
+    margin: 0;
+  }
+  .node-meta {
+    font-size: 12px;
+    color: var(--muted-foreground);
+    margin: 0;
+  }
+  .pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 2px;
+  }
+  .pill {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: var(--foreground);
+  }
+  .pill.good { border-color: var(--success); color: var(--success); }
+  .pill.warn { border-color: var(--warning); color: var(--warning); }
+  .pill.info { border-color: var(--info); color: var(--info); }
+  .arrow-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-width: 58px;
+  }
+  .arrow-label {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.5px;
+    text-align: center;
+    color: var(--muted-foreground);
+    line-height: 1.2;
+  }
+  .chart-wrap {
+    width: 100%;
+    height: 250px;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 8px;
+    font-size: 11.5px;
+    color: var(--muted-foreground);
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    display: inline-block;
+  }
+  .compare-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 12px;
+  }
+  .compare-box {
+    border-radius: var(--radius, 8px);
+    padding: 12px;
+    border: 1px solid var(--border);
+    background: var(--secondary);
+  }
+  .compare-box.bad {
+    background: var(--destructive-surface, var(--secondary));
+    border-color: var(--destructive);
+  }
+  .compare-box.good {
+    border-color: var(--success);
+  }
+  .compare-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    margin: 0 0 4px 0;
+  }
+  .compare-box.bad .compare-title { color: var(--destructive); }
+  .compare-box.good .compare-title { color: var(--success); }
+  .compare-text {
+    font-size: 12px;
+    color: var(--muted-foreground);
+    margin: 0;
+  }
+  .scenarios {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+  .scenario {
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 12px;
+  }
+  .scenario-head {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    margin: 0 0 5px 0;
+  }
+  .scenario-head.s1 { color: var(--success); }
+  .scenario-head.s2 { color: var(--warning); }
+  .scenario-head.s3 { color: var(--info); }
+  .scenario-body {
+    font-size: 12px;
+    color: var(--muted-foreground);
+    margin: 0;
+  }
+  @media (max-width: 620px) {
+    .pipeline { grid-template-columns: 1fr; }
+    .arrow-col { flex-direction: row; min-width: 0; padding: 2px 0; }
+    .arrow-col svg { transform: rotate(90deg); }
+    .compare-grid, .scenarios { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+  <div class="stack">
+    <!-- 1. END-TO-END PIPELINE -->
+    <div class="card">
+      <div class="section-label">1 · End-to-End Home PC Relay Architecture</div>
+      <div class="pipeline">
+        <div class="node">
+          <div class="node-tag">Phone · Roaming 5G/4G</div>
+          <p class="node-title">Capture + DiskQueue</p>
+          <p class="node-meta">Encodes crisp 1080p30 @ 8 Mbps into 2s segments on disk. Never drops quality during dead zones.</p>
+          <div class="pill-row">
+            <span class="pill">2s .ts / fMP4</span>
+            <span class="pill info">Local Disk</span>
+          </div>
+        </div>
+
+        <div class="arrow-col">
+          <svg width="42" height="16" viewBox="0 0 42 16" fill="none">
+            <path d="M2 8H36M36 8L30 3M36 8L30 13" stroke="var(--primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <div class="arrow-label">HTTPS Burst<br/>12–50 Mbps<br/>(Tailscale/WG)</div>
+        </div>
+
+        <div class="node highlight">
+          <div class="node-tag">Home PC · 50 Mbps Fiber</div>
+          <p class="node-title">45s Buffer + OBS Playout</p>
+          <p class="node-meta">Holds a 45-second reserve. Plays at strict 1.00× to YouTube. Auto-switches to clean BRB only if reserve hits 0s.</p>
+          <div class="pill-row">
+            <span class="pill good">45s Reserve</span>
+            <span class="pill warn">Auto-BRB</span>
+          </div>
+        </div>
+
+        <div class="arrow-col">
+          <svg width="42" height="16" viewBox="0 0 42 16" fill="none">
+            <path d="M2 8H36M36 8L30 3M36 8L30 13" stroke="var(--success)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <div class="arrow-label">1.00× CBR<br/>RTMPS<br/>Never Drops</div>
+        </div>
+
+        <div class="node">
+          <div class="node-tag">YouTube Live</div>
+          <p class="node-title">Continuous 1080p Stream</p>
+          <p class="node-meta">Receives rock-solid 1080p CBR from home fiber. Viewers never see spinners or blocky bitrate collapses.</p>
+          <div class="pill-row">
+            <span class="pill good">0 Drops</span>
+            <span class="pill good">Full Quality</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. 30-SECOND BLACKOUT SIMULATION CHART -->
+    <div class="card">
+      <div class="section-label">2 · What Happens During a 30-Second Total Blackout (8 Mbps Capture, 12 Mbps Recovery)</div>
+      <div class="chart-wrap">
+        <svg viewBox="0 0 680 246" width="100%" height="100%" role="img" aria-label="30 second blackout buffer timeline">
+          <!-- Dead zone shading (t=30s to t=60s -> x=190 to x=330) -->
+          <rect x="190" y="22" width="140" height="184" fill="var(--destructive)" opacity="0.13" rx="4" />
+          <text x="260" y="38" text-anchor="middle" fill="var(--destructive)" font-size="10.5" font-weight="700" font-family="var(--font-mono, monospace)">30s DEAD ZONE (0 Mbps)</text>
+
+          <!-- Refill zone shading (t=60s to t=120s -> x=330 to x=610) -->
+          <rect x="330" y="22" width="280" height="184" fill="var(--info)" opacity="0.07" rx="4" />
+          <text x="470" y="38" text-anchor="middle" fill="var(--info)" font-size="10.5" font-weight="600" font-family="var(--font-mono, monospace)">5G RECOVERS @ 12 Mbps (+4 Mbps SURPLUS)</text>
+
+          <!-- Horizontal gridlines -->
+          <line x1="50" y1="60" x2="645" y2="60" stroke="var(--border)" stroke-dasharray="3 3" />
+          <line x1="50" y1="108" x2="645" y2="108" stroke="var(--border)" stroke-dasharray="3 3" />
+          <line x1="50" y1="156" x2="645" y2="156" stroke="var(--border)" stroke-dasharray="3 3" />
+          <line x1="50" y1="204" x2="645" y2="204" stroke="var(--border)" />
+
+          <!-- Y-axis labels -->
+          <text x="42" y="64" text-anchor="end" fill="var(--muted-foreground)" font-size="10.5" font-family="var(--font-mono, monospace)">45s</text>
+          <text x="42" y="112" text-anchor="end" fill="var(--muted-foreground)" font-size="10.5" font-family="var(--font-mono, monospace)">30s</text>
+          <text x="42" y="160" text-anchor="end" fill="var(--muted-foreground)" font-size="10.5" font-family="var(--font-mono, monospace)">15s</text>
+          <text x="42" y="208" text-anchor="end" fill="var(--muted-foreground)" font-size="10.5" font-family="var(--font-mono, monospace)">0s</text>
+
+          <!-- X-axis labels (0s=50, 30s=190, 60s=330, 90s=470, 120s=610) -->
+          <text x="50" y="224" text-anchor="middle" fill="var(--muted-foreground)" font-size="10.5" font-family="var(--font-mono, monospace)">0s</text>
+          <text x="190" y="224" text-anchor="middle" fill="var(--muted-foreground)" font-size="10.5" font-family="var(--font-mono, monospace)">30s</text>
+          <text x="330" y="224" text-anchor="middle" fill="var(--muted-foreground)" font-size="10.5" font-family="var(--font-mono, monospace)">60s</text>
+          <text x="470" y="224" text-anchor="middle" fill="var(--muted-foreground)" font-size="10.5" font-family="var(--font-mono, monospace)">90s</text>
+          <text x="610" y="224" text-anchor="middle" fill="var(--muted-foreground)" font-size="10.5" font-family="var(--font-mono, monospace)">120s</text>
+
+          <!-- Phone DiskQueue backlog line (0s -> 30s at 0; 30s -> 60s climbs to 30s; 60s -> 120s drains to 0) -->
+          <polyline
+            points="50,204 190,204 330,108 610,204 645,204"
+            fill="none"
+            stroke="var(--chart-2, var(--warning))"
+            stroke-width="2.5"
+            stroke-dasharray="6 4"
+            stroke-linejoin="round"
+          />
+
+          <!-- Home PC Buffer Reserve line (45s steady -> drains 45s to 15s -> refills 15s to 45s) -->
+          <polyline
+            points="50,60 190,60 330,156 610,60 645,60"
+            fill="none"
+            stroke="var(--chart-1, var(--success))"
+            stroke-width="3"
+            stroke-linejoin="round"
+          />
+
+          <!-- Key data dots & callouts -->
+          <circle cx="190" cy="60" r="4.5" fill="var(--chart-1, var(--success))" />
+          <circle cx="330" cy="156" r="4.5" fill="var(--chart-1, var(--success))" />
+          <circle cx="610" cy="60" r="4.5" fill="var(--chart-1, var(--success))" />
+          <circle cx="330" cy="108" r="4" fill="var(--chart-2, var(--warning))" />
+
+          <rect x="272" y="164" width="116" height="22" rx="4" fill="var(--card)" stroke="var(--success)" />
+          <text x="330" y="179" text-anchor="middle" fill="var(--success)" font-size="10" font-weight="700" font-family="var(--font-mono, monospace)">15s MARGIN LEFT!</text>
+
+          <rect x="274" y="81" width="112" height="20" rx="4" fill="var(--card)" stroke="var(--warning)" />
+          <text x="330" y="95" text-anchor="middle" fill="var(--warning)" font-size="10" font-weight="600" font-family="var(--font-mono, monospace)">30s SAVED ON PHONE</text>
+        </svg>
+      </div>
+
+      <div class="legend">
+        <span class="legend-item"><span class="swatch" style="background:var(--chart-1, var(--success))"></span>Home PC Playout Buffer (never hits 0s)</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--chart-2, var(--warning))"></span>Phone DiskQueue Backlog (uploads at 1.5× once 5G returns)</span>
+      </div>
+
+      <div class="compare-grid">
+        <div class="compare-box bad">
+          <div class="compare-title">Direct-to-YouTube (Without PC Relay)</div>
+          <p class="compare-text">At t=30s, YouTube gets 0 bytes. Viewers hit a spinner or YouTube disconnects your live stream before you exit the dead zone.</p>
+        </div>
+        <div class="compare-box good">
+          <div class="compare-title">Home PC 45s Relay (With 50 Mbps Fiber)</div>
+          <p class="compare-text">At t=30s–60s, PC feeds YouTube seamlessly from its 45s reserve (15s left at exit). Viewers see zero freeze and zero quality drop.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3. EDGE CASES HANDLED CLEANLY -->
+    <div class="card">
+      <div class="section-label">3 · How Every Edge Case Behaves</div>
+      <div class="scenarios">
+        <div class="scenario">
+          <div class="scenario-head s1">0–30s Dead Zone</div>
+          <p class="scenario-body">Invisible to viewers. Phone records to disk; PC drains 45s → 15s and refills when 5G returns.</p>
+        </div>
+        <div class="scenario">
+          <div class="scenario-head s2">&gt;45s Tunnel / Elevator</div>
+          <p class="scenario-body">PC buffer hits 0s → OBS switches to a clean BRB slate (YouTube stays live). Cuts back on a clean IDR keyframe.</p>
+        </div>
+        <div class="scenario">
+          <div class="scenario-head s3">Why No Jitter / Cuts?</div>
+          <p class="scenario-body">Dropping segments chops speech mid-sentence. Hold quality in DiskQueue + 1.00× playout + clean BRB instead.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

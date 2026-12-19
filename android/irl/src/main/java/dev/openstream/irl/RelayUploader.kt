@@ -71,22 +71,21 @@ internal class RelayUploader(private val queue: DiskQueue, private val status: (
         val connection = URL(pairing.base + path).openConnection() as HttpURLConnection
         activeConnection = connection
         // HttpURLConnection has no write timeout. Disconnect also bounds a stalled request body.
-        val deadline = deadlines.schedule({ connection.disconnect() }, 30, TimeUnit.SECONDS)
+        val deadline = deadlines.schedule({ connection.disconnect() }, 60, TimeUnit.SECONDS)
         try {
             connection.requestMethod = method
             connection.instanceFollowRedirects = false
             connection.connectTimeout = 8_000
-            connection.readTimeout = 12_000
+            connection.readTimeout = 20_000
             connection.useCaches = false
             connection.setRequestProperty("Authorization", "Bearer ${pairing.token}")
-            connection.setRequestProperty("Connection", "close")
             connection.doOutput = true
             if (chunk != null) {
                 connection.setRequestProperty("Content-Type", "video/mp2t")
                 connection.setRequestProperty("X-Duration-Ms", chunk.duration.toString())
                 connection.setRequestProperty("X-Capture-Time-Ms", chunk.captureTime.toString())
                 connection.setFixedLengthStreamingMode(chunk.file.length())
-                connection.outputStream.use { output -> chunk.file.inputStream().use { it.copyTo(output) } }
+                connection.outputStream.use { output -> chunk.file.inputStream().use { it.copyTo(output, 65_536) } }
             } else {
                 connection.setFixedLengthStreamingMode(0)
                 connection.outputStream.close()

@@ -36,6 +36,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -59,8 +60,10 @@ import kotlin.math.min
 class StudioActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var preview: SurfaceView
     private lateinit var controls: FrameLayout
+    private lateinit var coolOverlay: FrameLayout
+    private lateinit var coolStatusText: TextView
     private lateinit var statusPill: LinearLayout
-    private lateinit var streamStats: TextView
+    private lateinit var telemetryView: NetworkTelemetryView
     private lateinit var statusDot: View
     private lateinit var status: TextView
     private lateinit var streamButton: LinearLayout
@@ -77,6 +80,8 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
     private var studio: StudioService? = null
     private var bound = false
     private var clean = false
+    private var coolMode = false
+    private var lastCoolTapMs = 0L
     private var live = false
     private var scene = Scene.Main
     private var effect = Effect.Move
@@ -113,6 +118,7 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             updateMuteBubble(service.controls().muted)
             service.observe(::showStatus)
             service.mirror(clean)
+            service.setPreviewMuted(coolMode)
             attachPreview()
             mainHandler.postDelayed({ refreshLensBar() }, 250)
         }
@@ -162,6 +168,31 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         controls.addView(bottomRightBrand(), FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
             setMargins(0, 0, dp(18), dp(18))
         })
+
+        // Cool / Pocket Mode OLED black overlay (cuts 2-4W display + GPU preview heat while live)
+        coolOverlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            coolStatusText = TextView(this@StudioActivity).apply {
+                text = "COOL MODE · STREAM RUNNING\nDouble-tap to wake display"
+                setTextColor(0x55FFFFFF)
+                textSize = 13f
+                gravity = Gravity.CENTER
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            }
+            addView(coolStatusText, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+            setOnClickListener {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastCoolTapMs <= 450L) {
+                    setCoolMode(false)
+                } else {
+                    lastCoolTapMs = now
+                }
+            }
+        }
+        root.addView(coolOverlay, FrameLayout.LayoutParams(-1, -1))
 
         setContentView(root)
         root.post { fullscreen() }
@@ -255,6 +286,19 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         fullscreen()
     }
 
+    private fun setCoolMode(enabled: Boolean) {
+        coolMode = enabled
+        lastCoolTapMs = 0L
+        coolOverlay.visibility = if (enabled) View.VISIBLE else View.GONE
+        studio?.setPreviewMuted(enabled)
+        runCatching {
+            val attrs = window.attributes
+            attrs.screenBrightness = if (enabled) 0.01f else android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            window.attributes = attrs
+        }
+        fullscreen()
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) = Unit
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         attachPreview()
@@ -295,14 +339,10 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         val leftBubbles = LinearLayout(this@StudioActivity).apply {
             orientation = LinearLayout.VERTICAL
             addView(statusPill, LinearLayout.LayoutParams(-2, dp(38)))
-            streamStats = TextView(this@StudioActivity).apply {
-                textSize = 12f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setPadding(dp(11), dp(7), dp(13), dp(7))
-                background = pillDrawable(0x9E0E121B.toInt(), 0x2EFFFFFF)
+            telemetryView = NetworkTelemetryView(this@StudioActivity).apply {
                 visibility = View.GONE
             }
-            addView(streamStats, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(4) })
+            addView(telemetryView, LinearLayout.LayoutParams(dp(208), -2).apply { topMargin = dp(6) })
         }
         addView(leftBubbles, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.TOP))
 
@@ -319,6 +359,19 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             addView(iconBubble(R.drawable.ic_mixer, "Audio mixer") { openAudioMixer() }, iconMargins())
             addView(iconBubble(R.drawable.ic_chat, "Live chat") { openChatSetup() }, iconMargins())
             addView(iconBubble(R.drawable.ic_clean, "Clean view") { setClean(true) }, iconMargins())
+            val coolButton = TextView(this@StudioActivity).apply {
+                text = "Cool"
+                textSize = 11.5f
+                setTextColor(0xFF93C5FD.toInt())
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(11), dp(8), dp(11), dp(8))
+                background = pillDrawable(0x880E121B.toInt(), 0x3393C5FD)
+                attachPressFeedback(this)
+                contentDescription = "Cool pocket mode: dims OLED and pauses preview while streaming at full quality"
+                setOnClickListener { setCoolMode(true) }
+            }
+            addView(coolButton, LinearLayout.LayoutParams(-2, dp(38)).apply { marginEnd = dp(6) })
             addView(iconBubble(R.drawable.ic_settings, "Stream settings") { openStreamSettings() }, iconMargins())
 
             streamButton = LinearLayout(this@StudioActivity).apply {
@@ -624,31 +677,14 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             }
             statusDot.background = circleDrawable(dotColor)
         }
-        streamStats.visibility = if (live) View.VISIBLE else View.GONE
-        if (!live) return
-        val health = hud.senderHealth()
-        streamStats.setTextColor(when (health) {
-            SenderHealth.WAITING -> Color.WHITE
-            SenderHealth.OK -> 0xFF86EFAC.toInt()
-            SenderHealth.CONGESTED -> 0xFFFCD34D.toInt()
-            SenderHealth.LAGGING -> 0xFFFCA5A5.toInt()
-        })
-        val upload = if (hud.statsSampled) mbps(hud.sentBitrate) else "—"
-        val fps = if (hud.statsSampled) hud.fps.toString() else "—"
-        streamStats.text = buildString {
-            append("Upload $upload / ${mbps(hud.targetBitrate.toLong())} Mbps")
-            if (hud.currentBitrate != hud.targetBitrate) {
-                append("\nEncoder ${mbps(hud.currentBitrate.toLong())} Mbps")
-            }
-            append("\nSender ${health.label}")
-            if (hud.droppedFrames > 0) append(" · Drop ${hud.droppedFrames}")
-            if (hud.queuedFrames > 0) append(" · Q ${hud.queuedFrames}")
-            append("\n${hud.height}p · $fps/${hud.targetFps} fps · ${hud.network}")
+        val showTelemetry = live || update is LiveStatus.Connecting || update is LiveStatus.Reconnecting
+        telemetryView.visibility = if (showTelemetry) View.VISIBLE else View.GONE
+        if (!showTelemetry) {
+            telemetryView.reset()
+            return
         }
+        telemetryView.update(hud)
     }
-
-    private fun mbps(bitsPerSecond: Long) =
-        String.format(java.util.Locale.getDefault(), "%.1f", bitsPerSecond / 1_000_000.0)
 
     // ─── Touch: Drag/Pinch Sources OR Pinch-to-Zoom Camera ──────────────────────
 
@@ -798,7 +834,9 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         val key = streamPreferences.getString("key", "") ?: ""
         val qualityName = streamPreferences.getString("quality", LiveQuality.P1080.name)
         val quality = LiveQuality.entries.firstOrNull { it.name == qualityName } ?: LiveQuality.P1080
-        return LiveSettings(platform, server, key, quality)
+        val cacheSeconds = streamPreferences.getInt("cache_seconds", LiveSettings.DEFAULT_CACHE_SECONDS)
+        val preferVbr = streamPreferences.getBoolean("prefer_vbr", false)
+        return LiveSettings(platform, server, key, quality, cacheSeconds, preferVbr)
     }
 
     private fun saveStreamSettings(settings: LiveSettings) {
@@ -807,6 +845,8 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             .putString("server", settings.server)
             .putString("key", settings.key)
             .putString("quality", settings.quality.name)
+            .putInt("cache_seconds", settings.normalizedCacheSeconds)
+            .putBoolean("prefer_vbr", settings.preferVbr)
             .apply()
     }
 
@@ -831,7 +871,14 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
 
     private fun openStreamSettings(startImmediately: Boolean = false) {
         val platforms = listOf(LivePlatform.YOUTUBE, LivePlatform.TWITCH, LivePlatform.CUSTOM_RTMP, LivePlatform.CUSTOM_SRT)
-        val qualities = listOf(LiveQuality.P1080, LiveQuality.P720_60, LiveQuality.P720, LiveQuality.P480)
+        val native1080p60 = studio?.supportsNative1080p60() == true
+        val qualities = buildList {
+            add(LiveQuality.P1080)
+            if (native1080p60) add(LiveQuality.P1080_60)
+            add(LiveQuality.P720_60)
+            add(LiveQuality.P720)
+            add(LiveQuality.P480)
+        }
         val saved = loadSavedStreamSettings()
 
         val body = LinearLayout(this).apply {
@@ -936,6 +983,32 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
             visibility = View.GONE
         }
 
+        val cacheOptions = listOf(0) + (LiveSettings.MIN_CACHE_SECONDS..LiveSettings.MAX_CACHE_SECONDS).toList()
+        var selectedCacheSeconds = saved.normalizedCacheSeconds
+        fun cacheLabelText(seconds: Int): String = if (seconds <= 0) {
+            "RECORDING CACHE · OFF (LOW LATENCY)"
+        } else {
+            "RECORDING CACHE · ${seconds}S (MAX QUALITY)"
+        }
+        val cacheLabel = fieldLabel(cacheLabelText(selectedCacheSeconds))
+        val cacheHint = TextView(this).apply {
+            text = "Buffers 5–20s on device at CBR High Profile with gentle ABR so cellular dips stay sharp."
+            textSize = 11.5f
+            setTextColor(0xFF9CA3AF.toInt())
+        }
+        val cacheSeek = SeekBar(this).apply {
+            max = cacheOptions.lastIndex
+            progress = cacheOptions.indexOf(selectedCacheSeconds).coerceAtLeast(0)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    selectedCacheSeconds = cacheOptions[progress.coerceIn(0, cacheOptions.lastIndex)]
+                    cacheLabel.text = cacheLabelText(selectedCacheSeconds)
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
+
         body.addView(fieldLabel("PLATFORM"))
         body.addView(platform, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         body.addView(fieldLabel("SERVER URL"))
@@ -943,7 +1016,10 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
         body.addView(keyLabel)
         body.addView(keyRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         body.addView(fieldLabel("VIDEO QUALITY"))
-        body.addView(quality, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        body.addView(quality, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        body.addView(cacheLabel)
+        body.addView(cacheSeek, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
+        body.addView(cacheHint, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         body.addView(errorText, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
         var sheetDialog: Dialog? = null
@@ -954,6 +1030,8 @@ class StudioActivity : Activity(), SurfaceHolder.Callback {
                 server.text.toString().trim(),
                 if (selected == LivePlatform.CUSTOM_SRT) "" else key.text.toString().trim(),
                 qualities[quality.selectedItemPosition],
+                selectedCacheSeconds,
+                saved.preferVbr,
             )
         }
 

@@ -53,6 +53,8 @@ class MediaCodecVideoEncoder(
     private val keyframeIntervalSeconds: Int,
     /** Preferred AVC profile. Unsupported profiles fall back during configuration. */
     private val avcProfile: Int? = null,
+    private val highQualityMode: Boolean = false,
+    private val preferVbr: Boolean = false,
     private val onEncodedAccessUnit: (EncodedAccessUnit) -> Unit,
 ) {
     private var mimeType = preference.advertisedMimeType()
@@ -236,11 +238,11 @@ class MediaCodecVideoEncoder(
         repeatPreviousFrameAfterUs: Long?,
     ): MediaCodec {
         var firstError: Throwable? = null
-        for ((profile, applyOptionalTuning) in videoEncoderTuningAttempts(avcProfile)) {
+        for (attempt in videoEncoderTuningAttempts(avcProfile)) {
             val encoder = MediaCodec.createByCodecName(codecName)
             try {
                 encoder.configure(
-                    createVideoFormat(profile, applyOptionalTuning, bitrateMode, repeatPreviousFrameAfterUs),
+                    createVideoFormat(attempt, bitrateMode, repeatPreviousFrameAfterUs),
                     null,
                     null,
                     MediaCodec.CONFIGURE_FLAG_ENCODE,
@@ -249,7 +251,8 @@ class MediaCodecVideoEncoder(
                 if (firstError != null) {
                     Log.w(
                         "shinEncoder",
-                        "Encoder accepted fallback configuration (AVC profile=$profile, tuning=$applyOptionalTuning)",
+                        "Encoder accepted fallback configuration (AVC profile=${attempt.profile}, " +
+                            "tuning=${attempt.tier}, level=${attempt.includeLevel})",
                         firstError,
                     )
                 }
@@ -258,7 +261,7 @@ class MediaCodecVideoEncoder(
                 runCatching { surface?.release() }
                 surface = null
                 runCatching { encoder.release() }
-                if (profile == null && !applyOptionalTuning) {
+                if (attempt.profile == null && attempt.tier == EncoderTuningTier.MINIMAL) {
                     firstError?.let { error.addSuppressed(it) }
                     throw error
                 }
@@ -269,11 +272,12 @@ class MediaCodecVideoEncoder(
     }
 
     private fun createVideoFormat(
-        profile: Int?,
-        applyOptionalTuning: Boolean,
+        attempt: EncoderTuningAttempt,
         bitrateMode: Int,
         repeatPreviousFrameAfterUs: Long?,
     ): MediaFormat {
+        val includeCore = attempt.tier != EncoderTuningTier.MINIMAL
+        val includeAdvisory = attempt.tier == EncoderTuningTier.FULL
         return MediaFormat.createVideoFormat(mimeType, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             if (preference == CodecPreference.HevcMain10) {
@@ -281,26 +285,34 @@ class MediaCodecVideoEncoder(
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            } else if (includeCore && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                // Tag SDR H.264 streams as BT.709 limited so YouTube preserves accurate colorimetry.
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             }
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, keyframeIntervalSeconds)
             setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
-            if (applyOptionalTuning && repeatPreviousFrameAfterUs != null && repeatPreviousFrameAfterUs > 0L) {
+            if (includeAdvisory && repeatPreviousFrameAfterUs != null && repeatPreviousFrameAfterUs > 0L) {
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, repeatPreviousFrameAfterUs)
             }
-            if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            if (includeAdvisory && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setFloat(MediaFormat.KEY_OPERATING_RATE, fps.toFloat())
             }
-            if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            if (includeAdvisory && !highQualityMode && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 setInteger(MediaFormat.KEY_LATENCY, 0)
             }
-            if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            if (includeCore && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             }
-            if (profile != null) {
-                setInteger(MediaFormat.KEY_PROFILE, profile)
+            if (attempt.profile != null) {
+                setInteger(MediaFormat.KEY_PROFILE, attempt.profile)
+                if (attempt.includeLevel) {
+                    setInteger(MediaFormat.KEY_LEVEL, avcLevelFor(width, height, fps))
+                }
             }
         }
     }
@@ -354,13 +366,16 @@ class MediaCodecVideoEncoder(
             ) {
                 return@mapNotNull null
             }
+            val supportsCbr = capabilities.encoderCapabilities.isBitrateModeSupported(
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+            )
+            val supportsVbr = capabilities.encoderCapabilities.isBitrateModeSupported(
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+            )
             val bitrateMode = when {
-                capabilities.encoderCapabilities.isBitrateModeSupported(
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
-                ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-                capabilities.encoderCapabilities.isBitrateModeSupported(
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-                ) -> {
+                preferVbr && supportsVbr -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                supportsCbr -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                supportsVbr -> {
                     Log.i("shinEncoder", "${candidate.name}: CBR unsupported; falling back to VBR")
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
                 }
@@ -387,8 +402,13 @@ class MediaCodecVideoEncoder(
             Triple(mime, candidate.name, bitrateMode)
         }
 
+        val preferredMode = if (preferVbr) {
+            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+        } else {
+            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+        }
         return candidates.sortedByDescending {
-            it.third == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+            it.third == preferredMode
         }.firstOrNull() ?: run {
             Log.e(
                 "shinEncoder",
@@ -406,13 +426,42 @@ class MediaCodecVideoEncoder(
     }
 }
 
-internal fun videoEncoderTuningAttempts(avcProfile: Int?): List<Pair<Int?, Boolean>> = buildList {
-    add(avcProfile to true)
-    if (avcProfile != null) add(avcProfile to false)
-    if (avcProfile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh) {
-        add(MediaCodecInfo.CodecProfileLevel.AVCProfileMain to false)
+internal fun avcLevelFor(width: Int, height: Int, fps: Int): Int {
+    val pixels = width.toLong() * height.toLong()
+    return when {
+        pixels > 1920L * 1080L -> MediaCodecInfo.CodecProfileLevel.AVCLevel51
+        pixels >= 1920L * 1080L && fps > 30 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
+        pixels >= 1920L * 1080L -> MediaCodecInfo.CodecProfileLevel.AVCLevel41
+        pixels >= 1280L * 720L && fps > 30 -> MediaCodecInfo.CodecProfileLevel.AVCLevel32
+        else -> MediaCodecInfo.CodecProfileLevel.AVCLevel31
     }
-    add(null to false)
+}
+
+internal enum class EncoderTuningTier {
+    FULL,
+    CORE,
+    MINIMAL,
+}
+
+internal data class EncoderTuningAttempt(
+    val profile: Int?,
+    val tier: EncoderTuningTier,
+    val includeLevel: Boolean = true,
+)
+
+internal fun videoEncoderTuningAttempts(avcProfile: Int?): List<EncoderTuningAttempt> = buildList {
+    add(EncoderTuningAttempt(avcProfile, EncoderTuningTier.FULL, includeLevel = avcProfile != null))
+    add(EncoderTuningAttempt(avcProfile, EncoderTuningTier.CORE, includeLevel = avcProfile != null))
+    if (avcProfile != null) {
+        add(EncoderTuningAttempt(avcProfile, EncoderTuningTier.CORE, includeLevel = false))
+        add(EncoderTuningAttempt(avcProfile, EncoderTuningTier.MINIMAL, includeLevel = false))
+    }
+    if (avcProfile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh) {
+        add(EncoderTuningAttempt(MediaCodecInfo.CodecProfileLevel.AVCProfileMain, EncoderTuningTier.CORE, includeLevel = true))
+        add(EncoderTuningAttempt(MediaCodecInfo.CodecProfileLevel.AVCProfileMain, EncoderTuningTier.CORE, includeLevel = false))
+        add(EncoderTuningAttempt(MediaCodecInfo.CodecProfileLevel.AVCProfileMain, EncoderTuningTier.MINIMAL, includeLevel = false))
+    }
+    add(EncoderTuningAttempt(null, EncoderTuningTier.MINIMAL, includeLevel = false))
 }
 
 internal fun supportsMain10(profiles: List<Int>): Boolean =

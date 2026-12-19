@@ -6,7 +6,7 @@ const params = new URLSearchParams(location.hash.slice(1));
 const session = params.get('session');
 const token = params.get('token');
 const requestedDelay = Number(params.get('delay') || 10);
-const delay = Number.isFinite(requestedDelay) ? Math.max(6, Math.min(30, requestedDelay)) : 10;
+const delay = Number.isFinite(requestedDelay) ? Math.max(5, Math.min(20, requestedDelay)) : 10;
 let hls = null;
 let waiting = true;
 let ended = false;
@@ -65,7 +65,7 @@ function connect() {
       maxLiveSyncPlaybackRate: 1,
       maxBufferLength: Math.max(40, delay + 10),
       maxMaxBufferLength: 90,
-      maxBufferSize: 96 * 1024 * 1024,
+      maxBufferSize: 256 * 1024 * 1024,
       backBufferLength: 10,
       lowLatencyMode: false,
       startFragPrefetch: true,

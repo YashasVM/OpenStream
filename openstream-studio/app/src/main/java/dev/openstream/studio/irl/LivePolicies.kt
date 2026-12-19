@@ -37,10 +37,19 @@ class ReconnectPolicy(
     fun remainingSeconds(): Long = ((retryAtMs - clock()).coerceAtLeast(0) + 999) / 1000
 }
 
-class AdaptiveBitratePolicy(val target: Int, private val clock: () -> Long = System::currentTimeMillis) {
+class AdaptiveBitratePolicy(
+    val target: Int,
+    private val minimum: Int = target / 2,
+    private val sustainSamples: Int = 2,
+    private val stepCooldownMs: Long = 3_000L,
+    private val recoveryHoldMs: Long = 5_000L,
+    private val recoveryStepPercent: Int = 10,
+    private val recoveryQueueLimit: Int = 5,
+    private val audioAndOverheadBps: Long = 0L,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
     var current: Int = target
         private set
-    private val minimum = target / 2
     private var healthySince: Long? = null
     private var lastAttempt: Long? = null
     private var congestedSamples = 0
@@ -51,23 +60,51 @@ class AdaptiveBitratePolicy(val target: Int, private val clock: () -> Long = Sys
         congestedSamples = 0
     }
 
-    fun sample(congested: Boolean, queuedFrames: Int, newDrops: Long, apply: (Int) -> Boolean): Int {
+    fun sample(
+        congested: Boolean,
+        queuedFrames: Int,
+        newDrops: Long,
+        measuredSentBitrate: Long = 0L,
+        awaitingChangeEvidence: Boolean = false,
+        urgentDownshift: Boolean = false,
+        apply: (Int) -> Boolean,
+    ): Int {
         val now = clock()
         val pressured = congested || newDrops > 0
-        congestedSamples = if (pressured) (congestedSamples + 1).coerceAtMost(2) else 0
-        if (pressured || queuedFrames > 5) healthySince = null
+        congestedSamples = if (pressured) (congestedSamples + 1).coerceAtMost(sustainSamples) else 0
+        if (pressured || queuedFrames > recoveryQueueLimit) healthySince = null
         else if (healthySince == null) healthySince = now
 
+        val shouldStepDown = (!awaitingChangeEvidence && congestedSamples >= sustainSamples) ||
+            (pressured && urgentDownshift)
+        val shouldRecover = !awaitingChangeEvidence && healthySince?.let { now - it >= recoveryHoldMs } == true
+
         val next = when {
-            congestedSamples >= 2 ->
-                (current * 85L / 100).toInt().coerceAtLeast(minimum)
-            healthySince?.let { now - it >= 5_000 } == true ->
-                (current + target / 10).coerceAtMost(target)
+            shouldStepDown -> {
+                val stepped = (current * 85L / 100).toInt()
+                val usableVideoGoodput = (measuredSentBitrate - audioAndOverheadBps).coerceAtLeast(0L)
+                val guided = if (usableVideoGoodput in minimum.toLong() until current.toLong()) {
+                    // Target 85% of sustained video goodput so backlog can drain cleanly without cliff-dropping.
+                    val throughputTarget = (usableVideoGoodput * 85L / 100).toInt()
+                    val floorPerStep = (current * 70L / 100).toInt()
+                    minOf(stepped, maxOf(throughputTarget, floorPerStep))
+                } else {
+                    stepped
+                }
+                guided.coerceAtLeast(minimum)
+            }
+            shouldRecover ->
+                (current + (target.toLong() * recoveryStepPercent / 100).toInt()).coerceAtMost(target)
             else -> current
         }
-        if (next != current && lastAttempt?.let { now - it < 3_000 } != true) {
+        if (next != current && lastAttempt?.let { now - it < stepCooldownMs } != true) {
             lastAttempt = now
-            if (apply(next)) current = next
+            val previous = current
+            if (apply(next)) {
+                current = next
+                congestedSamples = 0
+                if (next < previous) healthySince = null
+            }
         }
         return current
     }

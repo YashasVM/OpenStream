@@ -68,12 +68,9 @@ code { font: 500 12.5px var(--mono); }
 .ok { color: var(--ok); }
 .warn { color: var(--warn); }
 
-/* Brand: tally light */
-.tally { display: inline-block; flex: none; border-radius: 2px; background: var(--accent); box-shadow: 0 0 0 3px #ef5a0033; }
-.tally-sm { width: 6px; height: 6px; border-radius: 1.5px; box-shadow: 0 0 0 2.5px #ef5a002e; }
-.tally-md { width: 9px; height: 9px; }
-.tally.pulse { animation: tally 2.4s ease-in-out infinite; }
-@keyframes tally { 0%, 100% { box-shadow: 0 0 0 3px #ef5a0033; } 50% { box-shadow: 0 0 0 5px #ef5a0014, 0 0 14px #ef5a0066; } }
+.tally { display: inline-block; flex: none; width: 6px; height: 6px; border-radius: 1.5px; background: var(--accent); box-shadow: 0 0 0 2.5px #ef5a002e; }
+.brand-mark { flex: none; }
+.cmp .brand-mark { width: 22px; height: 22px; }
 
 .wordmark { display: inline-flex; align-items: center; gap: 10px; }
 .wordmark-text { font: 400 19px/1 var(--pixel); letter-spacing: -0.01em; color: var(--ink); }

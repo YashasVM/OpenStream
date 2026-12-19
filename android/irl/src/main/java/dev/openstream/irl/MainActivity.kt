@@ -2,6 +2,7 @@ package dev.openstream.irl
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -21,6 +22,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import dev.openstream.irl.camera.Camera2Controller
 import dev.openstream.irl.camera.CameraLens
+import dev.openstream.irl.encoder.MediaCodecVideoEncoder
 import java.io.File
 
 class MainActivity : Activity() {
@@ -33,7 +35,12 @@ class MainActivity : Activity() {
     private lateinit var queueText: TextView
     private lateinit var pairingInput: EditText
     private lateinit var start: Button
+    private lateinit var qualityButton: Button
+    private lateinit var bitrateLabel: TextView
     private lateinit var bitrateSlider: SeekBar
+    private lateinit var profileSummary: TextView
+    private var supportedProfiles: List<IrlVideoProfile> = IrlVideoProfile.entries
+    private var selectedProfile: IrlVideoProfile = IrlVideoProfile.FHD_60
     private var pairing: Pairing? = null
     private var lens = CameraLens.Back
     private var foreground = false
@@ -72,7 +79,7 @@ class MainActivity : Activity() {
         text("Camera → phone queue → HTTPS relay → OBS")
         val preview = SurfaceView(this).apply {
             contentDescription = "Camera preview"
-            holder.setFixedSize(1280, 720)
+            holder.setFixedSize(1920, 1080)
         }
         page.addView(preview, LinearLayout.LayoutParams(-1, dp(210)))
         camera = Camera2Controller(this, { preview.holder.surface }, { lens })
@@ -89,20 +96,38 @@ class MainActivity : Activity() {
         }
         page.addView(pairingInput)
         button(page, "Save pairing") { savePairing(pairingInput.text.toString()) }
-        val bitrateLabel = text("Video bitrate · 4 Mbps")
+        supportedProfiles = IrlVideoProfile.entries.filter {
+            MediaCodecVideoEncoder.isProfileSupported(it.width, it.height, it.fps, it.defaultMbps * 1_000_000)
+        }.ifEmpty { listOf(IrlVideoProfile.HD_30) }
+        val prefs = getSharedPreferences("capture_prefs", MODE_PRIVATE)
+        val savedProfileName = prefs.getString("profile", null)
+        selectedProfile = supportedProfiles.firstOrNull { it.name == savedProfileName }
+            ?: supportedProfiles.firstOrNull { it == IrlVideoProfile.FHD_60 }
+            ?: supportedProfiles.first()
+        val savedBitrateMbps = prefs.getInt("bitrate_mbps", selectedProfile.defaultMbps)
+            .coerceIn(selectedProfile.minMbps, selectedProfile.maxMbps)
+
+        qualityButton = button(page, "Quality · ${selectedProfile.label}") { showQualityPicker() }
+        bitrateLabel = text("Video bitrate · $savedBitrateMbps Mbps")
         bitrateSlider = SeekBar(this).apply {
-            min = 1; max = 12; progress = 4
+            min = selectedProfile.minMbps
+            max = selectedProfile.maxMbps
+            progress = savedBitrateMbps
             contentDescription = "Video bitrate in Mbps"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     bitrateLabel.text = "Video bitrate · $progress Mbps"
+                    if (fromUser) {
+                        getSharedPreferences("capture_prefs", MODE_PRIVATE).edit()
+                            .putInt("bitrate_mbps", progress).apply()
+                    }
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
                 override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
             })
         }
         page.addView(bitrateSlider)
-        text("H.264 720p30 + AAC · keyframes every second", 13f)
+        profileSummary = text(profileSummaryText(), 13f)
         start = button(page, "Start capture") { if (recording || starting) stopCapture() else requestStart() }
         val controls = LinearLayout(this).also { page.addView(it) }
         button(controls, "Front / back") {
@@ -187,15 +212,15 @@ class MainActivity : Activity() {
         val paired = pairing ?: return
         if (starting || recording || stopping || !foreground) return
         if (queue.run() != null) { showError("Wait for pending uploads to finish before starting a new run."); return }
-        errorVisible = false; starting = true; start.text = "Cancel start"; bitrateSlider.isEnabled = false
+        errorVisible = false; starting = true; start.text = "Cancel start"; bitrateSlider.isEnabled = false; qualityButton.isEnabled = false
         show("Opening relay run…")
         val generation = ++lifecycleGeneration
         uploader.start(paired, { onUi {
             if (generation != lifecycleGeneration || !foreground || !starting) { uploader.finishCancelledStart(); return@onUi }
-            capture.start(bitrateSlider.progress * 1_000_000) { onUi {
+            capture.start(selectedProfile, bitrateSlider.progress * 1_000_000) { onUi {
                 if (generation != lifecycleGeneration || !foreground || !starting) { stopCapture(); return@onUi }
                 starting = false; recording = true; start.text = "Stop capture"
-                show("Capturing. Saved segments upload in order.")
+                show("Capturing ${selectedProfile.label} at ${bitrateSlider.progress} Mbps. Disk cache uploads at full quality.")
             } }
         } }, { message -> onUi { if (generation == lifecycleGeneration) { starting = false; resetButton(); showError(message) } } })
     }
@@ -207,7 +232,32 @@ class MainActivity : Activity() {
         start.isEnabled = false; start.text = "Stopping…"
         capture.stop { onUi { stopping = false; resetButton(); if (!errorVisible) show("Capture stopped. Draining saved segments…") } }
     }
-    private fun resetButton() { start.text = "Start capture"; start.isEnabled = true; bitrateSlider.isEnabled = true }
+    private fun resetButton() { start.text = "Start capture"; start.isEnabled = true; bitrateSlider.isEnabled = true; qualityButton.isEnabled = true }
+    private fun profileSummaryText(): String =
+        "H.264 High VBR · ${selectedProfile.width}×${selectedProfile.height}@${selectedProfile.fps} + 192k AAC · 2s cache chunks · full-quality upload"
+    private fun showQualityPicker() {
+        if (recording || starting || stopping) return
+        val labels = supportedProfiles.map { "${it.label} · ${it.defaultMbps} Mbps default" }.toTypedArray()
+        val current = supportedProfiles.indexOf(selectedProfile).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("Video quality")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                selectedProfile = supportedProfiles[which]
+                qualityButton.text = "Quality · ${selectedProfile.label}"
+                bitrateSlider.min = selectedProfile.minMbps
+                bitrateSlider.max = selectedProfile.maxMbps
+                bitrateSlider.progress = selectedProfile.defaultMbps
+                bitrateLabel.text = "Video bitrate · ${selectedProfile.defaultMbps} Mbps"
+                profileSummary.text = profileSummaryText()
+                getSharedPreferences("capture_prefs", MODE_PRIVATE).edit()
+                    .putString("profile", selectedProfile.name)
+                    .putInt("bitrate_mbps", selectedProfile.defaultMbps)
+                    .apply()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
     private fun show(message: String) { state.text = message }
     private fun showError(message: String) { errorVisible = true; state.text = message }
     private fun onUi(action: () -> Unit) { ui.post { if (!destroyed) action() } }

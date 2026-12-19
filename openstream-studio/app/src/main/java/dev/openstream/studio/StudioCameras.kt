@@ -8,11 +8,14 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.TotalCaptureResult
 import android.os.Build
 import android.os.Handler
 import android.util.Range
+import android.util.Size
 import android.view.Surface
 import dev.openstream.studio.camera.logicalLensZoomRatios
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 data class StudioLensOption(val label: String, val cameraId: String, val zoomRatio: Float)
@@ -47,10 +50,42 @@ internal class StudioCameras(
     }
     private val open = mutableMapOf<SourceId, Open>()
     val backLenses: List<StudioLensOption> = runCatching { buildBackLenses() }.getOrDefault(emptyList())
+    private val capturedFrameCount = AtomicInteger(0)
+    @Volatile var activeCaptureSize: FrameSize? = null
+        private set
     private var wanted = emptyList<Target>()
     private var targetRevision = 0
     private var closed = false
     private var onClosed: (() -> Unit)? = null
+
+    fun drainCapturedFrames(): Int = capturedFrameCount.getAndSet(0)
+
+    fun supportsNative1080p60(): Boolean {
+        val camId = selectedBackCamera ?: backs.firstOrNull() ?: return false
+        val info = characteristics[camId] ?: return false
+        val map = info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return false
+        val sizes = map.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+        val has1080pAt60 = sizes.any { size ->
+            size.width >= 1920 && size.height >= 1080 &&
+                supportsSizeAtFps(map, size, 60)
+        }
+        val ranges = info.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+        return has1080pAt60 && ranges.any { it.upper >= 60 }
+    }
+
+    private fun supportsSizeAtFps(
+        map: android.hardware.camera2.params.StreamConfigurationMap,
+        size: Size,
+        fps: Int,
+    ): Boolean {
+        if (fps <= 30) return true
+        val minDurationNs = runCatching {
+            map.getOutputMinFrameDuration(SurfaceTexture::class.java, size)
+        }.getOrDefault(0L)
+        if (minDurationNs <= 0L) return true
+        val maxFps = 1_000_000_000.0 / minDurationNs.toDouble()
+        return maxFps >= fps - 1.0
+    }
 
     fun available(source: SourceId) = when (source) {
         SourceId.Back -> backs.isNotEmpty()
@@ -58,16 +93,23 @@ internal class StudioCameras(
         else -> true
     }
 
-    fun use(sources: List<Source>, policy: ThermalPolicy, fps: Int, concurrentPrimaryLimit: Int) {
+    fun use(
+        sources: List<Source>,
+        policy: ThermalPolicy,
+        fps: Int,
+        concurrentPrimaryLimit: Int,
+        requestedHeight: Int = STUDIO_HEIGHT,
+    ) {
         val cameras = sources.map { it.id }.filter { it == SourceId.Back || it == SourceId.Front }
         val dual = cameras.size == 2 && pair != null && policy.secondaryHeight != null
         val primary = cameras.firstOrNull()
+        val effectivePrimaryHeight = minOf(policy.primaryHeight, requestedHeight.coerceAtLeast(480))
         val targets = if (dual) cameras.mapIndexed { index, id ->
             Target(id, if (id == SourceId.Back) pair.back else pair.front,
-                if (index == 0) minOf(policy.primaryHeight, concurrentPrimaryLimit) else checkNotNull(policy.secondaryHeight), minOf(fps, 30))
+                if (index == 0) minOf(effectivePrimaryHeight, concurrentPrimaryLimit) else checkNotNull(policy.secondaryHeight), minOf(fps, 30))
         } else listOfNotNull(primary?.let { id ->
             (if (id == SourceId.Back) (selectedBackCamera ?: backs.firstOrNull()) else fronts.firstOrNull())?.let {
-                Target(id, it, if (fps > 30) minOf(policy.primaryHeight, 720) else policy.primaryHeight, fps)
+                Target(id, it, effectivePrimaryHeight, fps)
             }
         })
         if (wanted == targets) return
@@ -197,12 +239,21 @@ internal class StudioCameras(
     private fun start(target: Target) {
         val info = characteristics.getValue(target.camera)
         val input = textures.getValue(target.source)
-        val sizes = info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?.getOutputSizes(SurfaceTexture::class.java).orEmpty()
-        val size = chooseCameraSize(sizes.map { FrameSize(it.width, it.height) }, target.height)
+        val map = info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val allSizes = map?.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+        val rateMatched = if (map != null && target.fps > 30) {
+            allSizes.filter { supportsSizeAtFps(map, it, target.fps) }.ifEmpty { allSizes.toList() }
+        } else {
+            allSizes.toList()
+        }
+        val size = chooseCameraSize(rateMatched.map { FrameSize(it.width, it.height) }, target.height)
+            ?: chooseCameraSize(allSizes.map { FrameSize(it.width, it.height) }, target.height)
         if (size == null) {
             failed(target)
             return
+        }
+        if (target.source == wanted.firstOrNull()?.source) {
+            activeCaptureSize = size
         }
         input.configure(size.width, size.height, info.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
             target.source == SourceId.Front)
@@ -279,6 +330,8 @@ internal class StudioCameras(
                 set(CaptureRequest.SCALER_ROTATE_AND_CROP, CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
             }
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
+            applyStabilization(this, info)
+            applyThermalIspTuning(this, info)
             if (state.target.source == SourceId.Back) {
                 val range = zoomRangeFor(SourceId.Back)
                 val z = zoomRatio.coerceIn(range.start, range.endInclusive)
@@ -296,7 +349,53 @@ internal class StudioCameras(
                 }
             }
         }
-        session.setRepeatingRequest(request.build(), null, handler)
+        val callback = if (state.target.source == wanted.firstOrNull()?.source) {
+            object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult,
+                ) {
+                    capturedFrameCount.incrementAndGet()
+                }
+            }
+        } else null
+        session.setRepeatingRequest(request.build(), callback, handler)
+    }
+
+    private fun applyStabilization(builder: CaptureRequest.Builder, info: CameraCharacteristics) {
+        // Prefer OIS when present; otherwise use video/preview stabilization. Never force both together.
+        val oisModes = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: intArrayOf()
+        if (CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON in oisModes) {
+            builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            return
+        }
+        val eisModes = info.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
+        val chosenEis = when {
+            Build.VERSION.SDK_INT >= 33 &&
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION in eisModes ->
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON in eisModes ->
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            else -> null
+        }
+        if (chosenEis != null) {
+            builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, chosenEis)
+        }
+    }
+
+    private fun applyThermalIspTuning(builder: CaptureRequest.Builder, info: CameraCharacteristics) {
+        // Use FAST (single-pass hardware) edge & noise reduction so the ISP never engages
+        // heavy multi-frame HQ denoise that overheats the SoC during continuous 1080p60 IRL.
+        val nrModes = info.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf()
+        if (CaptureRequest.NOISE_REDUCTION_MODE_FAST in nrModes) {
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+        }
+        val edgeModes = info.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: intArrayOf()
+        if (CaptureRequest.EDGE_MODE_FAST in edgeModes) {
+            builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+        }
     }
 
     private fun fail(state: Open, device: CameraDevice) {

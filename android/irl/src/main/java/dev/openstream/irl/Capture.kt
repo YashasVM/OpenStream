@@ -13,6 +13,30 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+internal enum class IrlVideoProfile(
+    val label: String,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val defaultMbps: Int,
+    val minMbps: Int,
+    val maxMbps: Int,
+) {
+    UHD_30("4K 30fps (Best)", 3840, 2160, 30, defaultMbps = 32, minMbps = 12, maxMbps = 45),
+    FHD_60("1080p 60fps (Smooth)", 1920, 1080, 60, defaultMbps = 20, minMbps = 8, maxMbps = 35),
+    FHD_30("1080p 30fps (Crisp)", 1920, 1080, 30, defaultMbps = 16, minMbps = 6, maxMbps = 30),
+    HD_60("720p 60fps", 1280, 720, 60, defaultMbps = 10, minMbps = 4, maxMbps = 20),
+    HD_30("720p 30fps", 1280, 720, 30, defaultMbps = 8, minMbps = 2, maxMbps = 16);
+
+    companion object {
+        const val KEYFRAME_INTERVAL_SECONDS = 2
+        const val DEFAULT_CACHE_SECONDS = 10
+        const val MIN_CACHE_SECONDS = 5
+        const val MAX_CACHE_SECONDS = 20
+        const val MAX_SEGMENT_BYTES = 32 * 1024 * 1024
+    }
+}
+
 internal class Capture(private val context: Context, private val camera: Camera2Controller,
                        private val queue: DiskQueue, private val status: (String) -> Unit,
                        private val failed: (String) -> Unit) {
@@ -32,21 +56,28 @@ internal class Capture(private val context: Context, private val camera: Camera2
             }
         }, 1, 1, TimeUnit.SECONDS)
     }
-    fun start(bitrate: Int, ready: () -> Unit) {
+    fun start(profile: IrlVideoProfile, bitrate: Int, ready: () -> Unit) {
         lifecycle.execute {
             try {
                 videoPtsOffset = null
                 muxWorker.submit { segmenter = Segmenter(queue) }.get()
                 accepting = true
-                video = MediaCodecVideoEncoder(CodecPreference.ForceAvc, 1280, 720, 30, bitrate, 1) { deliver(it, false) }
+                video = MediaCodecVideoEncoder(
+                    CodecPreference.ForceAvc,
+                    profile.width,
+                    profile.height,
+                    profile.fps,
+                    bitrate,
+                    IrlVideoProfile.KEYFRAME_INTERVAL_SECONDS,
+                ) { deliver(it, false) }
                 audio = MediaCodecAudioEncoder(context) { deliver(it, true) }
                 video!!.start()
                 audio!!.start()
-                camera.startStreaming(video!!.inputSurface())
+                camera.startStreaming(video!!.inputSurface(), profile.fps)
                 ready()
             } catch (_: Exception) {
                 accepting = false
-                failed("Could not start camera/microphone encoding. Check permissions and hardware support.")
+                failed("Could not start ${profile.label} encoding. Try a lower resolution or check permissions.")
                 stop()
             }
         }
@@ -54,7 +85,7 @@ internal class Capture(private val context: Context, private val camera: Camera2
     private fun deliver(unit: EncodedAccessUnit, audio: Boolean) {
         if (!accepting) return
         if (unit.encoderFailure) { fail("Encoder failed. Capture stopped; queued video is retained."); return }
-        if (waitingBytes.addAndGet(unit.data.size.toLong()) > 12 * 1024 * 1024) {
+        if (waitingBytes.addAndGet(unit.data.size.toLong()) > 48 * 1024 * 1024) {
             waitingBytes.addAndGet(-unit.data.size.toLong())
             fail("Capture processing queue full. Capture stopped; queued video is retained.")
             return
@@ -122,7 +153,7 @@ internal class Capture(private val context: Context, private val camera: Camera2
             }
             pending.add(Frame(unit, audio))
             pendingBytes += unit.data.size
-            check(pendingBytes <= 8 * 1024 * 1024) { "Encoder interleave queue full" }
+            check(pendingBytes <= 32 * 1024 * 1024) { "Encoder interleave queue full" }
             val watermark = minOf(latestAudio, latestVideo)
             while (pending.isNotEmpty() && pending.peek()!!.unit.presentationTimeUs <= watermark) process(pending.remove())
             if (latestAudio != Long.MIN_VALUE && latestVideo != Long.MIN_VALUE) {
@@ -147,7 +178,7 @@ internal class Capture(private val context: Context, private val camera: Camera2
             }
             check(pts - segmentPts <= 5_900_000) { "Encoder keyframe interval exceeded relay segment limit" }
             val output = mux.write(unit.data, pts - basePts, unit.flags, frame.audio)
-            check(bytes.size() + output.size <= 8 * 1024 * 1024) { "Segment exceeds upload limit" }
+            check(bytes.size() + output.size <= IrlVideoProfile.MAX_SEGMENT_BYTES) { "Segment exceeds upload limit" }
             bytes.write(output)
             lastPts = maxOf(lastPts, pts)
         }

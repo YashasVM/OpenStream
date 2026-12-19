@@ -72,6 +72,7 @@ class IrlSession(
     private val mediaClock: () -> MediaClockSample,
     private val onHud: (LiveHud) -> Unit,
     private val onRunEnded: (run: Long) -> Unit = {},
+    private val cameraMetrics: () -> Pair<Int, Int> = { 0 to 0 },
     random: () -> Double = { kotlin.random.Random.nextDouble() },
 ) {
     private val reconnect = ReconnectPolicy(clock, random)
@@ -93,6 +94,14 @@ class IrlSession(
     private var cancelRetry: (() -> Unit)? = null
     private var cancelConnectTimeout: (() -> Unit)? = null
     private var cancelTick: (() -> Unit)? = null
+    private var cancelDrain: (() -> Unit)? = null
+    private var deferredConnect = false
+    private var deferredConnectDeadlineMs = 0L
+    @Volatile private var delayCache: LiveDelayCache? = null
+    private var lastCacheBacklogMs = 0L
+    private var pendingBitrateChangePtsUs: Long? = null
+    private var pendingBitrateReachedAtMs: Long? = null
+    private var stalledTicks = 0
     private var lastFrameCount = 0L
     private var lastTickMs = 0L
     private var networkKnown = false
@@ -155,7 +164,7 @@ class IrlSession(
         when (hud.status) {
             is LiveStatus.Live -> if (switched) reconnectNow("Network changed")
             is LiveStatus.Connecting, is LiveStatus.Reconnecting ->
-                if (switched || previous == null) reconnectNow("Network changed")
+                if (!deferredConnect && (switched || previous == null)) reconnectNow("Network changed")
             else -> Unit
         }
     }
@@ -171,8 +180,17 @@ class IrlSession(
             return
         }
         val quality = next.quality
-        val video = LiveVideoParams(quality.width, quality.height, quality.fps, quality.bitrate(next.platform), KEYFRAME_SECONDS)
-        val requestedAudio = LiveAudioParams(sampleRate = 48_000, channelCount = 2, bitrate = 128_000)
+        val cacheSeconds = next.normalizedCacheSeconds
+        val video = LiveVideoParams(
+            width = quality.width,
+            height = quality.height,
+            fps = quality.fps,
+            bitrate = quality.bitrate(next.platform),
+            keyframeIntervalSeconds = KEYFRAME_SECONDS,
+            highQualityMode = cacheSeconds > 0,
+            preferVbr = next.preferVbr,
+        )
+        val requestedAudio = LiveAudioParams(sampleRate = 48_000, channelCount = 2, bitrate = 192_000)
         // Connecting replaces the previous status before media starts, so no
         // HUD of this run ever carries the old Idle/Error.
         publish(
@@ -189,12 +207,18 @@ class IrlSession(
                 congested = false,
                 droppedThisSample = 0,
                 statsSampled = false,
+                cacheTargetSeconds = cacheSeconds,
+                cacheBufferedMs = 0,
+                cacheBufferedBytes = 0,
+                cacheDroppedGops = 0,
+                cachePrimed = cacheSeconds == 0,
             ),
         )
         val mediaGen = ++mediaGeneration
         videoConfig = null
         audioConfig = null
         videoFrames.set(0)
+        delayCache = if (cacheSeconds > 0) LiveDelayCache(targetDelayMs = cacheSeconds * 1_000L) else null
         val audio = try {
             media.start(
                 video,
@@ -204,6 +228,7 @@ class IrlSession(
             )
         } catch (_: Exception) {
             mediaGeneration++
+            delayCache = null
             runCatching { media.stop() }
             // Fixed text: HUD errors are shown on screen and must never echo free-form exception text.
             end(LiveStatus.Error(START_FAILED))
@@ -213,14 +238,55 @@ class IrlSession(
         publishUrl = url
         videoParams = video
         audioParams = audio ?: requestedAudio.copy(enabled = false)
-        bitrate = AdaptiveBitratePolicy(video.bitrate, clock)
+        // Cache mode uses delay-aware ABR: absorbs brief cellular dips at full bitrate
+        // inside the 60s outage cache, steps down only on sustained deficit or near-overflow,
+        // waits for the new bitrate to exit the cache before cutting again, and recovers smoothly.
+        val mobileFloor = minOf(video.bitrate / 2, maxOf(1_500_000, video.bitrate / 6))
+        val lowWatermark = rtmpQueueLowWatermark(rtmpQueueThreshold(video.fps, audioParams))
+        val audioAndOverhead = (if (audioParams.enabled) audioParams.bitrate.toLong() else 0L) + 100_000L
+        bitrate = if (cacheSeconds > 0) {
+            AdaptiveBitratePolicy(
+                target = video.bitrate,
+                minimum = mobileFloor,
+                sustainSamples = 12,
+                stepCooldownMs = 6_000L,
+                recoveryHoldMs = 15_000L,
+                recoveryStepPercent = 10,
+                recoveryQueueLimit = lowWatermark,
+                audioAndOverheadBps = audioAndOverhead,
+                clock = clock,
+            )
+        } else {
+            AdaptiveBitratePolicy(
+                target = video.bitrate,
+                minimum = mobileFloor,
+                recoveryStepPercent = 15,
+                recoveryQueueLimit = lowWatermark,
+                audioAndOverheadBps = audioAndOverhead,
+                clock = clock,
+            )
+        }
         appliedBitrate = video.bitrate
         liveSinceMs = null
         reconnect.reset()
         lastNetworkId = networkId
         lastFrameCount = 0
         lastTickMs = clock()
-        connect()
+        lastCacheBacklogMs = 0L
+        pendingBitrateChangePtsUs = null
+        pendingBitrateReachedAtMs = null
+        stalledTicks = 0
+        if (delayCache != null) {
+            // Defer opening RTMP/SRT until the cache is ~2s away from primed so ingests
+            // (YouTube/Twitch) never disconnect an idle publisher during a 10–20s fill.
+            deferredConnect = true
+            deferredConnectDeadlineMs = clock() + cacheSeconds * 1_000L + 5_000L
+            scheduleDrain()
+        } else {
+            deferredConnect = false
+            deferredConnectDeadlineMs = 0L
+            connect()
+        }
         scheduleTick()
     }
 
@@ -237,11 +303,19 @@ class IrlSession(
         cancelRetry?.invoke(); cancelRetry = null
         cancelConnectTimeout?.invoke(); cancelConnectTimeout = null
         cancelTick?.invoke(); cancelTick = null
+        cancelDrain?.invoke(); cancelDrain = null
+        deferredConnect = false
         dropTransport()
         if (active) {
             mediaGeneration++
             runCatching { media.stop() }
         }
+        delayCache?.clear()
+        delayCache = null
+        lastCacheBacklogMs = 0L
+        pendingBitrateChangePtsUs = null
+        pendingBitrateReachedAtMs = null
+        stalledTicks = 0
         settings = null
         publishUrl = null
         videoParams = null
@@ -296,11 +370,19 @@ class IrlSession(
         cancelConnectTimeout?.invoke(); cancelConnectTimeout = null
         reconnect.reset()
         bitrate?.resetObservations()
+        pendingBitrateChangePtsUs = null
+        pendingBitrateReachedAtMs = null
+        stalledTicks = 0
         // Transports may drop units sent before they connect (SRT), so replay.
         replayConfig(connected)
         // Every connection starts its own timeline at the next keyframe.
+        val cache = delayCache
+        cache?.onTransportReconnected()
         link = LiveLink(connected, LiveTimeline(mediaClock))
-        media.requestKeyframe()
+        // Only request a fresh encoder keyframe if there is no cache or no cached IDR ready.
+        if (cache == null || !cache.snapshot().hasKeyframe) {
+            media.requestKeyframe()
+        }
         val started = liveSinceMs ?: clock().also { liveSinceMs = it }
         publish(hud.copy(status = LiveStatus.Live(started)))
     }
@@ -337,6 +419,7 @@ class IrlSession(
 
     private fun dropTransport() {
         cancelConnectTimeout?.invoke(); cancelConnectTimeout = null
+        stalledTicks = 0
         link = null
         val old = transport ?: return
         transport = null
@@ -385,8 +468,19 @@ class IrlSession(
             return
         }
         videoFrames.incrementAndGet()
+        val cache = delayCache
+        if (cache != null) {
+            cache.enqueue(unit, isVideo = true, nowMs = clock(), clockSample = mediaClock())
+            return
+        }
         val target = link ?: return
         val keyframe = unit.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+        if (!target.timeline.started) {
+            if (!keyframe) return
+            if (!target.transport.trySendVideo(unit.copy(presentationTimeUs = 0L))) return
+            target.timeline.video(unit.presentationTimeUs, keyframe = true)
+            return
+        }
         val pts = target.timeline.video(unit.presentationTimeUs, keyframe) ?: return
         target.transport.sendVideo(unit.copy(presentationTimeUs = pts))
     }
@@ -402,9 +496,72 @@ class IrlSession(
             onConfigUnit(mediaGen)
             return
         }
+        val cache = delayCache
+        if (cache != null) {
+            cache.enqueue(unit, isVideo = false, nowMs = clock(), clockSample = mediaClock())
+            return
+        }
         val target = link ?: return
         val pts = target.timeline.audio(unit.presentationTimeUs) ?: return
         target.transport.sendAudio(unit.copy(presentationTimeUs = pts))
+    }
+
+    private fun scheduleDrain() {
+        cancelDrain = scheduler.schedule(DRAIN_MS) {
+            cancelDrain = null
+            if (!active || delayCache == null) return@schedule
+            drainCache()
+            scheduleDrain()
+        }
+    }
+
+    private fun drainCache() {
+        val cache = delayCache ?: return
+        val now = clock()
+        if (deferredConnect) {
+            val connectLeadMs = (cache.targetDelayMs - CONNECT_LEAD_MS).coerceAtLeast(0L)
+            if (cache.snapshot().bufferedMs >= connectLeadMs || now >= deferredConnectDeadlineMs) {
+                deferredConnect = false
+                connect()
+            }
+            return
+        }
+        val target = link ?: return
+        val congested = runCatching { target.transport.isCongested() }.getOrDefault(false)
+        val ready = cache.drainReady(
+            nowMs = now,
+            transportConnected = true,
+            transportCongested = congested,
+            maxFrames = 16,
+        )
+        for (index in ready.indices) {
+            val entry = ready[index]
+            if (entry.isVideo) {
+                val keyframe = entry.unit.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                if (!target.timeline.started) {
+                    if (!keyframe) continue
+                    // Confirm the sender actually accepted the opening IDR before committing
+                    // the timeline (RootEncoder starts its sender right after onConnectionSuccess).
+                    if (!target.transport.trySendVideo(entry.unit.copy(presentationTimeUs = 0L))) {
+                        cache.requeueFront(ready.subList(index, ready.size))
+                        return
+                    }
+                    target.timeline.video(entry.unit.presentationTimeUs, keyframe = true, entry.clockSample)
+                    continue
+                }
+                if (entry.discontinuityUs > 0L) {
+                    target.timeline.adjustForDiscontinuity(entry.discontinuityUs)
+                }
+                val pts = target.timeline.video(entry.unit.presentationTimeUs, keyframe, entry.clockSample) ?: continue
+                target.transport.sendVideo(entry.unit.copy(presentationTimeUs = pts))
+            } else {
+                if (entry.discontinuityUs > 0L) {
+                    target.timeline.adjustForDiscontinuity(entry.discontinuityUs)
+                }
+                val pts = target.timeline.audio(entry.unit.presentationTimeUs, entry.clockSample) ?: continue
+                target.transport.sendAudio(entry.unit.copy(presentationTimeUs = pts))
+            }
+        }
     }
 
     private fun scheduleTick() {
@@ -423,22 +580,85 @@ class IrlSession(
         val fps = ((frames - lastFrameCount) * 1000 / elapsed).toInt()
         lastFrameCount = frames
         lastTickMs = now
-        var next = hud.copy(fps = fps)
+        val (camFrames, camHeight) = runCatching { cameraMetrics() }.getOrDefault(0 to 0)
+        val camFps = (camFrames * 1000L / elapsed).toInt()
+        var next = hud.copy(
+            fps = fps,
+            cameraFps = camFps,
+            cameraHeight = if (camHeight > 0) camHeight else hud.cameraHeight,
+        )
+        val cacheSnap = delayCache?.snapshot()
         val live = liveTransport
         if (live != null && hud.status is LiveStatus.Live) {
             val stats = runCatching { live.stats() }.getOrNull()
             if (stats != null) {
                 val newDrops = (stats.droppedVideoFrames - lastDropped).coerceAtLeast(0)
                 lastDropped = stats.droppedVideoFrames
+                val backlogMs = cacheSnap?.backlogMs ?: 0L
+                val cacheGrowing = cacheSnap != null && cacheSnap.primed &&
+                    backlogMs >= 5_000L && backlogMs > lastCacheBacklogMs + 200L
+                val nearTimeOverflow = cacheSnap != null && cacheSnap.maxBufferMs > 0L &&
+                    (cacheSnap.maxBufferMs - cacheSnap.bufferedMs) <= 10_000L
+                val nearByteOverflow = cacheSnap != null && cacheSnap.maxBufferBytes > 0L &&
+                    cacheSnap.bufferedBytes >= (cacheSnap.maxBufferBytes * 85L) / 100L
+                val nearOverflow = cacheSnap != null && cacheSnap.primed &&
+                    (nearTimeOverflow || nearByteOverflow) &&
+                    stats.sentBitrate > 0L
+                lastCacheBacklogMs = backlogMs
+
+                // Wait until a previous bitrate change exits the delay cache + 3s of fresh
+                // measurements before allowing another ABR step, preventing lag-induced death spirals.
+                val pendingPts = pendingBitrateChangePtsUs
+                if (pendingPts != null && cacheSnap != null) {
+                    if (cacheSnap.lastDrainedVideoPtsUs >= pendingPts) {
+                        val reachedAt = pendingBitrateReachedAtMs ?: now.also { pendingBitrateReachedAtMs = it }
+                        if (now - reachedAt >= ABR_EVIDENCE_SETTLE_MS) {
+                            pendingBitrateChangePtsUs = null
+                            pendingBitrateReachedAtMs = null
+                        }
+                    }
+                } else if (cacheSnap == null) {
+                    pendingBitrateChangePtsUs = null
+                    pendingBitrateReachedAtMs = null
+                }
+
+                // Silent cellular TCP blackhole watchdog: if zero bytes leave the socket while
+                // eligible media is waiting for STALL_RECONNECT_TICKS consecutive seconds,
+                // reconnect now instead of hanging on Android's 60-120s TCP timeout.
+                val eligibleWaiting = stats.queuedFrames > 0 || (cacheSnap?.hasEligibleMedia == true)
+                val stalled = stats.sentBitrate == 0L && eligibleWaiting
+                stalledTicks = if (stalled) stalledTicks + 1 else 0
+                if (stalledTicks >= STALL_RECONNECT_TICKS) {
+                    reconnectNow("Upload stalled")
+                    return
+                }
+
+                val abrCongested = if (cacheSnap != null) {
+                    (stats.congested && backlogMs >= 3_000L) || cacheGrowing || nearOverflow
+                } else {
+                    stats.congested
+                }
                 bitrate?.let { policy ->
                     appliedBitrate = policy.sample(
-                        stats.congested, stats.queuedFrames, newDrops, media::setVideoBitrate,
-                    )
+                        congested = abrCongested,
+                        queuedFrames = stats.queuedFrames,
+                        newDrops = newDrops,
+                        measuredSentBitrate = stats.sentBitrate,
+                        awaitingChangeEvidence = pendingBitrateChangePtsUs != null,
+                        urgentDownshift = nearOverflow,
+                    ) { nextRate ->
+                        val ok = media.setVideoBitrate(nextRate)
+                        if (ok && cacheSnap != null && cacheSnap.latestVideoPtsUs != Long.MIN_VALUE) {
+                            pendingBitrateChangePtsUs = cacheSnap.latestVideoPtsUs
+                            pendingBitrateReachedAtMs = null
+                        }
+                        ok
+                    }
                 }
                 next = next.copy(
                     sentBitrate = stats.sentBitrate,
                     queuedFrames = stats.queuedFrames,
-                    congested = stats.congested,
+                    congested = stats.congested || cacheGrowing || nearOverflow,
                     droppedThisSample = newDrops,
                     statsSampled = true,
                     droppedFrames = next.droppedFrames + newDrops,
@@ -447,13 +667,23 @@ class IrlSession(
             } else {
                 next = next.withoutTransportStats()
                 bitrate?.resetObservations()
+                stalledTicks = 0
             }
         } else {
             next = next.withoutTransportStats()
+            stalledTicks = 0
         }
         val status = next.status
         if (status is LiveStatus.Reconnecting && cancelRetry != null) {
             next = next.copy(status = status.copy(retryInSeconds = reconnect.remainingSeconds()))
+        }
+        cacheSnap?.let { snap ->
+            next = next.copy(
+                cacheBufferedMs = snap.bufferedMs,
+                cacheBufferedBytes = snap.bufferedBytes,
+                cacheDroppedGops = snap.droppedGops,
+                cachePrimed = snap.primed,
+            )
         }
         publish(next)
     }
@@ -472,7 +702,11 @@ class IrlSession(
         const val NO_RUN = 0L
         const val KEYFRAME_SECONDS = 2
         const val TICK_MS = 1000L
+        const val DRAIN_MS = 16L
+        const val CONNECT_LEAD_MS = 2_000L
         const val CONNECT_TIMEOUT_MS = 20_000L
+        const val STALL_RECONNECT_TICKS = 8
+        const val ABR_EVIDENCE_SETTLE_MS = 3_000L
         const val START_FAILED = "Could not start the camera or encoder."
     }
 }
