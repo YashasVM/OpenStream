@@ -112,4 +112,34 @@ class AdaptiveBitrateControllerTest {
         assertTrue("Expected dynamic step-down to 720p under sustained collapse", steppedTo720)
         assertEquals(1280 to 720, control.currentResolution)
     }
+
+    @Test fun cleanPathRegainsFullQualityAfterADeepFade() {
+        val controller = AdaptiveBitrateController(12_000_000, initialBitrate = 250_000)
+        for (n in 0..96) controller.evaluate(sample(n), n * 250L)
+        assertEquals(12_000_000, controller.currentBitrate)
+    }
+
+    @Test fun queueGrowthRevertsRecentProbeAndDelaysRetry() {
+        val controller = AdaptiveBitrateController(12_000_000, initialBitrate = 4_000_000)
+        for (n in 0..6) controller.update(sample(n), n * 250L)
+        assertEquals(4_600_000, controller.currentBitrate)
+        assertEquals(4_000_000, controller.update(sample(7).copy(sendBufferMs = 90.0), 1750))
+        for (n in 8..26) assertNull(controller.update(sample(n), n * 250L))
+        assertEquals(4_240_000, controller.update(sample(27), 6750))
+    }
+
+    @Test fun severeDropsStillTakePriorityDuringAProbe() {
+        val controller = AdaptiveBitrateController(12_000_000, initialBitrate = 4_000_000)
+        for (n in 0..7) controller.update(sample(n), n * 250L)
+        assertEquals(2_300_000, controller.update(sample(8, srtDrops = 1), 2000))
+    }
+
+    @Test fun acceleratedGrowthNeedsHeadroomAndContinuousFeedback() {
+        val controller = AdaptiveBitrateController(12_000_000, initialBitrate = 4_000_000)
+        for (n in 0..12) controller.update(sample(n), n * 250L)
+        assertEquals(5_290_000, controller.currentBitrate)
+        for (n in 13..15) assertNull(controller.update(sample(n, estBwMbps = 6.0), n * 250L))
+        assertNull(controller.update(sample(16), 6000))
+        assertEquals(5_290_000, controller.currentBitrate)
+    }
 }

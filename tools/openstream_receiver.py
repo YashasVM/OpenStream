@@ -92,10 +92,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("--port below 1024 requires admin/root privileges; use --port >= 1024 or run elevated")
     if not 20 <= args.latency_ms <= 1000:
         parser.error("--latency-ms must be between 20 and 1000")
-    elif not 80 <= args.latency_ms <= 200:
+    elif args.latency_ms < 40:
         print(
             f"warning: --latency-ms {args.latency_ms} is outside the OBS/Android spec range "
-            "80-200 ms; OBS/Android clamp latency to 80-200 ms",
+            "40-1000 ms. OBS and Android clamp latency to this range",
             file=sys.stderr,
         )
 

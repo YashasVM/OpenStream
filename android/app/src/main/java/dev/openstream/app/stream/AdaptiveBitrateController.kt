@@ -87,6 +87,9 @@ class AdaptiveBitrateController(
     private var lastChangeMs = Long.MIN_VALUE
     private var lastKeyframeRequestMs = Long.MIN_VALUE
     private var healthySinceMs = Long.MIN_VALUE
+    private var rateBeforeProbe = 0
+    private var cleanProbes = 0
+    private var retryProbeAfterMs = 0L
     private var badSamples = 0
     private var lowBitrateSamples = 0
     private var baselineRtt = Double.POSITIVE_INFINITY
@@ -118,6 +121,9 @@ class AdaptiveBitrateController(
             previous = sample
             lastSampleMs = nowMs
             healthySinceMs = nowMs
+            rateBeforeProbe = 0
+            cleanProbes = 0
+            retryProbeAfterMs = 0L
             badSamples = 0
             lowBitrateSamples = 0
             lowResSamples = 0
@@ -133,6 +139,11 @@ class AdaptiveBitrateController(
 
         if (nowMs <= lastSampleMs || nowMs - lastSampleMs < MIN_SAMPLE_INTERVAL_MS) {
             return AdaptiveDecision()
+        }
+        if (nowMs - lastSampleMs > 4 * MIN_SAMPLE_INTERVAL_MS) {
+            // No delivery evidence while the ticker was suspended.
+            cleanProbes = 0
+            healthySinceMs = nowMs
         }
         previous = sample
         lastSampleMs = nowMs
@@ -223,7 +234,16 @@ class AdaptiveBitrateController(
             Long.MAX_VALUE
         }
 
+        // Undo a recent increase at the first sign of queue growth. Severe
+        // congestion still takes the normal emergency cut, even mid-probe.
+        val failedProbe = rateBeforeProbe > 0 && sinceChange <= PROBE_SETTLE_MS &&
+            !severe && (moderate || earlyDelayWarning)
         val nextBitrate = when {
+            failedProbe -> {
+                congestionCeilingBitrate = rateBeforeProbe
+                retryProbeAfterMs = nowMs + PROBE_RETRY_MS
+                rateBeforeProbe
+            }
             severe && sinceChange >= PANIC_COOLDOWN_MS -> {
                 congestionCeilingBitrate = minOf(congestionCeilingBitrate, (currentBitrate.toLong() * 85 / 100).toInt().coerceAtLeast(minBitrate))
                 val halved = currentBitrate.toLong() / 2L
@@ -237,11 +257,21 @@ class AdaptiveBitrateController(
             earlyDelayWarning && badSamples >= 2 && sinceChange >= EARLY_COOLDOWN_MS -> {
                 (currentBitrate.toLong() * 88L / 100L).coerceIn(minBitrate.toLong(), maxBitrate.toLong()).toInt()
             }
-            healthy && currentBitrate < maxBitrate -> {
+            healthy && currentBitrate < maxBitrate && nowMs >= retryProbeAfterMs -> {
                 val belowCeiling = currentBitrate < (congestionCeilingBitrate.toLong() * 85L / 100L)
-                val requiredHealthyMs = if (belowCeiling) FAST_RECOVERY_WINDOW_MS else PROBE_RECOVERY_WINDOW_MS
+                // Two clean increases give evidence the path has opened up.
+                // Accelerate only with bandwidth headroom or no estimate.
+                val acceleratedStep = maxOf(100_000L, currentBitrate.toLong() / 4L)
+                val accelerate = cleanProbes >= 2 && currentBitrate + acceleratedStep <= estimatedCapBps
+                val requiredHealthyMs = when {
+                    accelerate -> OPEN_PATH_WINDOW_MS
+                    belowCeiling -> FAST_RECOVERY_WINDOW_MS
+                    else -> PROBE_RECOVERY_WINDOW_MS
+                }
                 if (nowMs - healthySinceMs >= requiredHealthyMs && sinceChange >= requiredHealthyMs) {
-                    val step = if (belowCeiling) {
+                    val step = if (accelerate) {
+                        acceleratedStep
+                    } else if (belowCeiling) {
                         maxOf(100_000L, currentBitrate.toLong() * 15L / 100L)
                     } else {
                         maxOf(75_000L, currentBitrate.toLong() * 6L / 100L)
@@ -260,7 +290,15 @@ class AdaptiveBitrateController(
             else -> currentBitrate
         }
 
+        if (!healthy || earlyDelayWarning) cleanProbes = 0
         val changedBitrate = if (nextBitrate != currentBitrate) {
+            if (nextBitrate > currentBitrate) {
+                rateBeforeProbe = currentBitrate
+                cleanProbes++
+            } else {
+                rateBeforeProbe = 0
+                cleanProbes = 0
+            }
             currentBitrate = nextBitrate
             lastChangeMs = nowMs
             badSamples = 0
@@ -352,6 +390,9 @@ class AdaptiveBitrateController(
         private const val PANIC_COOLDOWN_MS = 350L
         private const val MODERATE_COOLDOWN_MS = 600L
         private const val EARLY_COOLDOWN_MS = 800L
+        private const val PROBE_SETTLE_MS = 1_500L
+        private const val PROBE_RETRY_MS = 5_000L
+        private const val OPEN_PATH_WINDOW_MS = 750L
         private const val FAST_RECOVERY_WINDOW_MS = 1_500L
         private const val PROBE_RECOVERY_WINDOW_MS = 2_500L
         private const val KEYFRAME_COOLDOWN_MS = 600L
