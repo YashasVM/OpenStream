@@ -39,8 +39,25 @@ class SrtLiveTransportTest {
         val events = mutableListOf<String>()
         val failures = mutableListOf<LiveFailure>()
         override fun onConnected() { events += "connected" }
+        override fun onKeyframeNeeded() { events += "keyframe" }
         override fun onFailed(reason: String, failure: LiveFailure) { events += reason; failures += failure }
         override fun onDisconnected() { events += "disconnected" }
+    }
+
+    @Test fun shedVideoRequestsRecoveryOnceAndKeepsThePublisherConnected() {
+        val backend = Backend()
+        val transport = SrtLiveTransport(backend, { it() }) { 0 }
+        val listener = Listener()
+        transport.connect(url, video, audio, listener)
+        backend.result = SrtSendResult(false, 1, requestKeyframe = true)
+        transport.sendVideo(unit.copy(flags = 0))
+        backend.result = SrtSendResult(false, 1)
+        transport.sendVideo(unit.copy(flags = 0))
+        backend.result = SrtSendResult(true, 1)
+        transport.sendVideo(unit)
+        assertEquals(listOf("connected", "keyframe"), listener.events)
+        assertEquals(3, backend.videos.size)
+        assertTrue(listener.failures.isEmpty())
     }
 
     @Test fun connectIsScheduledAndMediaIncludingCodecConfigIsForwarded() {

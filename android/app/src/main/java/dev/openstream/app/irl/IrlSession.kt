@@ -268,7 +268,32 @@ class IrlSession(
             if (gen == generation && liveTransport == null) onTransportFailed(gen, LiveFailure.TRANSIENT)
         }
         val listener = object : LiveTransportListener {
+            private var nextRequestMs = 0L
+            private var pending = false
+
             override fun onConnected() = scheduler.execute { onTransportConnected(gen) }
+
+            // Leave the encoder callback before requesting an IDR. Coalesce
+            // repeated drops, but never discard the only recovery signal.
+            override fun onKeyframeNeeded() = scheduler.execute {
+                if (gen != generation || liveTransport !== next || pending) return@execute
+                val delay = nextRequestMs - clock()
+                if (delay <= 0) {
+                    requestRecovery()
+                } else {
+                    pending = true
+                    scheduler.schedule(delay) {
+                        pending = false
+                        if (gen == generation && liveTransport === next) requestRecovery()
+                    }
+                }
+            }
+
+            private fun requestRecovery() {
+                nextRequestMs = clock() + KEYFRAME_COOLDOWN_MS
+                media.requestKeyframe()
+            }
+
             override fun onFailed(reason: String, failure: LiveFailure) =
                 scheduler.execute { onTransportFailed(gen, failure) }
             override fun onDisconnected() = Unit
@@ -454,6 +479,7 @@ class IrlSession(
     companion object {
         const val NO_RUN = 0L
         const val KEYFRAME_SECONDS = 2
+        private const val KEYFRAME_COOLDOWN_MS = 250L
         const val TICK_MS = 1000L
         const val CONNECT_TIMEOUT_MS = 20_000L
         const val START_FAILED = "Could not start the camera or encoder."

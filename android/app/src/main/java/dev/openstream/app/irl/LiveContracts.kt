@@ -33,6 +33,9 @@ interface LiveTransportListener {
     /** Connect or send failed; [failure] decides whether the session retries. */
     fun onFailed(reason: String, failure: LiveFailure)
 
+    /** Video lost its reference frame while the connection stayed open. */
+    fun onKeyframeNeeded() = Unit
+
     /** Transport closed after a local disconnect(). */
     fun onDisconnected()
 }

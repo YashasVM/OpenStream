@@ -104,7 +104,15 @@ class SrtLiveTransport internal constructor(
     private fun isCurrentLocked(attempt: Long): Boolean = generation == attempt && listener != null
 
     private fun handleSend(attempt: Long, result: SrtSendResult) {
-        if (result.recoveryRequired) fail(attempt, "SRT send failed; reconnect required", LiveFailure.TRANSIENT)
+        if (result.recoveryRequired) {
+            fail(attempt, "SRT send failed; reconnect required", LiveFailure.TRANSIENT)
+        } else if (result.requestKeyframe) {
+            val callback = synchronized(lock) {
+                if (!isCurrentLocked(attempt) || failed || !connected) return
+                listener
+            }
+            callback?.onKeyframeNeeded()
+        }
     }
 
     /** Reports at most one failure per connect generation. */

@@ -128,6 +128,24 @@ class IrlSessionTest {
     }
 
     @Test
+    fun keyframeRecoveryIsBoundedAndNeverCrossesConnections() {
+        val old = goLive().listener!!
+        repeat(4) { old.onKeyframeNeeded() }
+        assertEquals(1, media.keyframeRequests)
+        scheduler.advance(249)
+        assertEquals(2, media.keyframeRequests)
+        scheduler.advance(1)
+        assertEquals(3, media.keyframeRequests)
+        old.onKeyframeNeeded()
+        scheduler.advance()
+        goLive()
+        old.onKeyframeNeeded()
+        scheduler.advance(500)
+        assertEquals(4, media.keyframeRequests)
+        assertTrue(status is LiveStatus.Live)
+    }
+
+    @Test
     fun startConnectsWithQualityParamsAndGoesLive() {
         session.start(settings)
         scheduler.advance()
