@@ -242,7 +242,7 @@ class MpegTsMuxer {
     audioOnly_ = audioOnly;
     pmtVersion_ = static_cast<uint8_t>((pmtVersion_ + 1u) & 0x1fu);
     forceTables_ = true;
-    buildPmtPayload();
+    pmtDirty_ = true;
   }
 
   bool isAudioOnly() const { return audioOnly_; }
@@ -406,36 +406,7 @@ class MpegTsMuxer {
     append16(patSection, 0xe000 | kPmtPid);
     append32(patSection, crc32Mpeg(patSection.data(), patSection.size()));
     patPayload_.insert(patPayload_.end(), patSection.begin(), patSection.end());
-
-    buildPmtPayload();
-  }
-
-  void buildPmtPayload() {
-    const uint16_t sectionLength = audioOnly_ ? 18 : 23;
-    const uint16_t pcrPid = audioOnly_ ? kAudioPid : kVideoPid;
-    pmtPayload_.clear();
-    pmtPayload_.reserve(static_cast<size_t>(sectionLength) + 4);
-    pmtPayload_.push_back(0x00);  // pointer field
-    std::vector<uint8_t> pmtSection;
-    pmtSection.reserve(static_cast<size_t>(sectionLength) + 3);
-    pmtSection.push_back(0x02);
-    append16(pmtSection, static_cast<uint16_t>(0xb000u | sectionLength));
-    append16(pmtSection, kProgramNumber);
-    pmtSection.push_back(static_cast<uint8_t>(0xc1u | ((pmtVersion_ & 0x1fu) << 1u)));
-    pmtSection.push_back(0x00);
-    pmtSection.push_back(0x00);
-    append16(pmtSection, static_cast<uint16_t>(0xe000u | pcrPid));
-    append16(pmtSection, 0xf000);
-    if (!audioOnly_) {
-      pmtSection.push_back(streamType());
-      append16(pmtSection, 0xe000 | kVideoPid);
-      append16(pmtSection, 0xf000);
-    }
-    pmtSection.push_back(0x0f);
-    append16(pmtSection, 0xe000 | kAudioPid);
-    append16(pmtSection, 0xf000);
-    append32(pmtSection, crc32Mpeg(pmtSection.data(), pmtSection.size()));
-    pmtPayload_.insert(pmtPayload_.end(), pmtSection.begin(), pmtSection.end());
+    pmtDirty_ = true;
   }
 
   void writePat(std::vector<uint8_t> &output) {
@@ -443,6 +414,34 @@ class MpegTsMuxer {
   }
 
   void writePmt(std::vector<uint8_t> &output) {
+    if (pmtDirty_ || pmtPayload_.empty()) {
+      const uint16_t sectionLength = audioOnly_ ? 18 : 23;
+      const uint16_t pcrPid = audioOnly_ ? kAudioPid : kVideoPid;
+      pmtPayload_.clear();
+      pmtPayload_.reserve(static_cast<size_t>(sectionLength) + 4);
+      pmtPayload_.push_back(0x00);  // pointer field
+      std::vector<uint8_t> pmtSection;
+      pmtSection.reserve(static_cast<size_t>(sectionLength) + 3);
+      pmtSection.push_back(0x02);
+      append16(pmtSection, static_cast<uint16_t>(0xb000u | sectionLength));
+      append16(pmtSection, kProgramNumber);
+      pmtSection.push_back(static_cast<uint8_t>(0xc1u | ((pmtVersion_ & 0x1fu) << 1u)));
+      pmtSection.push_back(0x00);
+      pmtSection.push_back(0x00);
+      append16(pmtSection, static_cast<uint16_t>(0xe000u | pcrPid));
+      append16(pmtSection, 0xf000);
+      if (!audioOnly_) {
+        pmtSection.push_back(streamType());
+        append16(pmtSection, 0xe000 | kVideoPid);
+        append16(pmtSection, 0xf000);
+      }
+      pmtSection.push_back(0x0f);
+      append16(pmtSection, 0xe000 | kAudioPid);
+      append16(pmtSection, 0xf000);
+      append32(pmtSection, crc32Mpeg(pmtSection.data(), pmtSection.size()));
+      pmtPayload_.insert(pmtPayload_.end(), pmtSection.begin(), pmtSection.end());
+      pmtDirty_ = false;
+    }
     packetizePayload(output, kPmtPid, pmtPayload_, true, std::nullopt);
   }
 
@@ -547,6 +546,7 @@ class MpegTsMuxer {
   uint8_t pmtVersion_ = 0;
   std::vector<uint8_t> patPayload_;
   std::vector<uint8_t> pmtPayload_;
+  bool pmtDirty_ = true;
   std::map<uint16_t, uint8_t> continuity_;
   bool forceTables_ = true;
   uint64_t packetIndex_ = 0;
