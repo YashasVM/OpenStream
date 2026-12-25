@@ -125,13 +125,8 @@ class DynamicScaleSurface(
         if (released.get()) return false
         outputPaused.set(true)
         val latch = CountDownLatch(1)
-        val cancelled = AtomicBoolean(false)
         var ok = false
         val posted = handler.post {
-            if (cancelled.get()) {
-                latch.countDown()
-                return@post
-            }
             try {
                 if (!released.get() && eglDisplay != EGL14.EGL_NO_DISPLAY) {
                     if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
@@ -147,21 +142,7 @@ class DynamicScaleSurface(
                 latch.countDown()
             }
         }
-        if (!posted) {
-            outputPaused.set(false)
-            return false
-        }
-        val completed = latch.await(1, TimeUnit.SECONDS)
-        if (!completed) {
-            cancelled.set(true)
-            Log.e(TAG, "Timed out waiting to detach scaler output surface; triggering recovery")
-            onFatalOutputError?.invoke("Scaler output detach timed out")
-            return false
-        }
-        if (!ok) {
-            onFatalOutputError?.invoke("Scaler output detach failed")
-        }
-        return ok
+        return posted && latch.await(1, TimeUnit.SECONDS) && ok
     }
 
     /**
