@@ -80,9 +80,10 @@ class PhoneDiscoveryAdvertiser(
             return
         }
         try {
+            var beaconsSent = 0
             while (running.get()) {
                 if (!controlReadyProvider()) {
-                    Thread.sleep(1_000)
+                    Thread.sleep(CONTROL_READY_POLL_MS)
                     continue
                 }
                 val endpoints = UsbNetworkSupport.collectIpv4Endpoints()
@@ -181,7 +182,13 @@ class PhoneDiscoveryAdvertiser(
                         }
                     }
                 }
-                Thread.sleep(1_000)
+                beaconsSent += 1
+                val sleepMs = if (beaconsSent < INITIAL_BURST_COUNT) {
+                    INITIAL_BURST_INTERVAL_MS
+                } else {
+                    STEADY_BEACON_INTERVAL_MS
+                }
+                Thread.sleep(sleepMs)
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
@@ -246,5 +253,9 @@ class PhoneDiscoveryAdvertiser(
         const val PREFIX = "SHIN_PHONE/1"
         const val TYPE = "dev.shin.phone"
         private const val STOP_TIMEOUT_MS = 1_000L
+        private const val CONTROL_READY_POLL_MS = 100L
+        private const val INITIAL_BURST_COUNT = 5
+        private const val INITIAL_BURST_INTERVAL_MS = 200L
+        private const val STEADY_BEACON_INTERVAL_MS = 1_000L
     }
 }

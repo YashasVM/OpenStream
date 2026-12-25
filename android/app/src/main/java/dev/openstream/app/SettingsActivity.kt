@@ -84,6 +84,8 @@ class SettingsActivity : Activity() {
             ?.let { VideoQuality.fromPreference(it) }
             ?: VideoQuality.Balanced
         qualityGroup.check(when (savedQuality) {
+            VideoQuality.UltraLow -> R.id.qualityUltraLow
+            VideoQuality.LowBandwidth -> R.id.qualityLowBandwidth
             VideoQuality.DataSaver -> R.id.qualityDataSaver
             VideoQuality.Balanced -> R.id.qualityBalanced
             VideoQuality.High -> R.id.qualityHigh
@@ -100,7 +102,7 @@ class SettingsActivity : Activity() {
         val latency = validatedNumber(
             input = inputLatency,
             defaultValue = ConnectionTarget.DEFAULT_LATENCY_MS,
-            validRange = 80..200,
+            validRange = StreamConfig.MIN_LATENCY_MS..StreamConfig.MAX_LATENCY_MS,
             label = "Latency",
         ) ?: return
         val listenPort = validatedNumber(
@@ -110,6 +112,8 @@ class SettingsActivity : Activity() {
             label = "Listening port",
         ) ?: return
         val quality = when (qualityGroup.checkedRadioButtonId) {
+            R.id.qualityUltraLow -> VideoQuality.UltraLow
+            R.id.qualityLowBandwidth -> VideoQuality.LowBandwidth
             R.id.qualityDataSaver -> VideoQuality.DataSaver
             R.id.qualityBalanced -> VideoQuality.Balanced
             R.id.qualityUsb4k -> VideoQuality.Usb4k

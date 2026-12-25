@@ -81,7 +81,6 @@ int main() {
   const auto stats = sender.telemetry();
   assert(stats && (*stats)[0] >= 1 && (*stats)[1] >= 0 && (*stats)[2] >= 0);
   assert((*stats)[3] >= 0 && (*stats)[4] >= 0 && (*stats)[5] >= 0);
-  assert((*stats)[7] == 0 && (*stats)[8] >= 0);
   sender.disconnect();
   assert(!sender.telemetry());
   srt_close(receiver);

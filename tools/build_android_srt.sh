@@ -16,7 +16,7 @@ for abi in arm64-v8a armeabi-v7a x86 x86_64; do
     -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-29 \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DENABLE_SHARED=OFF -DENABLE_STATIC=ON -DENABLE_APPS=OFF \
-    -DENABLE_TESTING=OFF -DENABLE_ENCRYPTION=OFF \
+    -DENABLE_TESTING=OFF -DENABLE_ENCRYPTION=OFF -DENABLE_BONDING=ON \
     -DCMAKE_INSTALL_PREFIX="$work_dir/install-$abi"
   cmake --build "$work_dir/$abi" --parallel "${OPENSTREAM_BUILD_JOBS:-4}"
   cmake --install "$work_dir/$abi"

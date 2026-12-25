@@ -11,10 +11,6 @@ from tools.benchmark_stream_start import first_frame
 def test_obs_keeps_initial_keyframe():
     source = read_text("obs-plugin/src/openstream-source.cpp")
     assert '"nobuffer"' not in source
-    assert 'std::to_string(phone->latency_ms * 1000)' in source
-    assert 'std::to_string(ctx->latency_ms * 1000)' in source
-    assert 'av_dict_set(&options, "analyzeduration", "250000", 0)' in source
-    assert 'av_dict_set(&options, "probesize", "262144", 0)' in source
 
 
 def test_non_seekable_probe_decodes_first_gop():

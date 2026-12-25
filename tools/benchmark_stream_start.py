@@ -21,7 +21,8 @@ def first_frame(ffmpeg, discard_probe, paced):
     if discard_probe:
         receiver += ["-fflags", "nobuffer"]
     receiver += [
-        "-flags", "low_delay", "-probesize", "262144", "-analyzeduration", "250000",
+        "-flags", "low_delay", "-probesize", "65536", "-analyzeduration", "250000",
+        "-fpsprobesize", "0", "-max_delay", "0", "-flush_packets", "1",
         "-f", "mpegts", "-i", "pipe:0", "-vf", "showinfo", "-frames:v", "1",
         "-an", "-f", "null", "-",
     ]

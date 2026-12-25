@@ -44,12 +44,46 @@ class SrtStreamClient : EncodedMediaSink {
 
     @Volatile var requiredInterfaceName: String? = null
     @Volatile var requiredPeerAddress: String? = null
+    /** Feature #4: Optional hot-standby cellular IPv4 for libsrt 1.5.7 SRT_GTYPE_BACKUP bonding. */
+    @Volatile var backupLocalAddress: String? = null
+        set(value) {
+            require(value == null || value.matches(Regex("[0-9]{1,3}(\\.[0-9]{1,3}){3}")))
+            field = value
+        }
+    @Volatile var backupRemoteHost: String? = null
+    @Volatile var bondingMode: String? = null
 
-    private fun boundUrl(url: String): String = requiredLocalAddress?.let {
-        url + (if ('?' in url) "&" else "?") + "localaddr=$it" +
-            "&localif=${checkNotNull(requiredInterfaceName).also { name -> require(name.matches(Regex("[a-zA-Z0-9_.-]+"))) }}" +
-            "&peeraddr=${checkNotNull(requiredPeerAddress).also { peer -> require(peer.matches(Regex("[0-9.]+"))) }}"
-    } ?: url
+    private fun isPubliclyRoutableTarget(url: String): Boolean {
+        val host = runCatching { URI(url).host }.getOrNull()?.trim('[', ']') ?: return false
+        if (host.isBlank() || host == "0.0.0.0" || host == "localhost" || host == "::" || host == "::1") return false
+        val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+        return !addr.isAnyLocalAddress && !addr.isLoopbackAddress &&
+            !addr.isLinkLocalAddress && !addr.isSiteLocalAddress
+    }
+
+    private fun boundUrl(url: String): String {
+        var result = requiredLocalAddress?.let {
+            url + (if ('?' in url) "&" else "?") + "localaddr=$it" +
+                "&localif=${checkNotNull(requiredInterfaceName).also { name -> require(name.matches(Regex("[a-zA-Z0-9_.-]+"))) }}" +
+                "&peeraddr=${checkNotNull(requiredPeerAddress).also { peer -> require(peer.matches(Regex("[0-9.]+"))) }}"
+        } ?: url
+        val backupIp = backupLocalAddress
+        val backupHost = backupRemoteHost
+        val mode = bondingMode
+        // Only attach cellular multi-path bonding when the destination is reachable
+        // over cellular (public IP/hostname or explicit backupHost), never for
+        // listener URLs or private LAN RFC1918 targets.
+        val hasRoutableBackup = backupHost != null || isPubliclyRoutableTarget(url)
+        if (requiredLocalAddress == null && backupIp != null && hasRoutableBackup &&
+            (mode == "backup" || mode == "broadcast")
+        ) {
+            result += (if ('?' in result) "&" else "?") + "bonding=$mode&backupaddr=$backupIp"
+            if (backupHost != null) {
+                result += "&backuphost=$backupHost"
+            }
+        }
+        return result
+    }
     private val sessionGeneration = AtomicLong()
     private val operationLock = Any()
     private val stateLock = Any()
@@ -130,11 +164,21 @@ class SrtStreamClient : EncodedMediaSink {
             sessionGeneration.get()
         }
         val values = SrtNativeBridge.telemetry(generation) ?: return null
-        if (values.size != 9 || values.any { !it.isFinite() || it < 0 }) return null
+        if (values.size < 7 || values.any { !it.isFinite() || it < 0 }) return null
         return SrtTelemetry(
-            generation, values[0].toLong(), values[1].toLong(), values[2].toLong(),
-            values[3], values[4], values[5].toLong(), values[6].toInt(),
-            values[7].toLong(), values[8].toLong(),
+            sessionGeneration = generation,
+            sentPackets = values[0].toLong(),
+            lostPackets = values[1].toLong(),
+            retransmittedPackets = values[2].toLong(),
+            rttMs = values[3],
+            sendBufferMs = values[4],
+            queuedBytes = values[5].toLong(),
+            sendBufferPackets = values[6].toInt(),
+            estimatedBandwidthMbps = if (values.size > 7) values[7] else 0.0,
+            sendRateMbps = if (values.size > 8) values[8] else 0.0,
+            srtDroppedPackets = if (values.size > 9) values[9].toLong() else 0L,
+            queueDroppedFrames = if (values.size > 10) values[10].toLong() else 0L,
+            needsKeyframe = values.size > 11 && values[11] >= 0.5,
         ).takeIf { isCurrentSessionGeneration(generation) }
     }
 
