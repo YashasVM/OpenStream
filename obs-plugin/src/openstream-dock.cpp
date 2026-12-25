@@ -6,6 +6,7 @@
 #include <QButtonGroup>
 #include <QByteArray>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFont>
 #include <QFormLayout>
@@ -395,6 +396,53 @@ class OpenStreamDock final : public QWidget {
     });
     connect(identify_, &QPushButton::clicked, this, [this] {
       send("/identify", R"({"label":"OBS"})");
+    });
+
+    // Feature #1: 1-Click Optical-Acoustic External Mic Auto-Sync
+    auto *sync_row = new QHBoxLayout();
+    sync_row->setSpacing(6);
+    mic_source_combo_ = new QComboBox(lens_group);
+    mic_source_combo_->setObjectName("openstreamSyncAudioSource");
+    mic_source_combo_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    mic_source_combo_->setToolTip("Select your external OBS microphone to auto-sync with OpenStream");
+    sync_mic_btn_ = new QPushButton("Sync Mic", lens_group);
+    sync_mic_btn_->setObjectName("openstreamSyncMic");
+    sync_mic_btn_->setToolTip("Flash + chirp the phone to measure exact delay and set OBS Audio Sync Offset");
+    sync_mic_btn_->setMinimumHeight(30);
+    sync_row->addWidget(mic_source_combo_, 1);
+    sync_row->addWidget(sync_mic_btn_);
+    grid->addLayout(sync_row, 4, 0, 1, 2);
+
+    sync_status_ = new QLabel(lens_group);
+    sync_status_->setObjectName("openstreamSyncStatus");
+    makeSecondary(sync_status_);
+    sync_status_->hide();
+    grid->addWidget(sync_status_, 5, 0, 1, 2);
+
+    connect(sync_mic_btn_, &QPushButton::clicked, this, [this] {
+      obs_source_t *source = currentSource();
+      if (!source) {
+        showNoSource();
+        return;
+      }
+      const QString mic_name = mic_source_combo_->currentData().toString();
+      if (mic_name.isEmpty()) {
+        flash("No external audio source found in OBS.");
+        return;
+      }
+      const OpenStreamConnectionStatus conn = openstream_camera_connection_status(source);
+      if (!conn.receiving) {
+        flash("Connect a phone before calibrating mic sync.");
+        return;
+      }
+      const QByteArray utf8 = mic_name.toUtf8();
+      if (openstream_calibrate_external_mic_sync(source, utf8.constData())) {
+        sync_mic_btn_->setEnabled(false);
+        sync_status_->setText("Calibrating external mic sync...");
+        sync_status_->show();
+      } else {
+        flash("Sync calibration already running or audio source unavailable.");
+      }
     });
     return lens_group;
   }
@@ -1071,6 +1119,97 @@ class OpenStreamDock final : public QWidget {
       if (auto *choice = source_group_->button(source_index_)) choice->setChecked(true);
     }
     updateSelectedSource(false);
+    refreshExternalAudioSources();
+  }
+
+  void refreshExternalAudioSources() {
+    if (!mic_source_combo_) return;
+    struct AudioEntry {
+      QString uuid;
+      QString name;
+      bool isMic = false;
+    };
+    std::vector<AudioEntry> entries;
+    obs_enum_sources(
+        [](void *param, obs_source_t *src) {
+          if (!src || openstream_is_camera_source(src)) return true;
+          const uint32_t flags = obs_source_get_output_flags(src);
+          if ((flags & OBS_SOURCE_AUDIO) == 0) return true;
+          const char *name = obs_source_get_name(src);
+          const char *id = obs_source_get_unversioned_id(src);
+          const char *uuid = obs_source_get_uuid(src);
+          if (name && name[0] != '\0') {
+            const QString id_str = id ? QString::fromUtf8(id) : QString();
+            const bool is_mic = id_str.contains("input", Qt::CaseInsensitive) ||
+                                id_str.contains("mic", Qt::CaseInsensitive) ||
+                                id_str.contains("alsa", Qt::CaseInsensitive);
+            static_cast<std::vector<AudioEntry> *>(param)->push_back(
+                AudioEntry{uuid ? QString::fromUtf8(uuid) : QString::fromUtf8(name),
+                           QString::fromUtf8(name),
+                           is_mic});
+          }
+          return true;
+        },
+        &entries);
+    std::sort(entries.begin(), entries.end(), [](const AudioEntry &a, const AudioEntry &b) {
+      if (a.isMic != b.isMic) return a.isMic > b.isMic;
+      return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+    });
+    const QString prev_uuid = mic_source_combo_->currentData(Qt::UserRole + 1).toString();
+    QSignalBlocker blocker(mic_source_combo_);
+    mic_source_combo_->clear();
+    if (entries.empty()) {
+      mic_source_combo_->addItem("No external mic", QString());
+    } else {
+      for (const auto &entry : entries) {
+        const QString label = entry.isMic ? entry.name : (entry.name + " (audio)");
+        mic_source_combo_->addItem(label, entry.name);
+        mic_source_combo_->setItemData(mic_source_combo_->count() - 1, entry.uuid, Qt::UserRole + 1);
+      }
+      int idx = -1;
+      if (!prev_uuid.isEmpty()) {
+        for (int i = 0; i < mic_source_combo_->count(); ++i) {
+          if (mic_source_combo_->itemData(i, Qt::UserRole + 1).toString() == prev_uuid) {
+            idx = i;
+            break;
+          }
+        }
+      }
+      if (idx >= 0) mic_source_combo_->setCurrentIndex(idx);
+    }
+    if (obs_source_t *source = currentSource(); source && sync_status_) {
+      const OpenStreamConnectionStatus conn = openstream_camera_connection_status(source);
+      if (!conn.receiving) {
+        if (sync_mic_btn_) sync_mic_btn_->setEnabled(false);
+        sync_status_->clear();
+        sync_status_->hide();
+        return;
+      }
+      const QJsonDocument doc = QJsonDocument::fromJson(
+          QByteArray(openstream_camera_sync_status(source)));
+      if (doc.isObject()) {
+        const QJsonObject obj = doc.object();
+        const QString msg = obj.value("message").toString();
+        const double lat_ms = obj.value("measuredLatencyMs").toDouble();
+        const bool calibrating = obj.value("active").toBool() || msg.startsWith("Calibrating");
+        if (sync_mic_btn_) sync_mic_btn_->setEnabled(!calibrating);
+        if (!msg.isEmpty() && msg != "Idle") {
+          sync_status_->setText(msg);
+          sync_status_->show();
+        } else if (lat_ms > 0.0) {
+          sync_status_->setText(
+              QStringLiteral("Live glass-to-OBS delay: %1 ms").arg(qRound(lat_ms)));
+          sync_status_->show();
+        } else {
+          sync_status_->clear();
+          sync_status_->hide();
+        }
+      } else {
+        if (sync_mic_btn_) sync_mic_btn_->setEnabled(true);
+        sync_status_->clear();
+        sync_status_->hide();
+      }
+    }
   }
 
   // Header
@@ -1117,6 +1256,9 @@ class OpenStreamDock final : public QWidget {
   QStringList lens_labels_ = {QStringLiteral("__loading__")};
   QPushButton *torch_ = nullptr;
   QPushButton *identify_ = nullptr;
+  QComboBox *mic_source_combo_ = nullptr;
+  QPushButton *sync_mic_btn_ = nullptr;
+  QLabel *sync_status_ = nullptr;
 
   // Pro controls
   QWidget *pro_body_ = nullptr;

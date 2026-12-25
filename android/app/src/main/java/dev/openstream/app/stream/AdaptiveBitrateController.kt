@@ -10,67 +10,384 @@ data class SrtTelemetry(
     val sendBufferMs: Double,
     val queuedBytes: Long,
     val sendBufferPackets: Int,
+    val estimatedBandwidthMbps: Double = 0.0,
+    val sendRateMbps: Double = 0.0,
+    val srtDroppedPackets: Long = 0L,
+    val queueDroppedFrames: Long = 0L,
+    val needsKeyframe: Boolean = false,
 )
 
-/** Rate changes preserve the codec surface, timestamps, audio and transport session. */
+data class AdaptiveDecision(
+    val bitrate: Int? = null,
+    val requestKeyframe: Boolean = false,
+    val targetFps: Int? = null,
+    val targetResolution: Pair<Int, Int>? = null,
+)
+
+/**
+ * Low-latency GCC/BBR-inspired adaptive bitrate controller.
+ *
+ * Reacts in 250-600 ms to packet loss, RTT delay gradient, SRT send-buffer
+ * growth, and native frame drops; drops all the way down to 250 kbps on poor
+ * wireless links instead of starving and killing the session; requests instant
+ * IDR recovery after drops; recommends dynamic FPS shedding at ultra-low
+ * bitrates; and steps cleanly down/up a 16-aligned resolution ladder
+ * (1080p -> 720p -> 480p -> 360p) over the same live SRT session.
+ */
 class AdaptiveBitrateController(
     private val maxBitrate: Int,
-    private val minBitrate: Int = maxOf(250_000, maxBitrate / 4),
+    private val minBitrate: Int = minOf(250_000, maxBitrate),
+    initialBitrate: Int = maxBitrate,
+    private val baseFps: Int = 30,
+    private val lowFpsBitrateThreshold: Int = 900_000,
+    private val baseWidth: Int = 0,
+    private val baseHeight: Int = 0,
+    supportedResolutions: List<Pair<Int, Int>>? = null,
 ) {
     init { require(minBitrate > 0 && maxBitrate >= minBitrate) }
-    var currentBitrate: Int = maxBitrate
+
+    private data class ResolutionTier(val width: Int, val height: Int, val minGoodBps: Int)
+
+    private val resolutionLadder: List<ResolutionTier> =
+        buildResolutionLadder(baseWidth, baseHeight, supportedResolutions)
+    private var currentResolutionIndex: Int = 0
+    private var lowResSamples = 0
+    private var highResSamples = 0
+    private var lastResolutionChangeMs = Long.MIN_VALUE
+
+    /** Confirms that the encoder successfully switched to [width]x[height]. */
+    fun commitResolution(width: Int, height: Int, nowMs: Long = lastSampleMs) {
+        val idx = resolutionLadder.indexOfFirst { it.width == width && it.height == height }
+        if (idx >= 0) {
+            currentResolutionIndex = idx
+            lowResSamples = 0
+            highResSamples = 0
+            lastResolutionChangeMs = nowMs
+        }
+    }
+
+    /** Records a failed/rejected tier switch so ABR backs off before retrying. */
+    fun rejectResolution(nowMs: Long = lastSampleMs) {
+        lowResSamples = 0
+        highResSamples = 0
+        lastResolutionChangeMs = nowMs
+    }
+
+    var currentBitrate: Int = initialBitrate.coerceIn(minBitrate, maxBitrate)
         private set
+    var currentTargetFps: Int = baseFps
+        private set
+    val currentResolution: Pair<Int, Int>?
+        get() = resolutionLadder.getOrNull(currentResolutionIndex)?.let { it.width to it.height }
+    var congestionCeilingBitrate: Int = maxBitrate
+        private set
+
     private var previous: SrtTelemetry? = null
     private var lastSampleMs = Long.MIN_VALUE
     private var lastChangeMs = Long.MIN_VALUE
+    private var lastKeyframeRequestMs = Long.MIN_VALUE
+    private var healthySinceMs = Long.MIN_VALUE
     private var badSamples = 0
-    private var goodSamples = 0
+    private var lowBitrateSamples = 0
     private var baselineRtt = Double.POSITIVE_INFINITY
+    private var smoothedRtt = Double.NaN
+    private var previousSendBufferMs = 0.0
+    private var windowSent = 0L
+    private var windowLost = 0L
+    private var windowRetrans = 0L
 
-    fun update(sample: SrtTelemetry, nowMs: Long): Int? {
+    fun update(sample: SrtTelemetry, nowMs: Long): Int? = evaluate(sample, nowMs).bitrate
+
+    fun evaluate(sample: SrtTelemetry, nowMs: Long): AdaptiveDecision {
         if (!sample.rttMs.isFinite() || sample.rttMs < 0 ||
             !sample.sendBufferMs.isFinite() || sample.sendBufferMs < 0 ||
             sample.sentPackets < 0 || sample.lostPackets < 0 ||
-            sample.retransmittedPackets < 0 || sample.queuedBytes < 0
-        ) return null
+            sample.retransmittedPackets < 0 || sample.queuedBytes < 0 ||
+            sample.srtDroppedPackets < 0 || sample.queueDroppedFrames < 0 ||
+            !sample.estimatedBandwidthMbps.isFinite() || sample.estimatedBandwidthMbps < 0 ||
+            !sample.sendRateMbps.isFinite() || sample.sendRateMbps < 0
+        ) return AdaptiveDecision()
+
         val old = previous
         if (old == null || old.sessionGeneration != sample.sessionGeneration ||
             sample.sentPackets < old.sentPackets || sample.lostPackets < old.lostPackets ||
-            sample.retransmittedPackets < old.retransmittedPackets
+            sample.retransmittedPackets < old.retransmittedPackets ||
+            sample.srtDroppedPackets < old.srtDroppedPackets ||
+            sample.queueDroppedFrames < old.queueDroppedFrames
         ) {
             previous = sample
             lastSampleMs = nowMs
+            healthySinceMs = nowMs
             badSamples = 0
-            goodSamples = 0
+            lowBitrateSamples = 0
+            lowResSamples = 0
+            highResSamples = 0
             baselineRtt = sample.rttMs.takeIf { it > 0 } ?: Double.POSITIVE_INFINITY
-            return null
+            smoothedRtt = sample.rttMs.takeIf { it > 0 } ?: Double.NaN
+            previousSendBufferMs = sample.sendBufferMs
+            windowSent = 0L
+            windowLost = 0L
+            windowRetrans = 0L
+            return AdaptiveDecision()
         }
-        if (nowMs <= lastSampleMs || nowMs - lastSampleMs < 800) return null
+
+        if (nowMs <= lastSampleMs || nowMs - lastSampleMs < MIN_SAMPLE_INTERVAL_MS) {
+            return AdaptiveDecision()
+        }
         previous = sample
         lastSampleMs = nowMs
-        if (sample.rttMs > 0) baselineRtt = minOf(baselineRtt, sample.rttMs)
+
+        if (sample.rttMs > 0) {
+            if (baselineRtt.isInfinite()) {
+                baselineRtt = sample.rttMs
+            } else {
+                // Fast downward tracking of true min RTT, very slow upward drift for route changes.
+                baselineRtt = if (sample.rttMs < baselineRtt) {
+                    sample.rttMs
+                } else {
+                    baselineRtt + (sample.rttMs - baselineRtt) * 0.005
+                }
+            }
+            smoothedRtt = if (smoothedRtt.isNaN()) sample.rttMs else smoothedRtt * 0.7 + sample.rttMs * 0.3
+        }
+
         val sent = sample.sentPackets - old.sentPackets
-        val loss = (sample.lostPackets - old.lostPackets).toDouble() / maxOf(1L, sent)
-        val retransmits = (sample.retransmittedPackets - old.retransmittedPackets).toDouble() / maxOf(1L, sent)
-        val congested = loss >= 0.02 || retransmits >= 0.04 || sample.sendBufferMs >= 120 ||
-            sample.queuedBytes >= currentBitrate / 8 / 5 ||
-            sample.rttMs > maxOf(120.0, baselineRtt * 2.5)
-        val healthy = sent > 0 && loss < 0.005 && retransmits < 0.01 && sample.sendBufferMs < 60 &&
-            sample.queuedBytes < currentBitrate / 8 / 10 &&
-            sample.rttMs <= maxOf(80.0, baselineRtt * 1.5)
-        badSamples = if (congested) badSamples + 1 else 0
-        goodSamples = if (healthy) goodSamples + 1 else 0
-        if (lastChangeMs != Long.MIN_VALUE && nowMs - lastChangeMs < 3000) return null
-        val next = when {
-            badSamples >= 2 -> maxOf(minBitrate, (currentBitrate.toLong() * 3 / 4).toInt())
-            goodSamples >= 8 -> minOf(maxBitrate.toLong(), currentBitrate.toLong() + maxOf(100_000, currentBitrate / 12)).toInt()
+        val lostDelta = sample.lostPackets - old.lostPackets
+        val retransDelta = sample.retransmittedPackets - old.retransmittedPackets
+        val srtDropsDelta = sample.srtDroppedPackets - old.srtDroppedPackets
+        val queueDropsDelta = sample.queueDroppedFrames - old.queueDroppedFrames
+
+        // Rolling loss window (>= 20 packets) prevents a single lost packet at
+        // 500 kbps (~12 packets / 250 ms) from falsely registering as 8%+ loss.
+        windowSent += sent
+        windowLost += lostDelta
+        windowRetrans += retransDelta
+        val hasLossWindow = windowSent >= MIN_LOSS_WINDOW_PACKETS
+        val loss = if (hasLossWindow) windowLost.toDouble() / windowSent else 0.0
+        val retransmits = if (hasLossWindow) windowRetrans.toDouble() / windowSent else 0.0
+        if (hasLossWindow) {
+            windowSent = 0L
+            windowLost = 0L
+            windowRetrans = 0L
+        }
+
+        // SRT's msSndBuf includes unacked in-flight packets (~RTT). Measure excess
+        // queueing delay ABOVE the clean RTT baseline so higher-RTT clean links
+        // never stay trapped in permanent congestion.
+        val expectedFlightMs = if (baselineRtt.isFinite()) baselineRtt * 1.15 else 0.0
+        val excessBufferMs = maxOf(0.0, sample.sendBufferMs - expectedFlightMs)
+        val anyDrops = srtDropsDelta > 0 || queueDropsDelta > 0
+        val sendBufferRising = sample.sendBufferMs > previousSendBufferMs + 15.0
+        previousSendBufferMs = sample.sendBufferMs
+
+        val severeQueueBytes = maxOf(64_000L, currentBitrate.toLong() / 8L / 4L)
+        val moderateQueueBytes = maxOf(32_000L, currentBitrate.toLong() / 8L / 6L)
+        val healthyQueueBytes = maxOf(16_000L, currentBitrate.toLong() / 8L / 10L)
+
+        val severe = anyDrops || loss >= 0.06 || excessBufferMs >= 130.0 ||
+            sample.queuedBytes >= severeQueueBytes ||
+            (!baselineRtt.isInfinite() && sample.rttMs > maxOf(150.0, baselineRtt * 3.0))
+
+        val moderate = loss >= 0.015 || retransmits >= 0.035 || excessBufferMs >= 70.0 ||
+            sample.queuedBytes >= moderateQueueBytes ||
+            (!baselineRtt.isInfinite() && sample.rttMs > maxOf(75.0, baselineRtt * 2.0))
+
+        val earlyDelayWarning = (excessBufferMs >= 40.0 && sendBufferRising) ||
+            (!baselineRtt.isInfinite() && !smoothedRtt.isNaN() &&
+                smoothedRtt > maxOf(45.0, baselineRtt * 1.55) && sendBufferRising)
+
+        val healthy = sent > 0 && !anyDrops && !sample.needsKeyframe &&
+            loss < 0.005 && retransmits < 0.01 &&
+            excessBufferMs < 35.0 && sample.queuedBytes < healthyQueueBytes &&
+            (baselineRtt.isInfinite() || sample.rttMs <= maxOf(60.0, baselineRtt * 1.4))
+
+        val keyframeCooldown = if (sample.needsKeyframe) URGENT_KEYFRAME_COOLDOWN_MS else KEYFRAME_COOLDOWN_MS
+        val shouldRequestKeyframe = (sample.needsKeyframe || anyDrops) &&
+            (lastKeyframeRequestMs == Long.MIN_VALUE || nowMs - lastKeyframeRequestMs >= keyframeCooldown)
+        if (shouldRequestKeyframe) {
+            lastKeyframeRequestMs = nowMs
+        }
+
+        if (severe || moderate || earlyDelayWarning) {
+            healthySinceMs = nowMs
+            badSamples += 1
+        } else {
+            badSamples = 0
+            if (!healthy) healthySinceMs = nowMs
+        }
+
+        val sinceChange = if (lastChangeMs == Long.MIN_VALUE) Long.MAX_VALUE else nowMs - lastChangeMs
+        val estimatedCapBps = if (sample.estimatedBandwidthMbps > 0.2) {
+            (sample.estimatedBandwidthMbps * 1_000_000.0 * 0.72).toLong()
+        } else {
+            Long.MAX_VALUE
+        }
+
+        val nextBitrate = when {
+            severe && sinceChange >= PANIC_COOLDOWN_MS -> {
+                congestionCeilingBitrate = minOf(congestionCeilingBitrate, (currentBitrate.toLong() * 85 / 100).toInt().coerceAtLeast(minBitrate))
+                val halved = currentBitrate.toLong() / 2L
+                minOf(halved, estimatedCapBps).coerceIn(minBitrate.toLong(), maxBitrate.toLong()).toInt()
+            }
+            moderate && badSamples >= 1 && sinceChange >= MODERATE_COOLDOWN_MS -> {
+                congestionCeilingBitrate = minOf(congestionCeilingBitrate, (currentBitrate.toLong() * 92 / 100).toInt().coerceAtLeast(minBitrate))
+                val cut = currentBitrate.toLong() * 72L / 100L
+                minOf(cut, estimatedCapBps).coerceIn(minBitrate.toLong(), maxBitrate.toLong()).toInt()
+            }
+            earlyDelayWarning && badSamples >= 2 && sinceChange >= EARLY_COOLDOWN_MS -> {
+                (currentBitrate.toLong() * 88L / 100L).coerceIn(minBitrate.toLong(), maxBitrate.toLong()).toInt()
+            }
+            healthy && currentBitrate < maxBitrate -> {
+                val belowCeiling = currentBitrate < (congestionCeilingBitrate.toLong() * 85L / 100L)
+                val requiredHealthyMs = if (belowCeiling) FAST_RECOVERY_WINDOW_MS else PROBE_RECOVERY_WINDOW_MS
+                if (nowMs - healthySinceMs >= requiredHealthyMs && sinceChange >= requiredHealthyMs) {
+                    val step = if (belowCeiling) {
+                        maxOf(100_000L, currentBitrate.toLong() * 15L / 100L)
+                    } else {
+                        maxOf(75_000L, currentBitrate.toLong() * 6L / 100L)
+                    }
+                    val target = (currentBitrate.toLong() + step).coerceAtMost(maxBitrate.toLong())
+                    // If probing past the prior ceiling cleanly, gradually lift the ceiling.
+                    if (target > congestionCeilingBitrate) {
+                        congestionCeilingBitrate = target.toInt()
+                    }
+                    healthySinceMs = nowMs
+                    target.toInt()
+                } else {
+                    currentBitrate
+                }
+            }
             else -> currentBitrate
         }
-        if (next == currentBitrate) return null
-        currentBitrate = next
-        lastChangeMs = nowMs
-        badSamples = 0
-        goodSamples = 0
-        return next
+
+        val changedBitrate = if (nextBitrate != currentBitrate) {
+            currentBitrate = nextBitrate
+            lastChangeMs = nowMs
+            badSamples = 0
+            nextBitrate
+        } else {
+            null
+        }
+
+        // Dynamic FPS hysteresis: require 3 consecutive starved samples (~750 ms)
+        // before stepping down to 15 fps so brief camera whip-pans stay smooth at
+        // full FPS, while sustained bandwidth collapse still doubles bits-per-frame.
+        val nextFps = if (baseFps >= 24 && lowFpsBitrateThreshold > 0) {
+            val lowFps = 15
+            if (currentBitrate <= lowFpsBitrateThreshold) {
+                lowBitrateSamples += 1
+            } else {
+                lowBitrateSamples = 0
+            }
+            when {
+                currentTargetFps > lowFps && lowBitrateSamples >= LOW_FPS_SUSTAINED_SAMPLES -> {
+                    currentTargetFps = lowFps
+                    lowFps
+                }
+                currentTargetFps < baseFps && currentBitrate >= (lowFpsBitrateThreshold * 3 / 2) -> {
+                    currentTargetFps = baseFps
+                    baseFps
+                }
+                else -> null
+            }
+        } else {
+            null
+        }
+
+        // Feature #3: Seamless mid-stream dynamic resolution ladder with strict
+        // hysteresis (2.0 s starved step-down, 5.0 s healthy step-up, 6 s cooldown).
+        val nextResolution: Pair<Int, Int>? = if (resolutionLadder.size > 1) {
+            val currentTier = resolutionLadder[currentResolutionIndex]
+            val canStepDown = currentResolutionIndex + 1 < resolutionLadder.size
+            val canStepUp = currentResolutionIndex > 0
+            val sinceResChange = if (lastResolutionChangeMs == Long.MIN_VALUE) {
+                Long.MAX_VALUE
+            } else {
+                nowMs - lastResolutionChangeMs
+            }
+
+            if (canStepDown && currentBitrate < currentTier.minGoodBps) {
+                lowResSamples += 1
+                highResSamples = 0
+            } else if (canStepUp && healthy &&
+                currentBitrate >= (resolutionLadder[currentResolutionIndex - 1].minGoodBps * 3 / 2)
+            ) {
+                highResSamples += 1
+                lowResSamples = 0
+            } else {
+                lowResSamples = 0
+                highResSamples = 0
+            }
+
+            when {
+                canStepDown && lowResSamples >= RES_STEP_DOWN_SAMPLES && sinceResChange >= RES_CHANGE_COOLDOWN_MS -> {
+                    // Propose the lower tier without mutating currentResolutionIndex
+                    // until the caller confirms commitResolution() after encoder swap.
+                    lowResSamples = 0
+                    highResSamples = 0
+                    resolutionLadder[currentResolutionIndex + 1].let { it.width to it.height }
+                }
+                canStepUp && highResSamples >= RES_STEP_UP_SAMPLES && sinceResChange >= RES_CHANGE_COOLDOWN_MS -> {
+                    lowResSamples = 0
+                    highResSamples = 0
+                    resolutionLadder[currentResolutionIndex - 1].let { it.width to it.height }
+                }
+                else -> null
+            }
+        } else {
+            null
+        }
+
+        return AdaptiveDecision(
+            bitrate = changedBitrate,
+            requestKeyframe = shouldRequestKeyframe,
+            targetFps = nextFps,
+            targetResolution = nextResolution,
+        )
+    }
+
+    companion object {
+        private const val MIN_SAMPLE_INTERVAL_MS = 250L
+        private const val MIN_LOSS_WINDOW_PACKETS = 20L
+        private const val PANIC_COOLDOWN_MS = 350L
+        private const val MODERATE_COOLDOWN_MS = 600L
+        private const val EARLY_COOLDOWN_MS = 800L
+        private const val FAST_RECOVERY_WINDOW_MS = 1_500L
+        private const val PROBE_RECOVERY_WINDOW_MS = 2_500L
+        private const val KEYFRAME_COOLDOWN_MS = 600L
+        private const val URGENT_KEYFRAME_COOLDOWN_MS = 300L
+        private const val LOW_FPS_SUSTAINED_SAMPLES = 3
+        private const val RES_STEP_DOWN_SAMPLES = 8
+        private const val RES_STEP_UP_SAMPLES = 20
+        private const val RES_CHANGE_COOLDOWN_MS = 6_000L
+
+        private fun buildResolutionLadder(
+            baseWidth: Int,
+            baseHeight: Int,
+            supportedResolutions: List<Pair<Int, Int>>? = null,
+        ): List<ResolutionTier> {
+            if (baseWidth < 640 || baseHeight < 360) return emptyList()
+            val allowed = supportedResolutions?.toSet()
+            val candidates = listOf(
+                ResolutionTier(1920, 1080, 1_400_000),
+                ResolutionTier(1280, 720, 700_000),
+                ResolutionTier(848, 480, 380_000),
+                ResolutionTier(640, 360, 0),
+            )
+            val ladder = mutableListOf(ResolutionTier(baseWidth, baseHeight, when {
+                baseHeight >= 1080 -> 1_400_000
+                baseHeight >= 720 -> 700_000
+                baseHeight >= 480 -> 380_000
+                else -> 0
+            }))
+            for (tier in candidates) {
+                if (tier.height < baseHeight && tier.width <= baseWidth &&
+                    (allowed == null || (tier.width to tier.height) in allowed)
+                ) {
+                    ladder.add(tier)
+                }
+            }
+            return ladder
+        }
     }
 }

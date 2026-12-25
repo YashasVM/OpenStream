@@ -1,5 +1,6 @@
 package dev.openstream.app.control
 
+import android.os.SystemClock
 import android.util.Log
 import dev.openstream.app.camera.Camera2Controller
 import dev.openstream.app.camera.CameraLens
@@ -71,6 +72,8 @@ class CameraControlServer(
     private val reservationProvider: () -> String?,
     private val onReserve: (String, String, Int?) -> Boolean,
     private val onNegotiate: (JSONObject?, String, String, Int?) -> Boolean = { _, _, _, _ -> true },
+    private val onRequestKeyframe: () -> Boolean = { false },
+    private val onSyncPulse: (Int) -> Long? = { null },
     private val onReservationCommitted: () -> Unit = {},
     private val sessionProvider: () -> JSONObject = { JSONObject() },
     private val batteryTemperatureProvider: () -> Double? = { null },
@@ -216,6 +219,7 @@ class CameraControlServer(
     private fun handleClient(client: Socket) {
         try {
             client.soTimeout = 5000
+            runCatching { client.tcpNoDelay = true }
             val input = BufferedInputStream(client.getInputStream())
             val writer = PrintWriter(OutputStreamWriter(client.getOutputStream(), Charsets.UTF_8), false)
             val controllerAddress = client.inetAddress?.hostAddress.orEmpty()
@@ -258,7 +262,7 @@ class CameraControlServer(
             }
 
             val requiresJson = method == "POST" && when (path) {
-                "/zoom", "/torch", "/lens", "/reserve", "/release", "/identify", "/camera", "/mic-only" -> true
+                "/zoom", "/torch", "/lens", "/reserve", "/release", "/identify", "/camera", "/mic-only", "/keyframe", "/clock-sync", "/sync-pulse" -> true
                 else -> false
             }
             val mediaType = contentType?.substringBefore(';')?.trim()
@@ -302,6 +306,9 @@ class CameraControlServer(
                 method == "POST" && path == "/reserve" -> handleReserve(body, controllerAddress, localAddress)
                 method == "POST" && path == "/release" -> handleRelease(body, controllerAddress)
                 method == "POST" && path == "/identify" -> handleIdentify(body, controllerAddress)
+                method == "POST" && path == "/keyframe" -> handleKeyframe(body, controllerAddress)
+                method == "POST" && path == "/clock-sync" -> handleClockSync(body, controllerAddress)
+                method == "POST" && path == "/sync-pulse" -> handleSyncPulse(body, controllerAddress)
                 else -> {
                     sendResponse(writer, 404, """{"ok":false,"error":"not found"}""")
                     return
@@ -711,6 +718,62 @@ class CameraControlServer(
         return 200 to """{"ok":$released}"""
     }
 
+    @Volatile private var lastKeyframeRequestNs: Long = 0L
+
+    private fun handleKeyframe(body: String, controllerAddress: String): Pair<Int, String> {
+        if (!isAuthorizedController(controllerAddress)) return unauthorizedControlResponse().let { 401 to it }
+        if (body.isNotBlank() && parseJson(body) == null) return malformedResponse("keyframe")
+        val nowNs = System.nanoTime()
+        val lastNs = lastKeyframeRequestNs
+        if (lastNs != 0L && nowNs - lastNs < KEYFRAME_REQUEST_COOLDOWN_NS) {
+            return 200 to """{"ok":true,"throttled":true}"""
+        }
+        return if (onRequestKeyframe()) {
+            lastKeyframeRequestNs = nowNs
+            200 to """{"ok":true}"""
+        } else {
+            409 to """{"ok":false,"error":"not streaming"}"""
+        }
+    }
+
+    private fun handleClockSync(body: String, controllerAddress: String): Pair<Int, String> {
+        // Capture phone CLOCK_BOOTTIME immediately on arrival so it matches
+        // Camera2 / MediaCodec presentationTimeUs directly.
+        val t2Us = monotonicBoottimeUs()
+        if (!isAuthorizedController(controllerAddress)) return unauthorizedControlResponse().let { 401 to it }
+        val json = if (body.isBlank()) JSONObject() else (parseJson(body) ?: return malformedResponse("clock-sync"))
+        val t1Us = if (json.has("t1Us")) {
+            runCatching { strictLong(json, "t1Us") }.getOrElse { return malformedResponse("clock-sync") }
+        } else 0L
+        val t3Us = monotonicBoottimeUs()
+        return 200 to JSONObject()
+            .put("ok", true)
+            .put("t1Us", t1Us)
+            .put("t2Us", t2Us)
+            .put("t3Us", t3Us)
+            .toString()
+    }
+
+    private fun handleSyncPulse(body: String, controllerAddress: String): Pair<Int, String> {
+        if (!isAuthorizedController(controllerAddress)) return unauthorizedControlResponse().let { 401 to it }
+        val json = if (body.isBlank()) JSONObject() else (parseJson(body) ?: return malformedResponse("sync-pulse"))
+        val durationMs = if (json.has("durationMs")) {
+            runCatching { strictInt(json, "durationMs") }.getOrElse { return malformedResponse("sync-pulse") }
+                .coerceIn(30, 250)
+        } else 80
+        val pulseTimeUs = onSyncPulse(durationMs)
+            ?: return 409 to """{"ok":false,"error":"sync pulse unavailable"}"""
+        return 200 to JSONObject()
+            .put("ok", true)
+            .put("pulseTimeUs", pulseTimeUs)
+            .put("durationMs", durationMs)
+            .toString()
+    }
+
+    private fun monotonicBoottimeUs(): Long = runCatching {
+        SystemClock.elapsedRealtimeNanos() / 1_000L
+    }.getOrElse { System.nanoTime() / 1_000L }
+
     private fun handleIdentify(body: String, controllerAddress: String): Pair<Int, String> {
         if (!isAuthorizedController(controllerAddress)) return unauthorizedControlResponse().let { 401 to it }
         val json = parseJson(body) ?: return malformedResponse("identify")
@@ -730,6 +793,7 @@ class CameraControlServer(
         private const val MIN_REBIND_TOKEN_CHARS = 32
         private const val MAX_RESERVATION_TOKEN_CHARS = 256
         private const val STOP_TIMEOUT_MS = 1_000L
+        private const val KEYFRAME_REQUEST_COOLDOWN_NS = 250_000_000L
 
         internal fun computeRebindProof(
             activeToken: String,

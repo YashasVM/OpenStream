@@ -92,15 +92,16 @@ class MediaCodecAudioEncoder(
             }
             captureThread = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-                val pcmBuffer = ByteArray(bytesForDurationMs(20))
+                // Align PCM reads to exactly 1024 samples (21.33 ms @ 48 kHz = 1 AAC-LC frame)
+                // to avoid partial-frame buffering jitter inside MediaCodec.
+                val pcmBuffer = ByteArray(AAC_LC_FRAME_SAMPLES * bytesPerSampleFrame())
                 var capturedSamples = 0L
-                // PTS anchor: presentation times are derived from the capture-start
-                // wall clock plus the count of PCM samples consumed so far. This does
-                // NOT use AudioRecord timestamps/getTimestamp, so it cannot observe
-                // microphone underruns directly; any input-side drops are surfaced
-                // via the droppedInputFrames counter below (recording-gap logging).
-                // Timestamp math is intentionally unchanged here (out of scope).
-                val startPresentationTimeUs = System.nanoTime() / 1000
+                // Anchor audio PTS on CLOCK_BOOTTIME (elapsedRealtimeNanos) so
+                // audio, Camera2/DynamicScaleSurface video, and /clock-sync
+                // share one monotonic clock domain.
+                val startPresentationTimeUs = runCatching {
+                    android.os.SystemClock.elapsedRealtimeNanos() / 1_000L
+                }.getOrElse { System.nanoTime() / 1_000L }
                 var droppedInputFrames = 0L
                 var silenceCheckCounter = 0
                 var lastSilenced = false
@@ -397,6 +398,7 @@ class MediaCodecAudioEncoder(
     companion object {
         private const val TAG = "shinAudioEncoder"
         private const val BYTES_PER_PCM16_SAMPLE = 2
+        private const val AAC_LC_FRAME_SAMPLES = 1024
         private const val MAX_CAPTURE_BUFFER_MS = 80
         private const val CAPTURE_THREAD_JOIN_TIMEOUT_MS = 500L
     }

@@ -14,11 +14,16 @@ import java.nio.ByteBuffer
 
 enum class CodecPreference {
     ForceAvc,
+    HevcSdr,
     HevcMain10,
 }
 
 fun CodecPreference.advertisedMimeType(): String {
-    return if (this == CodecPreference.HevcMain10) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+    return if (this == CodecPreference.HevcMain10 || this == CodecPreference.HevcSdr) {
+        MediaFormat.MIMETYPE_VIDEO_HEVC
+    } else {
+        MediaFormat.MIMETYPE_VIDEO_AVC
+    }
 }
 
 data class EncodedAccessUnit(
@@ -55,10 +60,32 @@ class MediaCodecVideoEncoder(
     private val avcProfile: Int? = null,
     private val onEncodedAccessUnit: (EncodedAccessUnit) -> Unit,
 ) {
+    private data class CandidateHints(
+        val mime: String,
+        val name: String,
+        val bitrateMode: Int,
+        val qpBounds: Boolean,
+        val roiSupported: Boolean,
+        val optionalProfile: Int?,
+        val optionalLevel: Int?,
+        val hardware: Boolean,
+        val supportsTarget: Boolean,
+        val supportsVbr: Boolean,
+    )
+
     private var mimeType = preference.advertisedMimeType()
     private var codec: MediaCodec? = null
     private var callbackThread: HandlerThread? = null
     private var surface: Surface? = null
+    private var supportsQpBounds = false
+    private var supportsRoi = false
+    private var resolvedOptionalProfile: Int? = null
+    private var resolvedOptionalLevel: Int? = null
+    private var activeWidth: Int = width
+    private var activeHeight: Int = height
+    private var activeBitrate: Int = bitrate
+    @Volatile private var lastHeroFace: NormalizedFaceRect? = null
+    @Volatile private var sessionPinnedMime: String? = null
     @Volatile private var streamGeneration = 0L
     private val lifecycleLock = Any()
     private val deliveryLock = Any()
@@ -66,6 +93,19 @@ class MediaCodecVideoEncoder(
 
     val codecName: String
         get() = mimeType
+
+    /**
+     * Resolves and caches the actual hardware codec MIME (e.g. falls back from
+     * HevcSdr to video/avc if the device lacks a hardware HEVC surface encoder)
+     * BEFORE SRT muxer creation and /reserve session advertisement.
+     */
+    fun resolvedCodecMime(): String = synchronized(lifecycleLock) {
+        val resolved = runCatching { chooseEncoder(width, height, fps, bitrate).first().mime }.getOrNull()
+        if (resolved != null) {
+            mimeType = resolved
+        }
+        mimeType
+    }
 
     fun inputSurface(): Surface = checkNotNull(surface) { "Encoder input surface is not ready" }
 
@@ -88,18 +128,106 @@ class MediaCodecVideoEncoder(
         }.isSuccess
     }
 
+    val isRoiSupported: Boolean
+        get() = synchronized(lifecycleLock) { supportsRoi }
+
+    /**
+     * Optimization #4: Validates candidate resolution tiers once against the
+     * active hardware encoder's pinned MIME so ABR never proposes an unsupported
+     * tier mid-stream.
+     */
+    fun supportedResolutionTiers(candidates: List<Pair<Int, Int>>): List<Pair<Int, Int>> =
+        synchronized(lifecycleLock) {
+            val pinned = mimeType
+            candidates.filter { (w, h) ->
+                runCatching {
+                    chooseEncoder(w, h, fps, minOf(bitrate, 500_000), pinnedMime = pinned).any { it.supportsTarget }
+                }.getOrDefault(false)
+            }
+        }
+
+    /**
+     * Feature #7: Applies Android 15+ (API 35) hardware ROI QP-offset maps so
+     * the detected moving hero face gets higher visual priority (-QP) while
+     * busy backgrounds absorb compression (+QP). Safe no-op on API < 35.
+     */
+    fun setHeroFaceRoi(face: NormalizedFaceRect?): Boolean = synchronized(lifecycleLock) {
+        lastHeroFace = face
+        if (android.os.Build.VERSION.SDK_INT < 35 || !supportsRoi) return false
+        val encoder = codec ?: return false
+        val roiRects = HeroRoiMapper.buildRoiQpOffsetString(face, activeWidth, activeHeight)
+        runCatching {
+            encoder.setParameters(Bundle().apply {
+                putString(MediaCodec.PARAMETER_KEY_QP_OFFSET_RECTS, roiRects)
+            })
+        }.onFailure { Log.d("shinEncoder", "ROI QP offset update ignored: ${it.message}") }.isSuccess
+    }
+
+    val currentWidth: Int get() = synchronized(lifecycleLock) { activeWidth }
+    val currentHeight: Int get() = synchronized(lifecycleLock) { activeHeight }
+
+    /**
+     * Preflights whether the pinned negotiated MIME can encode [newWidth]x[newHeight]
+     * at [newBitrate] BEFORE tearing down the live running encoder.
+     */
+    fun canReconfigureResolution(newWidth: Int, newHeight: Int, newBitrate: Int): Boolean =
+        synchronized(lifecycleLock) {
+            runCatching { chooseEncoder(newWidth, newHeight, fps, newBitrate, pinnedMime = mimeType) }.isSuccess
+        }
+
+    /**
+     * Feature #3: Reconfigures the running encoder to a new resolution (e.g.
+     * 1080p -> 720p -> 480p -> 360p) pinned to the session's negotiated MIME so
+     * PMT/SEI codec identity never changes mid-stream.
+     */
+    fun reconfigureResolution(
+        newWidth: Int,
+        newHeight: Int,
+        newBitrate: Int,
+        repeatPreviousFrameAfterUs: Long? = null,
+    ): Surface = synchronized(lifecycleLock) {
+        val pinned = mimeType
+        // Preflight before destroying the working encoder.
+        chooseEncoder(newWidth, newHeight, fps, newBitrate, pinnedMime = pinned)
+        activeWidth = newWidth
+        activeHeight = newHeight
+        activeBitrate = newBitrate
+        startWithDimensions(newWidth, newHeight, newBitrate, repeatPreviousFrameAfterUs, pinnedMime = pinned)
+        lastHeroFace?.let { setHeroFaceRoi(it) }
+        checkNotNull(surface) { "Reconfigured encoder surface is not ready" }
+    }
+
+    /** Pins the negotiated session MIME so every subsequent start/resize keeps identical PMT/SEI codec identity. */
+    fun pinSessionMime(mime: String?) = synchronized(lifecycleLock) {
+        sessionPinnedMime = mime
+    }
+
     fun start(repeatPreviousFrameAfterUs: Long? = null) = synchronized(lifecycleLock) {
-        // Re-evaluate the codec at every start because bitrate can change per OBS reservation
-        // and vendor codec availability may change after a codec failure/restart.
+        activeWidth = width
+        activeHeight = height
+        activeBitrate = bitrate
+        startWithDimensions(width, height, bitrate, repeatPreviousFrameAfterUs, pinnedMime = sessionPinnedMime)
+        lastHeroFace?.let { setHeroFaceRoi(it) }
+    }
+
+    private fun startWithDimensions(
+        targetWidth: Int,
+        targetHeight: Int,
+        targetBitrate: Int,
+        repeatPreviousFrameAfterUs: Long?,
+        pinnedMime: String?,
+    ) = synchronized(lifecycleLock) {
+        // Re-evaluate the codec at every start because bitrate/resolution can change
+        // per OBS reservation or mid-stream scaling and vendor availability may change.
         if (codec != null || callbackThread != null) {
             stop()
         }
-        val candidates = chooseEncoder(width, height, fps, bitrate)
+        val candidates = chooseEncoder(targetWidth, targetHeight, fps, targetBitrate, pinnedMime = pinnedMime)
         // For every CBR-capable candidate, also include a VBR retry of the same codec so
         // if CBR configures cleanly and then fails inside start(), we try VBR on that codec
         // before moving on to the next hardware encoder.
         val attempts = candidates.flatMap { candidate ->
-            if (candidate.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR && candidate.supportsVbr) {
+            if (candidate.bitrateMode != MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR && candidate.supportsVbr) {
                 listOf(
                     candidate,
                     candidate.copy(bitrateMode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR),
@@ -111,11 +239,20 @@ class MediaCodecVideoEncoder(
         var lastError: Throwable? = null
         for ((index, candidate) in attempts.withIndex()) {
             mimeType = candidate.mime
-            val modeLabel = if (candidate.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) "CBR" else "VBR"
+            supportsQpBounds = candidate.qpBounds
+            supportsRoi = candidate.roiSupported
+            resolvedOptionalProfile = candidate.optionalProfile
+            resolvedOptionalLevel = candidate.optionalLevel
+            val modeLabel = when {
+                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                    candidate.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD -> "CBR_FD"
+                candidate.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR -> "CBR"
+                else -> "VBR"
+            }
             Log.i(
                 "shinEncoder",
                 "Trying hardware encoder ${candidate.name} ($modeLabel, verifiedProfile=${candidate.supportsTarget}) " +
-                    "for $mimeType ${width}x${height}@${fps} (${bitrate / 1_000_000} Mbps)",
+                    "for $mimeType ${targetWidth}x${targetHeight}@${fps} (${targetBitrate / 1_000} kbps, roi=$supportsRoi)",
             )
             val encoder = try {
                 createConfiguredEncoder(candidate.name, candidate.bitrateMode, repeatPreviousFrameAfterUs)
@@ -275,12 +412,17 @@ class MediaCodecVideoEncoder(
                     MediaCodec.CONFIGURE_FLAG_ENCODE,
                 )
                 surface = encoder.createInputSurface()
-                if (!applyOptionalTuning && firstError != null) {
-                    Log.w(
-                        "shinEncoder",
-                        "Encoder rejected optional low-latency hints; using core profile",
-                        firstError,
-                    )
+                if (!applyOptionalTuning) {
+                    // Core fallback omitted optional tuning (QP bounds / ROI); reflect actual configured state!
+                    supportsQpBounds = false
+                    supportsRoi = false
+                    if (firstError != null) {
+                        Log.w(
+                            "shinEncoder",
+                            "Encoder rejected optional low-latency hints; using core profile",
+                            firstError,
+                        )
+                    }
                 }
                 return encoder
             } catch (error: Throwable) {
@@ -302,7 +444,7 @@ class MediaCodecVideoEncoder(
         bitrateMode: Int,
         repeatPreviousFrameAfterUs: Long?,
     ): MediaFormat {
-        return MediaFormat.createVideoFormat(mimeType, width, height).apply {
+        return MediaFormat.createVideoFormat(mimeType, activeWidth, activeHeight).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             if (preference == CodecPreference.HevcMain10) {
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
@@ -310,7 +452,7 @@ class MediaCodecVideoEncoder(
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             }
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_BIT_RATE, activeBitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, keyframeIntervalSeconds)
             setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
@@ -327,8 +469,47 @@ class MediaCodecVideoEncoder(
             if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             }
-            if (applyOptionalTuning && avcProfile != null) {
-                setInteger(MediaFormat.KEY_PROFILE, avcProfile)
+            // Explicit SDR BT.709 color signaling so 480p/720p/1080p SDR streams
+            // never suffer washed-out BT.601 color matrix mismatches in OBS.
+            if (applyOptionalTuning && preference != CodecPreference.HevcMain10 &&
+                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N
+            ) {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            }
+            if (applyOptionalTuning && preference != CodecPreference.HevcMain10) {
+                val profile = resolvedOptionalProfile
+                val level = resolvedOptionalLevel
+                if (profile != null && level != null) {
+                    setInteger(MediaFormat.KEY_PROFILE, profile)
+                    setInteger(MediaFormat.KEY_LEVEL, level)
+                }
+            }
+            // Perceptual QP bounds (API 31+): prevent keyframe pumping and SRT queue
+            // bursts from overly low I-frame QP while keeping generous QP maxima so
+            // panning motion during ABR cuts never causes bitrate overshoot.
+            if (applyOptionalTuning &&
+                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                supportsQpBounds
+            ) {
+                if (activeBitrate <= 3_000_000) {
+                    setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, 22)
+                    setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, 46)
+                    setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, 22)
+                    setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, 50)
+                } else {
+                    setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, 18)
+                    setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, 44)
+                    setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, 18)
+                    setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, 48)
+                }
+            }
+            if (applyOptionalTuning &&
+                android.os.Build.VERSION.SDK_INT >= 35 &&
+                supportsRoi
+            ) {
+                setFeatureEnabled(MediaCodecInfo.CodecCapabilities.FEATURE_Roi, true)
             }
         }
     }
@@ -354,85 +535,139 @@ class MediaCodecVideoEncoder(
         }
     }
 
-    private data class EncoderCandidate(
-        val mime: String,
-        val name: String,
-        val bitrateMode: Int,
-        val hardware: Boolean,
-        val supportsTarget: Boolean,
-        val supportsVbr: Boolean,
-    )
-
+    // Side-effect-free hardware encoder probe so tier preflights never mutate
+    // capability flags (supportsRoi / supportsQpBounds) of a running encoder.
     private fun chooseEncoder(
         width: Int,
         height: Int,
         fps: Int,
         bitrate: Int,
-    ): List<EncoderCandidate> {
+        pinnedMime: String? = null,
+    ): List<CandidateHints> {
         val mime = preference.advertisedMimeType()
+        val effectiveMime = pinnedMime ?: mime
         val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-        val candidates = infos.mapNotNull { candidate ->
-            if (!candidate.isEncoder ||
-                candidate.supportedTypes.none { it.equals(mime, true) }
-            ) {
-                return@mapNotNull null
-            }
-            // Never silently fall back to software codecs (c2.android.* / OMX.google.*).
-            // Custom ROM vendor codecs occasionally omit isHardwareAccelerated while
-            // still reporting isSoftwareOnly == false; allow those for SDR while
-            // ranking explicitly hardware-accelerated codecs ahead of them.
-            if (candidate.isSoftwareOnly) {
-                return@mapNotNull null
-            }
-            val hardware = candidate.isHardwareAccelerated && !candidate.isSoftwareOnly
-            if (preference == CodecPreference.HevcMain10 && !hardware) {
-                return@mapNotNull null
-            }
-
-            val capabilities = runCatching {
-                candidate.getCapabilitiesForType(mime)
-            }.getOrNull() ?: return@mapNotNull null
-            if (preference == CodecPreference.HevcMain10 &&
-                !supportsMain10(capabilities.profileLevels.map { it.profile })) return@mapNotNull null
-            if (!capabilities.colorFormats.contains(
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-                )
-            ) {
-                return@mapNotNull null
-            }
-            val supportsVbr = capabilities.encoderCapabilities.isBitrateModeSupported(
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-            )
-            val bitrateMode = when {
-                capabilities.encoderCapabilities.isBitrateModeSupported(
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
-                ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-                supportsVbr -> {
-                    Log.i("shinEncoder", "${candidate.name}: CBR unsupported; falling back to VBR")
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
-                }
-                else -> {
-                    Log.d("shinEncoder", "Skipping ${candidate.name}: neither CBR nor VBR is supported")
+        fun findForMime(targetMime: String): List<CandidateHints> {
+            val candidates = infos.mapNotNull { candidate ->
+                if (!candidate.isEncoder ||
+                    candidate.supportedTypes.none { it.equals(targetMime, true) }
+                ) {
                     return@mapNotNull null
                 }
+                // Never silently fall back to software codecs (c2.android.* / OMX.google.*).
+                // Custom ROM vendor codecs occasionally omit isHardwareAccelerated while
+                // still reporting isSoftwareOnly == false; allow those for SDR while
+                // ranking explicitly hardware-accelerated codecs ahead of them.
+                if (candidate.isSoftwareOnly) {
+                    return@mapNotNull null
+                }
+                val hardware = candidate.isHardwareAccelerated && !candidate.isSoftwareOnly
+                if (preference == CodecPreference.HevcMain10 && !hardware) {
+                    return@mapNotNull null
+                }
+
+                val capabilities = runCatching {
+                    candidate.getCapabilitiesForType(targetMime)
+                }.getOrNull() ?: return@mapNotNull null
+                val supportedProfiles = capabilities.profileLevels.map { it.profile }
+                if (preference == CodecPreference.HevcMain10 &&
+                    !supportsMain10(supportedProfiles)) return@mapNotNull null
+                if (!capabilities.colorFormats.contains(
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                    )
+                ) {
+                    return@mapNotNull null
+                }
+                val encoderCapabilities = capabilities.encoderCapabilities ?: return@mapNotNull null
+                val supportsVbr = encoderCapabilities.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                )
+                // Prefer smooth hardware CBR for predictable cadence; fall back to
+                // CBR_FD (API 31+) or VBR when standard CBR is unsupported.
+                val bitrateMode = when {
+                    encoderCapabilities.isBitrateModeSupported(
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                    ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                    android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                        encoderCapabilities.isBitrateModeSupported(
+                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD,
+                        ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD
+                    supportsVbr -> {
+                        Log.i("shinEncoder", "${candidate.name}: CBR unsupported; falling back to VBR")
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                    }
+                    else -> {
+                        Log.d("shinEncoder", "Skipping ${candidate.name}: neither CBR nor VBR is supported")
+                        return@mapNotNull null
+                    }
+                }
+
+                val videoCapabilities = capabilities.videoCapabilities ?: return@mapNotNull null
+                val supportsTarget = runCatching {
+                    videoCapabilities.areSizeAndRateSupported(width, height, fps.toDouble()) &&
+                        videoCapabilities.bitrateRange.contains(bitrate)
+                }.getOrDefault(false)
+
+                val qpSupported = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                    runCatching {
+                        capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_QpBounds)
+                    }.getOrDefault(false)
+                val roiSupported = android.os.Build.VERSION.SDK_INT >= 35 &&
+                    runCatching {
+                        capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_Roi)
+                    }.getOrDefault(false)
+                val optionalProfile = when (targetMime) {
+                    MediaFormat.MIMETYPE_VIDEO_AVC -> listOfNotNull(
+                        avcProfile,
+                        MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                        MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+                    ).firstOrNull { it in supportedProfiles }
+                    MediaFormat.MIMETYPE_VIDEO_HEVC -> if (preference == CodecPreference.HevcSdr &&
+                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain in supportedProfiles
+                    ) {
+                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                    } else {
+                        null
+                    }
+                    else -> null
+                }
+                // Always pair KEY_PROFILE with a supported KEY_LEVEL so vendor encoders
+                // never reject configure() and silently drop KEY_LATENCY/KEY_MAX_B_FRAMES.
+                val optionalLevel = optionalProfile?.let { prof ->
+                    capabilities.profileLevels
+                        .filter { it.profile == prof }
+                        .maxOfOrNull { it.level }
+                }
+
+                CandidateHints(
+                    targetMime,
+                    candidate.name,
+                    bitrateMode,
+                    qpSupported,
+                    roiSupported,
+                    optionalProfile,
+                    optionalLevel,
+                    hardware,
+                    supportsTarget,
+                    supportsVbr,
+                )
             }
 
-            val videoCapabilities = capabilities.videoCapabilities
-            val supportsTarget = runCatching {
-                videoCapabilities.areSizeAndRateSupported(width, height, fps.toDouble()) &&
-                    videoCapabilities.bitrateRange.contains(bitrate)
-            }.getOrDefault(false)
-
-            EncoderCandidate(mime, candidate.name, bitrateMode, hardware, supportsTarget, supportsVbr)
+            return candidates.sortedWith(
+                compareByDescending<CandidateHints> { it.supportsTarget }
+                    .thenByDescending { it.hardware }
+                    .thenByDescending { it.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR },
+            )
         }
 
-        // Rank verified format/size/rate support ahead of unverified hardware candidates,
-        // and prefer explicitly hardware-accelerated CBR codecs when tied.
-        val ranked = candidates.sortedWith(
-            compareByDescending<EncoderCandidate> { it.supportsTarget }
-                .thenByDescending { it.hardware }
-                .thenByDescending { it.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR },
-        )
+        val ranked = findForMime(effectiveMime).ifEmpty {
+            if (pinnedMime == null && preference == CodecPreference.HevcSdr) {
+                Log.w("shinEncoder", "Hardware HEVC SDR encoder unavailable; falling back to hardware AVC")
+                findForMime(MediaFormat.MIMETYPE_VIDEO_AVC)
+            } else {
+                emptyList()
+            }
+        }
         if (ranked.isEmpty()) {
             Log.e(
                 "shinEncoder",

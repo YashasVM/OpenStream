@@ -8,7 +8,11 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
+import dev.openstream.app.encoder.HeroRoiMapper
+import dev.openstream.app.encoder.NormalizedFaceRect
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.CameraCharacteristics
@@ -133,6 +137,13 @@ class Camera2Controller(
     private var triedExclusiveFallback = false
     @Volatile var onStreamingFailure: ((String) -> Unit)? = null
     @Volatile var onStreamingStarted: (() -> Unit)? = null
+    /** Feature #7: Throttled (~6 Hz) hero face bounding box callback for Encoder ROI QP priority. */
+    @Volatile var onHeroFaceDetected: ((NormalizedFaceRect?) -> Unit)? = null
+    /** Only enable ISP face detection when the active hardware encoder supports ROI (API 35+). */
+    @Volatile var faceDetectEnabled: Boolean = false
+    @Volatile var streamAspectRatio: Float = 16f / 9f
+    @Volatile var sensorUsesRealtimeClock: Boolean = true
+        private set
     @Volatile var onPreviewFailure: ((String) -> Unit)? = null
 
     fun selectedCameraId(): String = synchronized(lifecycleLock) { selectCameraId(lensProvider()) }
@@ -155,11 +166,25 @@ class Camera2Controller(
     private var minZoomRatio = 1.0f
     private var sensorRect: Rect? = null
     private var supportsZoomRatioKey = false
+    private var availableFpsRanges: List<Range<Int>> = emptyList()
     private var captureFpsRange: Range<Int>? = null
+    private var dynamicFps: Int = targetFps
 
     // Torch state
     private var torchEnabled = false
     private var flashAvailable = false
+
+    // Perceptual quality & compression-efficiency ISP capabilities (probed per camera open)
+    private var supportsOis = false
+    private var supportsOisOff = false
+    private var supportsVideoStabOff = false
+    private var supportsPreviewStabilization = false
+    private var supportsNoiseReductionFast = false
+    private var supportsEdgeFast = false
+    private var supportsHotPixelFast = false
+    private var faceDetectMode = CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
+    private var lastFaceDispatchNs = 0L
+    private var lastDispatchedFace: NormalizedFaceRect? = null
 
     val isTorchAvailable: Boolean get() = synchronized(lifecycleLock) { flashAvailable }
     val isTorchEnabled: Boolean get() = synchronized(lifecycleLock) { torchEnabled }
@@ -271,6 +296,7 @@ class Camera2Controller(
 
     companion object {
         private const val TAG = "shinCamera"
+        private const val FACE_DISPATCH_INTERVAL_NS = 160_000_000L
         private const val BACK_DUAL_FOCAL_RATIO_THRESHOLD = 1.5f
         private const val CAMERA_THREAD_JOIN_TIMEOUT_MS = 500L
     }
@@ -581,6 +607,9 @@ class Camera2Controller(
             streamingSurface = null
             streamingHdr = false
             exclusiveStreamingOutput = false
+            // Always restore targetFps so reconnects never inherit a reduced dynamic FPS.
+            dynamicFps = targetFps
+            selectFpsRange(availableFpsRanges, targetFps)?.let { captureFpsRange = it }
             triedExclusiveFallback = false
             if (camera != null) {
                 createSession()
@@ -623,6 +652,47 @@ class Camera2Controller(
             torchEnabled = enabled
             rebuildRepeatingRequest()
         }
+    }
+
+    /** Dynamically adjusts Camera2 AE FPS range without recreating the capture session or surface. */
+    fun setDynamicFps(fps: Int) {
+        synchronized(lifecycleLock) {
+            val clamped = fps.coerceIn(10, targetFps)
+            if (clamped == dynamicFps) return
+            dynamicFps = clamped
+            val chosen = selectFpsRange(availableFpsRanges, clamped)
+            val rangeChanged = chosen != null && chosen != captureFpsRange
+            if (rangeChanged) {
+                captureFpsRange = chosen
+                Log.i(TAG, "Dynamic FPS updated to ${chosen!!.lower}-${chosen.upper} for ${clamped}fps target")
+            }
+            if (rangeChanged || proState.exposureTimeNs != null) {
+                rebuildRepeatingRequest()
+            }
+        }
+    }
+
+    private fun selectFpsRange(ranges: List<Range<Int>>, desiredFps: Int): Range<Int>? {
+        // When stepping FPS down below targetFps, prefer ranges capped at <= desiredFps
+        // so bright daylight scenes cannot still run at 30 fps under a [15, 30] range.
+        if (desiredFps < targetFps) {
+            val capped = ranges
+                .filter { range -> range.upper <= desiredFps }
+                .maxWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
+            if (capped != null) return capped
+        }
+        return ranges
+            .filter { range -> desiredFps in range.lower..range.upper }
+            .minWithOrNull(
+                compareBy<Range<Int>>(
+                    { if (it.lower == desiredFps && it.upper == desiredFps) 0 else 1 },
+                    { it.upper - it.lower },
+                    { -it.lower },
+                ),
+            )
+            ?: ranges
+                .filter { range -> range.upper <= desiredFps }
+                .maxWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
     }
 
     private fun ensureThread() {
@@ -775,21 +845,37 @@ class Camera2Controller(
         proState = CameraControlState()
         meteringRegion = null
         flashAvailable = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-        val availableFpsRanges = chars
+        val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toSet().orEmpty()
+        supportsOis = CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON in oisModes
+        supportsOisOff = CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF in oisModes
+        val stabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toSet().orEmpty()
+        supportsVideoStabOff = CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF in stabModes
+        supportsPreviewStabilization = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION in stabModes
+        val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toSet().orEmpty()
+        supportsNoiseReductionFast = CaptureRequest.NOISE_REDUCTION_MODE_FAST in nrModes
+        val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.toSet().orEmpty()
+        supportsEdgeFast = CaptureRequest.EDGE_MODE_FAST in edgeModes
+        val hotPixelModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES)?.toSet().orEmpty()
+        supportsHotPixelFast = CaptureRequest.HOT_PIXEL_MODE_FAST in hotPixelModes
+        sensorUsesRealtimeClock = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+        val faceModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)?.toSet().orEmpty()
+        faceDetectMode = when {
+            CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE in faceModes ->
+                CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE
+            CaptureRequest.STATISTICS_FACE_DETECT_MODE_FULL in faceModes ->
+                CaptureRequest.STATISTICS_FACE_DETECT_MODE_FULL
+            else -> CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
+        }
+        lastDispatchedFace = null
+        lastFaceDispatchNs = 0L
+        availableFpsRanges = chars
             .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             .orEmpty()
-        captureFpsRange = availableFpsRanges
-            .filter { range -> targetFps in range.lower..range.upper }
-            .minWithOrNull(
-                compareBy<Range<Int>>(
-                    { if (it.lower == targetFps && it.upper == targetFps) 0 else 1 },
-                    { it.upper - it.lower },
-                    { -it.lower },
-                ),
-            )
-            ?: availableFpsRanges
-                .filter { range -> range.upper <= targetFps }
-                .maxWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
+            .toList()
+        dynamicFps = targetFps
+        captureFpsRange = selectFpsRange(availableFpsRanges, targetFps)
         captureFpsRange?.let { range ->
             Log.i(TAG, "Camera $cameraId using AE FPS range ${range.lower}-${range.upper} for ${targetFps}fps target")
         } ?: Log.w(TAG, "Camera $cameraId exposes no AE FPS range suitable for ${targetFps}fps target")
@@ -866,11 +952,17 @@ class Camera2Controller(
                                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                                 applyFrameRate(this)
+                                applyQualityControls(this)
+                                applyFaceDetect(this, encoded != null)
                                 applyZoom(this)
                                 applyTorch(this)
                                 applyProControls(this)
                             }.build()
-                            captureSession.setRepeatingRequest(request, null, handler)
+                            if (encoded != null && faceDetectEnabled && faceDetectMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
+                                captureSession.setRepeatingRequest(request, faceCaptureCallback, handler)
+                            } else {
+                                captureSession.setRepeatingRequest(request, null, handler)
+                            }
                             failedCameraIds.clear()
                             if (encoded != null) onStreamingStarted?.invoke()
                         }.onFailure { error ->
@@ -1007,6 +1099,96 @@ class Camera2Controller(
         }
     }
 
+    private fun applyFaceDetect(builder: CaptureRequest.Builder, streaming: Boolean) {
+        if (streaming && faceDetectEnabled && faceDetectMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
+            builder.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, faceDetectMode)
+        }
+    }
+
+    private val faceCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult,
+        ) {
+            if (!faceDetectEnabled) return
+            val listener = onHeroFaceDetected ?: return
+            val nowNs = System.nanoTime()
+            if (nowNs - lastFaceDispatchNs < FACE_DISPATCH_INTERVAL_NS) return
+            lastFaceDispatchNs = nowNs
+
+            val faces = result.get(CaptureResult.STATISTICS_FACES)
+            val sensor = sensorRect ?: return
+            val crop = result.get(CaptureResult.SCALER_CROP_REGION) ?: sensor
+            val best = faces?.maxByOrNull { face ->
+                val b = face.bounds
+                (b.width().toLong().coerceAtLeast(0L)) * (b.height().toLong().coerceAtLeast(0L))
+            }
+            val normalized = best?.bounds?.let { b ->
+                HeroRoiMapper.fromSensorFace(
+                    faceLeft = b.left,
+                    faceTop = b.top,
+                    faceRight = b.right,
+                    faceBottom = b.bottom,
+                    cropLeft = crop.left,
+                    cropTop = crop.top,
+                    cropRight = crop.right,
+                    cropBottom = crop.bottom,
+                    streamAspectRatio = streamAspectRatio,
+                    mirrorHorizontal = false,
+                )
+            }
+            if (HeroRoiMapper.hasMovedSignificantly(lastDispatchedFace, normalized)) {
+                lastDispatchedFace = normalized
+                listener(normalized)
+            }
+        }
+    }
+
+    /**
+     * Enables zero-latency ISP noise reduction, edge clarity, and hardware OIS
+     * (or API 33+ WYSIWYG preview stabilization when OIS is absent) to remove
+     * micro-shake and high-frequency sensor grain that waste 30-50% of low-bitrate
+     * video budgets. Never enables legacy EIS MODE_ON or HIGH_QUALITY NR/edge modes
+     * that add multi-frame lag or halve FPS.
+     */
+    private fun applyQualityControls(builder: CaptureRequest.Builder) {
+        if (supportsOis) {
+            builder.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
+            )
+            if (supportsVideoStabOff) {
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+                )
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            supportsPreviewStabilization && !streamingHdr && !exclusiveStreamingOutput
+        ) {
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION,
+            )
+            if (supportsOisOff) {
+                builder.set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF,
+                )
+            }
+        }
+        if (supportsNoiseReductionFast) {
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+        }
+        if (supportsEdgeFast) {
+            builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+        }
+        if (supportsHotPixelFast) {
+            builder.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_FAST)
+        }
+    }
+
     private fun applyTorch(builder: CaptureRequest.Builder) {
         if (!flashAvailable) return
         builder.set(
@@ -1041,7 +1223,7 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, it)
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, state.sensitivityIso)
-            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / targetFps)
+            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / dynamicFps.coerceAtLeast(10))
         }
     }
 
@@ -1076,6 +1258,8 @@ class Camera2Controller(
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 applyFrameRate(this)
+                applyQualityControls(this)
+                applyFaceDetect(this, encoded != null)
                 applyZoom(this)
                 applyTorch(this)
                 applyProControls(this)
@@ -1086,7 +1270,15 @@ class Camera2Controller(
                 currentSession.capture(request.build(), null, handler)
                 request.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             }
-            currentSession.setRepeatingRequest(request.build(), null, handler)
+            currentSession.setRepeatingRequest(
+                request.build(),
+                if (encoded != null && faceDetectEnabled && faceDetectMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
+                    faceCaptureCallback
+                } else {
+                    null
+                },
+                handler,
+            )
         }.onFailure { error ->
             val current = sessionGeneration.get() == generation &&
                 camera === device &&

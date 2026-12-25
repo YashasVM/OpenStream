@@ -32,8 +32,8 @@
 namespace {
 
 constexpr const char *kTag = "shinSRT";
-constexpr int kMinSrtLatencyMs = 80;
-constexpr int kMaxSrtLatencyMs = 200;
+constexpr int kMinSrtLatencyMs = 40;
+constexpr int kMaxSrtLatencyMs = 1000;
 constexpr int kListenerAcceptPollMs = 100;
 constexpr int kMediaCodecBufferFlagKeyFrame = 1;
 constexpr int kMediaCodecBufferFlagCodecConfig = 2;
@@ -231,7 +231,9 @@ std::vector<uint8_t> makeAdtsFrame(const std::vector<uint8_t> &accessUnit,
 class MpegTsMuxer {
  public:
   explicit MpegTsMuxer(VideoCodec codec, bool audioOnly = false)
-      : codec_(codec), audioOnly_(audioOnly) {}
+      : codec_(codec), audioOnly_(audioOnly) {
+    buildStaticTables();
+  }
 
   void setAudioOnly(bool audioOnly) {
     if (audioOnly_ == audioOnly) {
@@ -240,26 +242,65 @@ class MpegTsMuxer {
     audioOnly_ = audioOnly;
     pmtVersion_ = static_cast<uint8_t>((pmtVersion_ + 1u) & 0x1fu);
     forceTables_ = true;
+    pmtDirty_ = true;
   }
 
   bool isAudioOnly() const { return audioOnly_; }
 
   std::vector<uint8_t> muxAccessUnit(const std::vector<uint8_t> &accessUnit,
                                      int64_t presentationTimeUs,
-                                     bool keyFrame) {
+                                     bool keyFrame,
+                                     const std::vector<uint8_t> *prefixConfig = nullptr) {
     if (audioOnly_) {
       setAudioOnly(false);
     }
+    const size_t prefixSize = prefixConfig ? prefixConfig->size() : 0;
+    std::array<uint8_t, 64> seiBuf{};
+    const size_t seiSize =
+        presentationTimeUs > 0
+            ? buildCaptureTimestampSei(seiBuf.data(),
+                                       codec_,
+                                       static_cast<uint64_t>(presentationTimeUs),
+                                       static_cast<uint32_t>(packetIndex_),
+                                       keyFrame ? 1u : 0u)
+            : 0;
+    const size_t elementarySize = prefixSize + seiSize + accessUnit.size();
+    std::array<uint8_t, 14> pesHeader{};
+    const uint64_t pts = pts90k(presentationTimeUs);
+    const size_t pesPayloadLength = elementarySize + 8;
+    const uint16_t packetLength =
+        pesPayloadLength > 0xffff ? 0 : static_cast<uint16_t>(pesPayloadLength);
+    pesHeader[0] = 0x00;
+    pesHeader[1] = 0x00;
+    pesHeader[2] = 0x01;
+    pesHeader[3] = 0xe0;
+    pesHeader[4] = static_cast<uint8_t>((packetLength >> 8u) & 0xffu);
+    pesHeader[5] = static_cast<uint8_t>(packetLength & 0xffu);
+    pesHeader[6] = 0x80;
+    pesHeader[7] = 0x80;
+    pesHeader[8] = 0x05;
+    writePtsBytes(&pesHeader[9], 0x02, pts);
     std::vector<uint8_t> output;
-    output.reserve(estimatePacketizedSize(accessUnit.size() + 32) + kTableBytes);
+    output.reserve(estimatePacketizedSize(pesHeader.size() + elementarySize + 8) + kTableBytes);
     if (forceTables_ || keyFrame || packetIndex_ % 30 == 0) {
       writePat(output);
       writePmt(output);
       forceTables_ = false;
     }
 
-    std::vector<uint8_t> payload = buildPes(accessUnit, presentationTimeUs);
-    packetizePayload(output, kVideoPid, payload, true, pts90k(presentationTimeUs));
+    std::array<Segment, 4> segments{};
+    size_t segmentCount = 0;
+    segments[segmentCount++] = Segment{pesHeader.data(), pesHeader.size()};
+    if (prefixSize > 0) {
+      segments[segmentCount++] = Segment{prefixConfig->data(), prefixSize};
+    }
+    if (seiSize > 0) {
+      segments[segmentCount++] = Segment{seiBuf.data(), seiSize};
+    }
+    if (!accessUnit.empty()) {
+      segments[segmentCount++] = Segment{accessUnit.data(), accessUnit.size()};
+    }
+    packetizeSegments(output, kVideoPid, segments.data(), segmentCount, true, pts, keyFrame);
     ++packetIndex_;
     return output;
   }
@@ -277,6 +318,58 @@ class MpegTsMuxer {
   static constexpr uint16_t kVideoPid = 0x101;
   static constexpr uint16_t kAudioPid = 0x102;
   static constexpr size_t kTableBytes = 188 * 2;
+
+  // Builds a standards-compliant H.264 (NAL 6) or HEVC (NAL 39 PREFIX_SEI)
+  // user_data_unregistered SEI NAL carrying the exact Camera2 CLOCK_BOOTTIME
+  // capture timestamp for ±2 ms OBS multi-cam & external-mic phase alignment.
+  static size_t buildCaptureTimestampSei(uint8_t *out,
+                                         VideoCodec codec,
+                                         uint64_t captureTimeUs,
+                                         uint32_t sequence,
+                                         uint32_t flags) {
+    constexpr std::array<uint8_t, 16> kUuid = {
+        'O', 'P', 'E', 'N', 'S', 'T', 'R', 'E',
+        'A', 'M', 'T', 'S', 'V', '1', 0x00, 0x01,
+    };
+    std::array<uint8_t, 35> rbsp{};
+    size_t r = 0;
+    rbsp[r++] = 0x05;  // SEI payloadType: user_data_unregistered
+    rbsp[r++] = 32;    // payloadSize: 16-byte UUID + 8-byte ts + 4-byte seq + 4-byte flags
+    for (uint8_t b : kUuid) rbsp[r++] = b;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      rbsp[r++] = static_cast<uint8_t>((captureTimeUs >> static_cast<unsigned>(shift)) & 0xffu);
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      rbsp[r++] = static_cast<uint8_t>((sequence >> static_cast<unsigned>(shift)) & 0xffu);
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      rbsp[r++] = static_cast<uint8_t>((flags >> static_cast<unsigned>(shift)) & 0xffu);
+    }
+    rbsp[r++] = 0x80;  // RBSP trailing stop bit
+
+    size_t n = 0;
+    out[n++] = 0x00;
+    out[n++] = 0x00;
+    out[n++] = 0x00;
+    out[n++] = 0x01;
+    if (codec == VideoCodec::Hevc) {
+      out[n++] = 0x4e;  // PREFIX_SEI_NUT (39 << 1)
+      out[n++] = 0x01;  // nuh_layer_id=0, nuh_temporal_id_plus1=1
+    } else {
+      out[n++] = 0x06;  // H.264 SEI
+    }
+    int zeroRun = 0;
+    for (size_t i = 0; i < r; ++i) {
+      const uint8_t b = rbsp[i];
+      if (zeroRun >= 2 && b <= 0x03) {
+        out[n++] = 0x03;  // Emulation prevention three byte
+        zeroRun = 0;
+      }
+      out[n++] = b;
+      zeroRun = (b == 0x00) ? (zeroRun + 1) : 0;
+    }
+    return n;
+  }
 
   uint8_t nextContinuity(uint16_t pid) {
     uint8_t &counter = continuity_[pid];
@@ -297,92 +390,107 @@ class MpegTsMuxer {
     return ((payloadSize + 183) / 184) * 188;
   }
 
-  void packetizeSection(std::vector<uint8_t> &output, uint16_t pid, const std::vector<uint8_t> &section) {
-    std::vector<uint8_t> payload;
-    payload.reserve(section.size() + 1);
-    payload.push_back(0x00);
-    payload.insert(payload.end(), section.begin(), section.end());
-    packetizePayload(output, pid, payload, true, std::nullopt);
+  void buildStaticTables() {
+    patPayload_.clear();
+    patPayload_.reserve(18);
+    patPayload_.push_back(0x00);  // pointer field
+    std::vector<uint8_t> patSection;
+    patSection.reserve(17);
+    patSection.push_back(0x00);
+    append16(patSection, 0xb000 | 13);
+    append16(patSection, 0x0001);
+    patSection.push_back(0xc1);
+    patSection.push_back(0x00);
+    patSection.push_back(0x00);
+    append16(patSection, kProgramNumber);
+    append16(patSection, 0xe000 | kPmtPid);
+    append32(patSection, crc32Mpeg(patSection.data(), patSection.size()));
+    patPayload_.insert(patPayload_.end(), patSection.begin(), patSection.end());
+    pmtDirty_ = true;
   }
 
   void writePat(std::vector<uint8_t> &output) {
-    std::vector<uint8_t> section;
-    section.reserve(17);
-    section.push_back(0x00);
-    append16(section, 0xb000 | 13);
-    append16(section, 0x0001);
-    section.push_back(0xc1);
-    section.push_back(0x00);
-    section.push_back(0x00);
-    append16(section, kProgramNumber);
-    append16(section, 0xe000 | kPmtPid);
-    append32(section, crc32Mpeg(section.data(), section.size()));
-    packetizeSection(output, 0x0000, section);
+    packetizePayload(output, 0x0000, patPayload_, true, std::nullopt);
   }
 
   void writePmt(std::vector<uint8_t> &output) {
-    const uint16_t sectionLength = audioOnly_ ? 18 : 23;
-    const uint16_t pcrPid = audioOnly_ ? kAudioPid : kVideoPid;
-    std::vector<uint8_t> section;
-    section.reserve(static_cast<size_t>(sectionLength) + 3);
-    section.push_back(0x02);
-    append16(section, static_cast<uint16_t>(0xb000u | sectionLength));
-    append16(section, kProgramNumber);
-    section.push_back(static_cast<uint8_t>(0xc1u | ((pmtVersion_ & 0x1fu) << 1u)));
-    section.push_back(0x00);
-    section.push_back(0x00);
-    append16(section, static_cast<uint16_t>(0xe000u | pcrPid));
-    append16(section, 0xf000);
-    if (!audioOnly_) {
-      section.push_back(streamType());
-      append16(section, 0xe000 | kVideoPid);
-      append16(section, 0xf000);
+    if (pmtDirty_ || pmtPayload_.empty()) {
+      const uint16_t sectionLength = audioOnly_ ? 18 : 23;
+      const uint16_t pcrPid = audioOnly_ ? kAudioPid : kVideoPid;
+      pmtPayload_.clear();
+      pmtPayload_.reserve(static_cast<size_t>(sectionLength) + 4);
+      pmtPayload_.push_back(0x00);  // pointer field
+      std::vector<uint8_t> pmtSection;
+      pmtSection.reserve(static_cast<size_t>(sectionLength) + 3);
+      pmtSection.push_back(0x02);
+      append16(pmtSection, static_cast<uint16_t>(0xb000u | sectionLength));
+      append16(pmtSection, kProgramNumber);
+      pmtSection.push_back(static_cast<uint8_t>(0xc1u | ((pmtVersion_ & 0x1fu) << 1u)));
+      pmtSection.push_back(0x00);
+      pmtSection.push_back(0x00);
+      append16(pmtSection, static_cast<uint16_t>(0xe000u | pcrPid));
+      append16(pmtSection, 0xf000);
+      if (!audioOnly_) {
+        pmtSection.push_back(streamType());
+        append16(pmtSection, 0xe000 | kVideoPid);
+        append16(pmtSection, 0xf000);
+      }
+      pmtSection.push_back(0x0f);
+      append16(pmtSection, 0xe000 | kAudioPid);
+      append16(pmtSection, 0xf000);
+      append32(pmtSection, crc32Mpeg(pmtSection.data(), pmtSection.size()));
+      pmtPayload_.insert(pmtPayload_.end(), pmtSection.begin(), pmtSection.end());
+      pmtDirty_ = false;
     }
-    section.push_back(0x0f);
-    append16(section, 0xe000 | kAudioPid);
-    append16(section, 0xf000);
-    append32(section, crc32Mpeg(section.data(), section.size()));
-    packetizeSection(output, kPmtPid, section);
+    packetizePayload(output, kPmtPid, pmtPayload_, true, std::nullopt);
   }
 
-  std::vector<uint8_t> buildPes(const std::vector<uint8_t> &accessUnit, int64_t presentationTimeUs) {
-    std::vector<uint8_t> pes;
-    const uint64_t pts = pts90k(presentationTimeUs);
-    const size_t pesPayloadLength = accessUnit.size() + 8;
-    const uint16_t packetLength = pesPayloadLength > 0xffff ? 0 : static_cast<uint16_t>(pesPayloadLength);
-    pes.reserve(accessUnit.size() + 19);
+  struct Segment {
+    const uint8_t *data;
+    size_t size;
+  };
 
-    pes.insert(pes.end(), {0x00, 0x00, 0x01, 0xe0});
-    append16(pes, packetLength);
-    pes.push_back(0x80);
-    pes.push_back(0x80);
-    pes.push_back(0x05);
-    appendPts(pes, 0x02, pts);
-    pes.insert(pes.end(), accessUnit.begin(), accessUnit.end());
-    return pes;
+  static void writePtsBytes(uint8_t *out, uint8_t prefix, uint64_t pts90k) {
+    const uint64_t pts = pts90k & ((1ull << 33u) - 1u);
+    out[0] = static_cast<uint8_t>((prefix << 4u) | (((pts >> 30u) & 0x07u) << 1u) | 1u);
+    out[1] = static_cast<uint8_t>((pts >> 22u) & 0xffu);
+    out[2] = static_cast<uint8_t>((((pts >> 15u) & 0x7fu) << 1u) | 1u);
+    out[3] = static_cast<uint8_t>((pts >> 7u) & 0xffu);
+    out[4] = static_cast<uint8_t>(((pts & 0x7fu) << 1u) | 1u);
   }
 
-  void packetizePayload(std::vector<uint8_t> &output,
-                        uint16_t pid,
-                        const std::vector<uint8_t> &payload,
-                        bool payloadUnitStart,
-                        std::optional<uint64_t> pcr90k) {
-    size_t offset = 0;
+  void packetizeSegments(std::vector<uint8_t> &output,
+                         uint16_t pid,
+                         const Segment *segments,
+                         size_t segmentCount,
+                         bool payloadUnitStart,
+                         std::optional<uint64_t> pcr90k,
+                         bool randomAccess = false) {
+    size_t totalSize = 0;
+    for (size_t i = 0; i < segmentCount; ++i) {
+      totalSize += segments[i].size;
+    }
+    size_t consumed = 0;
+    size_t segIndex = 0;
+    size_t segOffset = 0;
     bool first = true;
-    while (offset < payload.size()) {
-      std::array<uint8_t, 188> packet{};
-      packet.fill(0xff);
+    while (consumed < totalSize) {
+      const size_t packetBase = output.size();
+      output.resize(packetBase + 188, 0xff);
+      uint8_t *packet = output.data() + packetBase;
       packet[0] = 0x47;
       packet[1] = static_cast<uint8_t>(((payloadUnitStart && first) ? 0x40 : 0x00) | ((pid >> 8u) & 0x1fu));
       packet[2] = static_cast<uint8_t>(pid & 0xffu);
 
       const bool includePcr = first && pcr90k.has_value();
-      const size_t remaining = payload.size() - offset;
-      const size_t minAdaptationBody = includePcr ? 7 : 0;
-      const size_t maxPayloadWithMinAdaptation = 188 - 4 - (minAdaptationBody == 0 ? 0 : 1 + minAdaptationBody);
+      const bool includeRai = first && randomAccess;
+      const size_t remaining = totalSize - consumed;
+      const size_t minAdaptationBody = includePcr ? 7 : (includeRai ? 1 : 0);
+      const size_t maxPayloadWithMinAdaptation =
+          188 - 4 - (minAdaptationBody == 0 ? 0 : 1 + minAdaptationBody);
       size_t chunk = std::min(remaining, maxPayloadWithMinAdaptation);
-      bool hasAdaptation = includePcr || chunk < remaining || chunk < 184;
-      if (!includePcr && remaining >= 184) {
+      bool hasAdaptation = includePcr || includeRai || chunk < remaining || chunk < 184;
+      if (!includePcr && !includeRai && remaining >= 184) {
         hasAdaptation = false;
         chunk = 184;
       }
@@ -393,29 +501,52 @@ class MpegTsMuxer {
         const size_t adaptationLength = 188 - 4 - 1 - chunk;
         packet[payloadOffset++] = static_cast<uint8_t>(adaptationLength);
         if (adaptationLength > 0) {
-          packet[payloadOffset++] = includePcr ? 0x10 : 0x00;
+          uint8_t flags = 0x00;
+          if (includePcr) flags |= 0x10;
+          if (includeRai) flags |= 0x40;
+          packet[payloadOffset++] = flags;
           if (includePcr) {
             writePcr(&packet[payloadOffset], *pcr90k);
             payloadOffset += 6;
           }
-          while (payloadOffset < 188 - chunk) {
-            packet[payloadOffset++] = 0xff;
-          }
+          payloadOffset = 188 - chunk;
         }
       }
 
-      std::copy(payload.begin() + static_cast<std::ptrdiff_t>(offset),
-                payload.begin() + static_cast<std::ptrdiff_t>(offset + chunk),
-                packet.begin() + static_cast<std::ptrdiff_t>(payloadOffset));
-      output.insert(output.end(), packet.begin(), packet.end());
-      offset += chunk;
+      size_t toCopy = chunk;
+      while (toCopy > 0 && segIndex < segmentCount) {
+        const size_t avail = segments[segIndex].size - segOffset;
+        const size_t take = std::min(toCopy, avail);
+        std::copy_n(segments[segIndex].data + segOffset, take, packet + payloadOffset);
+        payloadOffset += take;
+        segOffset += take;
+        toCopy -= take;
+        if (segOffset == segments[segIndex].size) {
+          ++segIndex;
+          segOffset = 0;
+        }
+      }
+      consumed += chunk;
       first = false;
     }
+  }
+
+  void packetizePayload(std::vector<uint8_t> &output,
+                        uint16_t pid,
+                        const std::vector<uint8_t> &payload,
+                        bool payloadUnitStart,
+                        std::optional<uint64_t> pcr90k,
+                        bool randomAccess = false) {
+    const Segment segment{payload.data(), payload.size()};
+    packetizeSegments(output, pid, &segment, 1, payloadUnitStart, pcr90k, randomAccess);
   }
 
   VideoCodec codec_;
   bool audioOnly_ = false;
   uint8_t pmtVersion_ = 0;
+  std::vector<uint8_t> patPayload_;
+  std::vector<uint8_t> pmtPayload_;
+  bool pmtDirty_ = true;
   std::map<uint16_t, uint8_t> continuity_;
   bool forceTables_ = true;
   uint64_t packetIndex_ = 0;
@@ -468,6 +599,11 @@ struct SrtUrl {
   std::string localAddress;
   std::string localInterface;
   std::string requiredPeer;
+  // Feature #4: Native libsrt 1.5.7 multi-path bonding (Wi-Fi + 5G/LTE).
+  std::string bondingMode;
+  std::string backupAddress;
+  std::string backupHost;
+  std::string backupPort;
 };
 
 std::optional<std::string> percentDecode(const std::string &value) {
@@ -578,6 +714,13 @@ std::optional<SrtUrl> parseSrtUrl(const std::string &url) {
       if (part.rfind("localaddr=", 0) == 0) {
         parsed.localAddress = part.substr(10);
       }
+      if (part.rfind("bonding=", 0) == 0) {
+        const std::string mode = part.substr(8);
+        if (mode == "backup" || mode == "broadcast") parsed.bondingMode = mode;
+      }
+      if (part.rfind("backupaddr=", 0) == 0) parsed.backupAddress = part.substr(11);
+      if (part.rfind("backuphost=", 0) == 0) parsed.backupHost = part.substr(11);
+      if (part.rfind("backupport=", 0) == 0) parsed.backupPort = part.substr(11);
       constexpr const char *latencyKey = "latency=";
       if (part.rfind(latencyKey, 0) == 0) {
         const std::string value = part.substr(std::strlen(latencyKey));
@@ -680,6 +823,22 @@ class NativeSender {
 #endif
   }
 
+#if OPENSTREAM_HAVE_LIBSRT
+  struct BondingApi {
+    SRTSOCKET (*createGroup)(SRT_GROUP_TYPE) = nullptr;
+    int (*connectGroup)(SRTSOCKET, SRT_SOCKGROUPCONFIG *, int) = nullptr;
+    SRT_SOCKGROUPCONFIG (*prepareEndpoint)(const sockaddr *, const sockaddr *, int) = nullptr;
+    bool available() const {
+      return createGroup != nullptr && connectGroup != nullptr && prepareEndpoint != nullptr;
+    }
+  };
+
+  void setBondingApi(BondingApi api) {
+    std::lock_guard<std::mutex> lock(socketMutex_);
+    bondingApi_ = api;
+  }
+#endif
+
   bool connect(const std::string &url, uint64_t expectedLifecycleGeneration) {
 #if OPENSTREAM_HAVE_LIBSRT
     // Every native side effect of this attempt is scoped to its lifecycle and
@@ -702,6 +861,14 @@ class NativeSender {
       return false;
     }
 
+    // Feature #4: Attempt native libsrt 1.5.7 multi-path group bonding
+    // (SRT_GTYPE_BACKUP / SRT_GTYPE_BROADCAST) when requested and supported.
+    // Falls back gracefully to single-socket caller if peer lacks groupconnect.
+    if (!parsed->irl && !parsed->bondingMode.empty() &&
+        connectBondedGroup(*parsed, expectedLifecycleGeneration)) {
+      return true;
+    }
+
     const SRTSOCKET socket = srt_create_socket();
     if (socket == SRT_INVALID_SOCK) {
       logError("Could not create SRT socket");
@@ -722,11 +889,12 @@ class NativeSender {
         releaseAttemptSocket(socket, attempt);
         return false;
       }
+      tuneWirelessSrtSocket(socket, true);
     } else {
     int yes = 1;
     int transportType = SRTT_LIVE;
     int payloadSize = 188 * 7;
-    int sendTimeoutMs = 120;
+    int sendTimeoutMs = 200;
     int tooLatePacketDrop = 1;
     int connectTimeoutMs = 2000;
     int peerIdleTimeoutMs = 4000;
@@ -740,6 +908,7 @@ class NativeSender {
     const int latency = parsed->latencyMs;
     srt_setsockopt(socket, 0, SRTO_LATENCY, &latency, sizeof latency);
     srt_setsockopt(socket, 0, SRTO_PEERLATENCY, &latency, sizeof latency);
+    tuneWirelessSrtSocket(socket, false);
     }
 
     if (parsed->localAddress.empty() &&
@@ -808,7 +977,24 @@ class NativeSender {
       releaseAttemptSocket(socket, attempt);
       return false;
     }
-    return ownsAttemptSocket(socket, attempt);
+    // Store hot-standby backup route (e.g. pre-warmed 5G/LTE interface) so if
+    // the primary Wi-Fi link dies on a single-socket peer (standard FFmpeg OBS),
+    // sendNow() can fail over immediately without waiting for OS route teardown.
+    {
+      std::lock_guard<std::mutex> lock(socketMutex_);
+      if (!ownsAttemptSocketLocked(socket, attempt)) {
+        return false;
+      }
+      if (!parsed->irl && !parsed->bondingMode.empty() &&
+          (!parsed->backupAddress.empty() || !parsed->backupHost.empty() || !parsed->backupPort.empty())) {
+        hotBackupRoute_ = *parsed;
+        hotBackupAttempted_ = false;
+      } else {
+        hotBackupRoute_.reset();
+        hotBackupAttempted_ = false;
+      }
+    }
+    return true;
 #else
     (void)url;
     setConnectError("CONFIG: Native SRT library built without libsrt");
@@ -868,7 +1054,7 @@ class NativeSender {
     int yes = 1;
     int transportType = SRTT_LIVE;
     int payloadSize = 188 * 7;
-    int sendTimeoutMs = 120;
+    int sendTimeoutMs = 200;
     int tooLatePacketDrop = 1;
     int peerIdleTimeoutMs = 4000;
     const int latency = parsed->latencyMs;
@@ -881,6 +1067,7 @@ class NativeSender {
     srt_setsockopt(listenerSocket, 0, SRTO_PEERIDLETIMEO, &peerIdleTimeoutMs, sizeof peerIdleTimeoutMs);
     srt_setsockopt(listenerSocket, 0, SRTO_LATENCY, &latency, sizeof latency);
     srt_setsockopt(listenerSocket, 0, SRTO_PEERLATENCY, &latency, sizeof latency);
+    tuneWirelessSrtSocket(listenerSocket, false);
     // Keep accept nonblocking. Cancellation is observed through a short epoll
     // wait, and the thread that owns this listener closes it after leaving the
     // wait. Closing it from disconnect() while srt_accept() is blocked can
@@ -987,6 +1174,7 @@ class NativeSender {
     srt_setsockopt(acceptedSocket, 0, SRTO_SNDTIMEO, &sendTimeoutMs, sizeof sendTimeoutMs);
     srt_setsockopt(acceptedSocket, 0, SRTO_TLPKTDROP, &tooLatePacketDrop, sizeof tooLatePacketDrop);
     srt_setsockopt(acceptedSocket, 0, SRTO_PEERIDLETIMEO, &peerIdleTimeoutMs, sizeof peerIdleTimeoutMs);
+    tuneWirelessSrtSocket(acceptedSocket, false);
     if (!setSocketForLifecycle(acceptedSocket, expectedLifecycleGeneration)) {
       srt_close(acceptedSocket);
       return false;
@@ -1000,7 +1188,7 @@ class NativeSender {
 #endif
   }
 
-  std::optional<std::array<double, 7>> telemetry() {
+  std::optional<std::array<double, 12>> telemetry() {
 #if OPENSTREAM_HAVE_LIBSRT
     // Keep socket ownership across bstats so teardown cannot close/reuse its ID.
     std::lock_guard<std::mutex> socketLock(socketMutex_);
@@ -1010,18 +1198,26 @@ class NativeSender {
     SRT_TRACEBSTATS stats{};
     if (srt_bstats(socket_, &stats, 0) == SRT_ERROR) return std::nullopt;
     std::lock_guard<std::mutex> queueLock(sendQueueMutex_);
-    return std::array<double, 7>{
-        static_cast<double>(stats.pktSentTotal), static_cast<double>(stats.pktSndLossTotal),
-        static_cast<double>(stats.pktRetransTotal), stats.msRTT,
-        static_cast<double>(stats.msSndBuf), static_cast<double>(sendQueueBytes_),
-        static_cast<double>(stats.pktSndBuf)};
+    return std::array<double, 12>{
+        static_cast<double>(stats.pktSentTotal),
+        static_cast<double>(stats.pktSndLossTotal),
+        static_cast<double>(stats.pktRetransTotal),
+        stats.msRTT,
+        static_cast<double>(stats.msSndBuf),
+        static_cast<double>(sendQueueBytes_),
+        static_cast<double>(stats.pktSndBuf),
+        stats.mbpsBandwidth,
+        stats.mbpsSendRate,
+        static_cast<double>(stats.pktSndDropTotal),
+        static_cast<double>(droppedFrames_),
+        waitingForKeyframe_ ? 1.0 : 0.0};
 #else
     return std::nullopt;
 #endif
   }
 
-  bool bindRouteSocket(int socket, const SrtUrl &url, const sockaddr_in &address) {
 #if OPENSTREAM_HAVE_LIBSRT
+  bool bindRouteSocket(int socket, const SrtUrl &url, const sockaddr_in &address) {
     if (url.localInterface.empty()) {
       return url.requiredPeer.empty() &&
           srt_bind(socket, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != SRT_ERROR;
@@ -1047,13 +1243,9 @@ class NativeSender {
       return false;
     }
     return true;
-#else
-    return false;
-#endif
   }
 
   bool verifySocketLocalAddress(SRTSOCKET sock, const std::string &required) {
-#if OPENSTREAM_HAVE_LIBSRT
     if (required.empty()) return true;
     sockaddr_in actual{};
     int length = sizeof(actual);
@@ -1062,11 +1254,8 @@ class NativeSender {
         inet_pton(AF_INET, required.c_str(), &expected) == 1 &&
         srt_getsockname(sock, reinterpret_cast<sockaddr *>(&actual), &length) == 0 &&
         actual.sin_family == AF_INET && actual.sin_addr.s_addr == expected.s_addr;
-#else
-    (void)sock;
-    return required.empty();
-#endif
   }
+#endif
 
   bool verifyLocalAddress(const std::string &required) {
 #if OPENSTREAM_HAVE_LIBSRT
@@ -1078,7 +1267,7 @@ class NativeSender {
 #endif
   }
 
-  bool sendNow(const std::vector<uint8_t> &bytes, uint64_t generation) {
+  bool sendNow(const std::vector<uint8_t> &inputBytes, uint64_t generation) {
 #if OPENSTREAM_HAVE_LIBSRT
     std::lock_guard<std::mutex> ioLock(ioMutex_);
     if (generation != connectionGeneration_.load(std::memory_order_acquire)) {
@@ -1088,31 +1277,127 @@ class NativeSender {
     if (socket == SRT_INVALID_SOCK) {
       return false;
     }
+    SRTSOCKET activeSocket = socket;
+    if (coalesceGeneration_ != generation) {
+      coalesceTail_.clear();
+      coalesceGeneration_ = generation;
+      wireContinuity_.clear();
+    }
+    // Coalesce partial TS tails (< 1316 B) across consecutive queued packets into
+    // a reusable scratch buffer (zero per-frame heap allocation on steady state).
+    sendScratch_.clear();
+    if (!coalesceTail_.empty()) {
+      sendScratch_.insert(sendScratch_.end(), coalesceTail_.begin(), coalesceTail_.end());
+      coalesceTail_.clear();
+    }
+    sendScratch_.insert(sendScratch_.end(), inputBytes.begin(), inputBytes.end());
+    std::vector<uint8_t> &bytes = sendScratch_;
     constexpr size_t kChunkSize = 188 * 7;
+    constexpr int kMaxConsecutiveSendTimeouts = 4;
     size_t offset = 0;
+    int transientTimeouts = 0;
     while (offset < bytes.size()) {
       if (generation != connectionGeneration_.load(std::memory_order_acquire)) {
         return true;
       }
-      const size_t chunk = std::min(kChunkSize, bytes.size() - offset);
-      const int sent = srt_sendmsg(socket,
+      const size_t remaining = bytes.size() - offset;
+      if (remaining < kChunkSize && hasQueuedForGeneration(generation)) {
+        coalesceTail_.assign(bytes.begin() + static_cast<std::ptrdiff_t>(offset), bytes.end());
+        return true;
+      }
+      const size_t chunk = std::min(kChunkSize, remaining);
+      // Reassign strictly continuous per-PID MPEG-TS continuity counters right
+      // at wire transmission (only on first attempt of this chunk) so GOP
+      // shedding or coalescing NEVER produces false continuity jumps at FFmpeg.
+      if (transientTimeouts == 0) {
+        for (size_t pos = offset; pos + 188 <= offset + chunk; pos += 188) {
+          if (bytes[pos] == 0x47 && (bytes[pos + 3] & 0x10u) != 0) {
+            const uint16_t pid =
+                static_cast<uint16_t>(((bytes[pos + 1] & 0x1fu) << 8u) | bytes[pos + 2]);
+            uint8_t &cc = wireContinuity_[pid];
+            bytes[pos + 3] = static_cast<uint8_t>((bytes[pos + 3] & 0xf0u) | (cc & 0x0fu));
+            cc = static_cast<uint8_t>((cc + 1u) & 0x0fu);
+          }
+        }
+      }
+      const int sent = srt_sendmsg(activeSocket,
                                    reinterpret_cast<const char *>(bytes.data() + offset),
                                    static_cast<int>(chunk),
                                    -1,
                                    0);
       if (sent == SRT_ERROR) {
+        int sysErr = 0;
+        const int srtErr = srt_getlasterror(&sysErr);
+        const bool transient =
+            (srtErr == SRT_EASYNCSND || srtErr == SRT_ETIMEOUT) &&
+            srt_getsockstate(activeSocket) == SRTS_CONNECTED &&
+            transientTimeouts < kMaxConsecutiveSendTimeouts;
+        if (transient) {
+          ++transientTimeouts;
+          continue;
+        }
+        // Feature #4: Hot-standby multi-path failover (Wi-Fi -> 5G/LTE) for
+        // standard single-socket receivers when native SRT groupconnect is absent.
+        if (tryHotFailoverOnIoThread(generation)) {
+          const SRTSOCKET backupSock = currentSocket();
+          if (backupSock != SRT_INVALID_SOCK) {
+            // Switch active socket, reset wire continuity & transient timeouts,
+            // purge stale queued dependent video P-frames, and re-enter the outer
+            // loop at the SAME offset so this chunk gets fresh CC=0..N counters!
+            activeSocket = backupSock;
+            coalesceTail_.clear();
+            wireContinuity_.clear();
+            transientTimeouts = 0;
+            {
+              std::lock_guard<std::mutex> qLock(sendQueueMutex_);
+              for (auto it = sendQueue_.begin(); it != sendQueue_.end(); ) {
+                if (!it->isAudio && !it->isKeyFrame) {
+                  sendQueueBytes_ -= it->bytes.size();
+                  it = sendQueue_.erase(it);
+                } else {
+                  ++it;
+                }
+              }
+              setWaitingForKeyframeLocked(true);
+            }
+            continue;
+          }
+        }
         __android_log_print(ANDROID_LOG_ERROR, kTag, "SRT send failed: %s", srt_getlasterror_str());
+        coalesceTail_.clear();
         return false;
       }
       if (sent <= 0) {
         logError("SRT send made no progress");
+        coalesceTail_.clear();
         return false;
       }
+      transientTimeouts = 0;
       offset += static_cast<size_t>(sent);
+    }
+    // Refresh live libsrt excess send-buffer pressure (O(1) in-memory read),
+    // subtracting expected healthy RTT flight bytes so clean high-RTT or
+    // high-bitrate links never falsely trigger P-frame shedding.
+    SRT_TRACEBSTATS liveStats{};
+    if (srt_bistats(activeSocket, &liveStats, 0, 1) == 0) {
+      const size_t rawBufBytes =
+          liveStats.byteSndBuf > 0 ? static_cast<size_t>(liveStats.byteSndBuf) : 0u;
+      const double rttMs = liveStats.msRTT > 0.0 ? liveStats.msRTT : 0.0;
+      const int64_t rateSnap = ewmaInputBwAtomic_.load(std::memory_order_acquire);
+      const int64_t rateBps = rateSnap > 0 ? rateSnap : 500'000;
+      const size_t expectedFlightBytes = static_cast<size_t>(
+          (static_cast<double>(rateBps) * (rttMs * 1.25)) / 1000.0);
+      const size_t excessBytes =
+          rawBufBytes > expectedFlightBytes ? (rawBufBytes - expectedFlightBytes) : 0u;
+      const double rttGuardMs = rttMs * 1.25;
+      const int excessMs =
+          liveStats.msSndBuf > rttGuardMs ? static_cast<int>(liveStats.msSndBuf - rttGuardMs) : 0;
+      srtSendBufBytes_.store(excessBytes, std::memory_order_release);
+      srtExcessBufMs_.store(excessMs, std::memory_order_release);
     }
     return true;
 #else
-    (void)bytes;
+    (void)inputBytes;
     (void)generation;
     return false;
 #endif
@@ -1160,6 +1445,158 @@ class NativeSender {
 #endif
   }
 
+  bool isWaitingForKeyframe() const {
+    return waitingForKeyframeAtomic_.load(std::memory_order_acquire);
+  }
+
+  void recordSkippedFrame() {
+    std::lock_guard<std::mutex> lock(sendQueueMutex_);
+    ++skippedDependentFrames_;
+  }
+
+  // Congestion-aware media enqueue: GOP-clean drop-until-keyframe shedding
+  // (never sends undecodable zombie P-frames after a drop), stale video
+  // eviction ahead of fresh keyframes, audio preservation, and live input-rate
+  // tracking for bitrate-scaled queue backlog bounds.
+  bool sendMedia(std::vector<uint8_t> bytes,
+                 bool keyFrame,
+                 bool isAudio,
+                 int64_t presentationTimeUs = -1) {
+#if OPENSTREAM_HAVE_LIBSRT
+    const size_t byteCount = bytes.size();
+    if (byteCount > kMaximumAccessUnitBytes) {
+      return send(std::move(bytes));
+    }
+    {
+      std::lock_guard<std::mutex> lock(sendQueueMutex_);
+      if (!healthy_.load(std::memory_order_acquire) || sendWorkerStopping_) {
+        return false;
+      }
+      // Dynamically scale queue shedding thresholds to current media rate so
+      // 500 kbps Wi-Fi avoids multi-second bufferbloat while 40 Mbps USB 4K
+      // never falsely drops a valid IDR.
+      const size_t softShedBytes = dynamicSoftShedBytesLocked();
+      const size_t keyframeEvictBytes = std::clamp<size_t>(
+          softShedBytes / 2, kMinKeyframeEvictBytes, kMaxKeyframeEvictBytes);
+
+      const size_t srtBufBytes = srtSendBufBytes_.load(std::memory_order_acquire);
+      const int srtExcessMs = srtExcessBufMs_.load(std::memory_order_acquire);
+      const size_t totalBacklogBytes = sendQueueBytes_ + srtBufBytes;
+
+      if (!isAudio && !keyFrame) {
+        if (waitingForKeyframe_) {
+          // Dependent zombie P-frame while already waiting for IDR: do NOT
+          // increment congestionDrops_ again so ABR does not panic-loop.
+          ++skippedDependentFrames_;
+          return true;
+        }
+        if (totalBacklogBytes >= softShedBytes ||
+            srtExcessMs >= kMaxExcessSrtBufMs ||
+            byteCount > kMaximumSendQueueBytes ||
+            sendQueueBytes_ > kMaximumSendQueueBytes - byteCount) {
+          ++droppedFrames_;
+          setWaitingForKeyframeLocked(true);
+          return true;
+        }
+      }
+      if (!isAudio && keyFrame &&
+          (sendQueueBytes_ >= keyframeEvictBytes ||
+           sendQueueBytes_ + byteCount > kMaximumSendQueueBytes)) {
+        // Evict all stale queued video frames so the fresh keyframe jumps straight to live.
+        bool evictedAny = false;
+        for (auto it = sendQueue_.begin(); it != sendQueue_.end(); ) {
+          if (!it->isAudio) {
+            sendQueueBytes_ -= it->bytes.size();
+            evictedAny = true;
+            it = sendQueue_.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        if (evictedAny) {
+          ++droppedFrames_;
+        }
+      }
+      const bool oversizedAccessUnit = byteCount > kMaximumSendQueueBytes;
+      const bool allowIsolatedOversized =
+          oversizedAccessUnit && sendQueue_.empty() && sendQueueBytes_ == 0;
+      const bool wouldExceedLimit =
+          !allowIsolatedOversized &&
+          (oversizedAccessUnit || sendQueueBytes_ > kMaximumSendQueueBytes - byteCount);
+      if (wouldExceedLimit) {
+        if (!isAudio) {
+          if (!waitingForKeyframe_) {
+            ++droppedFrames_;
+          } else {
+            ++skippedDependentFrames_;
+          }
+          setWaitingForKeyframeLocked(true);
+          return true;
+        }
+        // Evict complete video GOP(s) to preserve uninterrupted audio without
+        // ever leaving orphaned dependent P-frames queued.
+        bool evictedVideo = false;
+        while (!sendQueue_.empty() && sendQueueBytes_ + byteCount > kMaximumSendQueueBytes) {
+          const auto firstVid = std::find_if(sendQueue_.begin(), sendQueue_.end(),
+                                             [](const PendingSend &item) { return !item.isAudio; });
+          if (firstVid == sendQueue_.end()) break;
+          const uint64_t victimGop = firstVid->gopId;
+          for (auto it = sendQueue_.begin(); it != sendQueue_.end(); ) {
+            if (!it->isAudio && it->gopId == victimGop) {
+              sendQueueBytes_ -= it->bytes.size();
+              evictedVideo = true;
+              it = sendQueue_.erase(it);
+            } else {
+              ++it;
+            }
+          }
+        }
+        if (evictedVideo) {
+          ++droppedFrames_;
+          // Ensure no remaining queued video starts with a dependent P-frame.
+          for (auto it = sendQueue_.begin(); it != sendQueue_.end(); ) {
+            if (!it->isAudio) {
+              if (it->isKeyFrame) break;
+              sendQueueBytes_ -= it->bytes.size();
+              it = sendQueue_.erase(it);
+            } else {
+              ++it;
+            }
+          }
+          const bool hasRemainingVideo = std::any_of(
+              sendQueue_.begin(), sendQueue_.end(),
+              [](const PendingSend &item) { return !item.isAudio; });
+          if (!hasRemainingVideo) {
+            setWaitingForKeyframeLocked(true);
+          }
+        }
+        if (sendQueueBytes_ + byteCount > kMaximumSendQueueBytes) {
+          ++droppedFrames_;
+          return true;
+        }
+      }
+      if (!isAudio && keyFrame) {
+        ++currentGopId_;
+        setWaitingForKeyframeLocked(false);
+      }
+      if (!isAudio) {
+        updateInputRateLocked(byteCount, presentationTimeUs);
+      }
+      const uint64_t generation = connectionGeneration_.load(std::memory_order_acquire);
+      sendQueue_.push_back(PendingSend{generation, std::move(bytes), isAudio, keyFrame, currentGopId_});
+      sendQueueBytes_ += byteCount;
+    }
+    sendQueueWake_.notify_one();
+    return true;
+#else
+    (void)bytes;
+    (void)keyFrame;
+    (void)isAudio;
+    (void)presentationTimeUs;
+    return false;
+#endif
+  }
+
   void disconnect() {
 #if OPENSTREAM_HAVE_LIBSRT
     healthy_ = false;
@@ -1168,6 +1605,7 @@ class NativeSender {
       std::lock_guard<std::mutex> lock(sendQueueMutex_);
       sendQueue_.clear();
       sendQueueBytes_ = 0;
+      resetSessionMediaStateLocked();
     }
     std::lock_guard<std::mutex> ioLock(ioMutex_);
     const SRTSOCKET socket = takeSocket();
@@ -1189,7 +1627,291 @@ class NativeSender {
   struct PendingSend {
     uint64_t generation;
     std::vector<uint8_t> bytes;
+    bool isAudio = false;
+    bool isKeyFrame = false;
+    uint64_t gopId = 0;
   };
+
+#if OPENSTREAM_HAVE_LIBSRT
+  bool connectBondedGroup(const SrtUrl &parsed, uint64_t expectedLifecycleGeneration) {
+    BondingApi api{};
+    {
+      std::lock_guard<std::mutex> lock(socketMutex_);
+      api = bondingApi_;
+    }
+    if (!api.available()) return false;
+
+    const SRT_GROUP_TYPE gtype =
+        parsed.bondingMode == "broadcast" ? SRT_GTYPE_BROADCAST : SRT_GTYPE_BACKUP;
+    const SRTSOCKET group = api.createGroup(gtype);
+    if (group == SRT_INVALID_SOCK) return false;
+
+    int yes = 1;
+    int transportType = SRTT_LIVE;
+    int payloadSize = 188 * 7;
+    int sendTimeoutMs = 200;
+    int tooLatePacketDrop = 1;
+    int connectTimeoutMs = 2000;
+    int peerIdleTimeoutMs = 4000;
+    const int latency = parsed.latencyMs;
+    srt_setsockopt(group, 0, SRTO_TRANSTYPE, &transportType, sizeof transportType);
+    srt_setsockopt(group, 0, SRTO_SENDER, &yes, sizeof yes);
+    srt_setsockopt(group, 0, SRTO_PAYLOADSIZE, &payloadSize, sizeof payloadSize);
+    srt_setsockopt(group, 0, SRTO_SNDTIMEO, &sendTimeoutMs, sizeof sendTimeoutMs);
+    srt_setsockopt(group, 0, SRTO_TLPKTDROP, &tooLatePacketDrop, sizeof tooLatePacketDrop);
+    srt_setsockopt(group, 0, SRTO_CONNTIMEO, &connectTimeoutMs, sizeof connectTimeoutMs);
+    srt_setsockopt(group, 0, SRTO_PEERIDLETIMEO, &peerIdleTimeoutMs, sizeof peerIdleTimeoutMs);
+    srt_setsockopt(group, 0, SRTO_LATENCY, &latency, sizeof latency);
+    srt_setsockopt(group, 0, SRTO_PEERLATENCY, &latency, sizeof latency);
+    tuneWirelessSrtSocket(group, false);
+
+    const auto resolveOne = [](const std::string &host, const std::string &port,
+                               sockaddr_storage &out, int &outLen) -> bool {
+      addrinfo hints{};
+      hints.ai_family = AF_INET;
+      hints.ai_socktype = SOCK_DGRAM;
+      addrinfo *res = nullptr;
+      if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) return false;
+      std::memcpy(&out, res->ai_addr, res->ai_addrlen);
+      outLen = static_cast<int>(res->ai_addrlen);
+      freeaddrinfo(res);
+      return true;
+    };
+
+    sockaddr_storage primaryDst{};
+    int primaryDstLen = 0;
+    if (!resolveOne(parsed.host, parsed.port, primaryDst, primaryDstLen)) {
+      srt_close(group);
+      return false;
+    }
+
+    const std::string backupHost = parsed.backupHost.empty() ? parsed.host : parsed.backupHost;
+    const std::string backupPort = parsed.backupPort.empty() ? parsed.port : parsed.backupPort;
+    sockaddr_storage backupDst{};
+    int backupDstLen = 0;
+    const bool hasBackupDst = resolveOne(backupHost, backupPort, backupDst, backupDstLen);
+
+    sockaddr_in primarySrc{};
+    const sockaddr *primarySrcPtr = nullptr;
+    if (!parsed.localAddress.empty() &&
+        inet_pton(AF_INET, parsed.localAddress.c_str(), &primarySrc.sin_addr) == 1) {
+      primarySrc.sin_family = AF_INET;
+      primarySrcPtr = reinterpret_cast<const sockaddr *>(&primarySrc);
+    }
+
+    sockaddr_in backupSrc{};
+    const sockaddr *backupSrcPtr = nullptr;
+    if (!parsed.backupAddress.empty() &&
+        inet_pton(AF_INET, parsed.backupAddress.c_str(), &backupSrc.sin_addr) == 1) {
+      backupSrc.sin_family = AF_INET;
+      backupSrcPtr = reinterpret_cast<const sockaddr *>(&backupSrc);
+    }
+
+    SRT_SOCKGROUPCONFIG targets[2];
+    int count = 0;
+    targets[count] = api.prepareEndpoint(
+        primarySrcPtr, reinterpret_cast<const sockaddr *>(&primaryDst), primaryDstLen);
+    targets[count].weight = 100;
+    ++count;
+    if (hasBackupDst && (backupSrcPtr != nullptr || backupHost != parsed.host || backupPort != parsed.port)) {
+      targets[count] = api.prepareEndpoint(
+          backupSrcPtr, reinterpret_cast<const sockaddr *>(&backupDst), backupDstLen);
+      targets[count].weight = 10;
+      ++count;
+    }
+
+    const uint64_t attempt = setSocketForLifecycle(group, expectedLifecycleGeneration);
+    if (attempt == 0) {
+      srt_close(group);
+      return false;
+    }
+    if (api.connectGroup(group, targets, count) == SRT_ERROR || !ownsAttemptSocket(group, attempt)) {
+      __android_log_print(
+          ANDROID_LOG_INFO,
+          kTag,
+          "SRT multi-path group connect unavailable (%s); falling back to single-link caller",
+          srt_getlasterror_str());
+      releaseAttemptSocket(group, attempt);
+      return false;
+    }
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kTag,
+        "SRT multi-path %s group connected (%d member link(s))",
+        parsed.bondingMode.c_str(),
+        count);
+    return true;
+  }
+
+  // Hot-standby multi-path failover (called while holding ioMutex_): replaces a
+  // broken primary Wi-Fi SRT socket with the pre-configured backup (5G/LTE) route
+  // in-place on the same connectionGeneration_ so streaming never tears down.
+  bool tryHotFailoverOnIoThread(uint64_t expectedGeneration) {
+    SrtUrl route{};
+    {
+      std::lock_guard<std::mutex> lock(socketMutex_);
+      if (!hotBackupRoute_.has_value() || hotBackupAttempted_ ||
+          expectedGeneration != connectionGeneration_.load(std::memory_order_acquire)) {
+        return false;
+      }
+      hotBackupAttempted_ = true;
+      route = *hotBackupRoute_;
+    }
+    const SRTSOCKET backup = srt_create_socket();
+    if (backup == SRT_INVALID_SOCK) return false;
+    int yes = 1, transportType = SRTT_LIVE, payloadSize = 188 * 7;
+    int sendTimeoutMs = 200, tooLatePacketDrop = 1, connectTimeoutMs = 1500, peerIdleTimeoutMs = 4000;
+    const int latency = route.latencyMs;
+    srt_setsockopt(backup, 0, SRTO_TRANSTYPE, &transportType, sizeof transportType);
+    srt_setsockopt(backup, 0, SRTO_SENDER, &yes, sizeof yes);
+    srt_setsockopt(backup, 0, SRTO_PAYLOADSIZE, &payloadSize, sizeof payloadSize);
+    srt_setsockopt(backup, 0, SRTO_SNDTIMEO, &sendTimeoutMs, sizeof sendTimeoutMs);
+    srt_setsockopt(backup, 0, SRTO_TLPKTDROP, &tooLatePacketDrop, sizeof tooLatePacketDrop);
+    srt_setsockopt(backup, 0, SRTO_CONNTIMEO, &connectTimeoutMs, sizeof connectTimeoutMs);
+    srt_setsockopt(backup, 0, SRTO_PEERIDLETIMEO, &peerIdleTimeoutMs, sizeof peerIdleTimeoutMs);
+    srt_setsockopt(backup, 0, SRTO_LATENCY, &latency, sizeof latency);
+    srt_setsockopt(backup, 0, SRTO_PEERLATENCY, &latency, sizeof latency);
+    tuneWirelessSrtSocket(backup, false);
+
+    if (!route.backupAddress.empty()) {
+      sockaddr_in local{};
+      local.sin_family = AF_INET;
+      if (inet_pton(AF_INET, route.backupAddress.c_str(), &local.sin_addr) != 1 ||
+          srt_bind(backup, reinterpret_cast<sockaddr *>(&local), sizeof local) == SRT_ERROR) {
+        __android_log_print(
+            ANDROID_LOG_WARN,
+            kTag,
+            "SRT multi-path backup bind to %s failed: %s",
+            route.backupAddress.c_str(),
+            srt_getlasterror_str());
+        srt_close(backup);
+        return false;
+      }
+    }
+    const std::string host = route.backupHost.empty() ? route.host : route.backupHost;
+    const std::string port = route.backupPort.empty() ? route.port : route.backupPort;
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    addrinfo *res = nullptr;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
+      srt_close(backup);
+      return false;
+    }
+    bool ok = false;
+    for (addrinfo *c = res; c != nullptr; c = c->ai_next) {
+      if (srt_connect(backup, c->ai_addr, static_cast<int>(c->ai_addrlen)) == 0) {
+        ok = true;
+        break;
+      }
+    }
+    freeaddrinfo(res);
+    if (!ok) {
+      srt_close(backup);
+      return false;
+    }
+    SRTSOCKET oldSock = SRT_INVALID_SOCK;
+    {
+      std::lock_guard<std::mutex> lock(socketMutex_);
+      if (expectedGeneration != connectionGeneration_.load(std::memory_order_acquire)) {
+        srt_close(backup);
+        return false;
+      }
+      oldSock = socket_;
+      socket_ = backup;
+    }
+    if (oldSock != SRT_INVALID_SOCK) {
+      srt_close(oldSock);
+    }
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kTag,
+        "SRT multi-path hot failover succeeded onto backup route %s:%s",
+        host.c_str(),
+        port.c_str());
+    return true;
+  }
+
+  static void tuneWirelessSrtSocket(SRTSOCKET socket, bool isIrl) {
+    // DSCP AF41 (0x88) maps to 802.11e WMM VI (Video) on Wi-Fi routers for lower
+    // channel contention delay under congestion. Leave SRTO_MAXBW at SRT's live
+    // default (-1) so SRT's pacer never artificially delays IDR keyframes past
+    // tight 40-80 ms TLPKTDROP deadlines. Keep SRTO_SNDBUF bounded (384 KB for
+    // OBS) so congestion back-pressures into sendMedia() for GOP-clean video
+    // shedding and audio preservation instead of multi-MB blind bufferbloat.
+    const int ipTos = 0x88;
+    const int lossMaxTtl = isIrl ? 20 : 10;
+    const int nakReport = 1;
+    const int overheadBw = isIrl ? 35 : 30;
+    const int udpSndBuf = isIrl ? 1024 * 1024 : 512 * 1024;
+    const int srtSndBuf = isIrl ? 2 * 1024 * 1024 : 384 * 1024;
+    srt_setsockopt(socket, 0, SRTO_IPTOS, &ipTos, sizeof ipTos);
+    srt_setsockopt(socket, 0, SRTO_LOSSMAXTTL, &lossMaxTtl, sizeof lossMaxTtl);
+    srt_setsockopt(socket, 0, SRTO_NAKREPORT, &nakReport, sizeof nakReport);
+    srt_setsockopt(socket, 0, SRTO_OHEADBW, &overheadBw, sizeof overheadBw);
+    srt_setsockopt(socket, 0, SRTO_UDP_SNDBUF, &udpSndBuf, sizeof udpSndBuf);
+    srt_setsockopt(socket, 0, SRTO_SNDBUF, &srtSndBuf, sizeof srtSndBuf);
+  }
+#endif
+
+  size_t dynamicSoftShedBytesLocked() const {
+    if (ewmaInputBw_ <= 0) return kSoftShedThresholdBytes;
+    // Target ~250 ms max queued video backlog, clamped to [32 KB, 384 KB] to
+    // keep glass-to-glass lag tight on low-bandwidth Wi-Fi while preserving 4K IDRs.
+    const uint64_t scaled = (static_cast<uint64_t>(ewmaInputBw_) * 25ull) / 100ull;
+    return static_cast<size_t>(std::clamp<uint64_t>(
+        scaled, kMinSoftShedBytes, kMaxSoftShedBytes));
+  }
+
+  void setWaitingForKeyframeLocked(bool waiting) {
+    waitingForKeyframe_ = waiting;
+    waitingForKeyframeAtomic_.store(waiting, std::memory_order_release);
+  }
+
+  void resetSessionMediaStateLocked() {
+    droppedFrames_ = 0;
+    skippedDependentFrames_ = 0;
+    currentGopId_ = 0;
+    setWaitingForKeyframeLocked(false);
+    rateWindowStartUs_ = -1;
+    rateWindowBytes_ = 0;
+    ewmaInputBw_ = 0;
+    ewmaInputBwAtomic_.store(0, std::memory_order_release);
+    srtSendBufBytes_.store(0, std::memory_order_release);
+    srtExcessBufMs_.store(0, std::memory_order_release);
+  }
+
+  void updateInputRateLocked(size_t byteCount, int64_t presentationTimeUs) {
+    if (presentationTimeUs < 0 || waitingForKeyframe_) return;
+    if (rateWindowStartUs_ < 0 || presentationTimeUs < rateWindowStartUs_ ||
+        presentationTimeUs - rateWindowStartUs_ > 5'000'000) {
+      rateWindowStartUs_ = presentationTimeUs;
+      rateWindowBytes_ = byteCount;
+      return;
+    }
+    rateWindowBytes_ += byteCount;
+    const int64_t deltaUs = presentationTimeUs - rateWindowStartUs_;
+    if (deltaUs < 500'000) return;
+    // Add 16 KB/s allowance for audio + MPEG-TS overhead on top of video rate.
+    const int64_t observedBps =
+        static_cast<int64_t>((rateWindowBytes_ * 1'000'000ull) / static_cast<uint64_t>(deltaUs)) +
+        16'000;
+    if (ewmaInputBw_ == 0) {
+      ewmaInputBw_ = observedBps;
+    } else if (observedBps < ewmaInputBw_) {
+      ewmaInputBw_ = (ewmaInputBw_ + observedBps) / 2;
+    } else {
+      ewmaInputBw_ = (ewmaInputBw_ * 3 + observedBps) / 4;
+    }
+    ewmaInputBwAtomic_.store(ewmaInputBw_, std::memory_order_release);
+    rateWindowStartUs_ = presentationTimeUs;
+    rateWindowBytes_ = 0;
+  }
+
+  bool hasQueuedForGeneration(uint64_t generation) {
+    std::lock_guard<std::mutex> lock(sendQueueMutex_);
+    return !sendQueue_.empty() && sendQueue_.front().generation == generation;
+  }
 
   void markGenerationFailed(uint64_t generation) {
 #if OPENSTREAM_HAVE_LIBSRT
@@ -1202,6 +1924,40 @@ class NativeSender {
     std::lock_guard<std::mutex> queueLock(sendQueueMutex_);
     sendQueue_.clear();
     sendQueueBytes_ = 0;
+    setWaitingForKeyframeLocked(false);
+  }
+
+  void flushCoalesceTailIfIdle(uint64_t generation) {
+#if OPENSTREAM_HAVE_LIBSRT
+    std::lock_guard<std::mutex> ioLock(ioMutex_);
+    if (coalesceTail_.empty() || coalesceGeneration_ != generation) return;
+    if (generation != connectionGeneration_.load(std::memory_order_acquire)) {
+      coalesceTail_.clear();
+      return;
+    }
+    const SRTSOCKET socket = currentSocket();
+    if (socket == SRT_INVALID_SOCK) {
+      coalesceTail_.clear();
+      return;
+    }
+    for (size_t pos = 0; pos + 188 <= coalesceTail_.size(); pos += 188) {
+      if (coalesceTail_[pos] == 0x47 && (coalesceTail_[pos + 3] & 0x10u) != 0) {
+        const uint16_t pid =
+            static_cast<uint16_t>(((coalesceTail_[pos + 1] & 0x1fu) << 8u) | coalesceTail_[pos + 2]);
+        uint8_t &cc = wireContinuity_[pid];
+        coalesceTail_[pos + 3] = static_cast<uint8_t>((coalesceTail_[pos + 3] & 0xf0u) | (cc & 0x0fu));
+        cc = static_cast<uint8_t>((cc + 1u) & 0x0fu);
+      }
+    }
+    srt_sendmsg(socket,
+                reinterpret_cast<const char *>(coalesceTail_.data()),
+                static_cast<int>(coalesceTail_.size()),
+                -1,
+                0);
+    coalesceTail_.clear();
+#else
+    (void)generation;
+#endif
   }
 
   void runSendWorker() {
@@ -1217,11 +1973,16 @@ class NativeSender {
         sendQueue_.pop_front();
       }
       const bool sent = sendNow(pending.bytes, pending.generation);
+      bool queueNowEmpty = false;
       {
         std::lock_guard<std::mutex> lock(sendQueueMutex_);
         if (pending.generation == connectionGeneration_.load(std::memory_order_acquire)) {
           sendQueueBytes_ -= pending.bytes.size();
         }
+        queueNowEmpty = sendQueue_.empty();
+      }
+      if (sent && queueNowEmpty) {
+        flushCoalesceTailIfIdle(pending.generation);
       }
       if (!sent) {
         markGenerationFailed(pending.generation);
@@ -1257,6 +2018,10 @@ class NativeSender {
     socket_ = socket;
     socketAttempt_ = ++lastSocketAttempt_;
     connectionGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    {
+      std::lock_guard<std::mutex> queueLock(sendQueueMutex_);
+      resetSessionMediaStateLocked();
+    }
     healthy_.store(true, std::memory_order_release);
     return socketAttempt_;
   }
@@ -1270,6 +2035,8 @@ class NativeSender {
     const SRTSOCKET socket = socket_;
     socket_ = SRT_INVALID_SOCK;
     socketAttempt_ = 0;
+    hotBackupRoute_.reset();
+    hotBackupAttempted_ = false;
     return socket;
   }
 
@@ -1369,19 +2136,43 @@ class NativeSender {
   std::mutex ioMutex_;
   SRTSOCKET socket_ = SRT_INVALID_SOCK;
   SRTSOCKET listener_socket_ = SRT_INVALID_SOCK;
+  BondingApi bondingApi_{};
+  std::optional<SrtUrl> hotBackupRoute_;
+  bool hotBackupAttempted_ = false;
   uint64_t socketAttempt_ = 0;
   uint64_t lastSocketAttempt_ = 0;
   uint64_t lifecycleGeneration_ = 0;
   bool srtStarted_ = false;
 #endif
   static constexpr size_t kMaximumSendQueueBytes = 768 * 1024;
+  static constexpr size_t kSoftShedThresholdBytes = 256 * 1024;
+  static constexpr size_t kMinSoftShedBytes = 32 * 1024;
+  static constexpr size_t kMaxSoftShedBytes = 384 * 1024;
+  static constexpr size_t kMinKeyframeEvictBytes = 24 * 1024;
+  static constexpr size_t kMaxKeyframeEvictBytes = 192 * 1024;
+  static constexpr int kMaxExcessSrtBufMs = 150;
   static constexpr size_t kMaximumAccessUnitBytes = 2 * 1024 * 1024;
   std::atomic<bool> healthy_{false};
   std::atomic<uint64_t> connectionGeneration_{0};
+  std::atomic<size_t> srtSendBufBytes_{0};
+  std::atomic<int> srtExcessBufMs_{0};
   std::mutex sendQueueMutex_;
   std::condition_variable sendQueueWake_;
   std::deque<PendingSend> sendQueue_;
   size_t sendQueueBytes_ = 0;
+  uint64_t droppedFrames_ = 0;
+  uint64_t skippedDependentFrames_ = 0;
+  uint64_t currentGopId_ = 0;
+  bool waitingForKeyframe_ = false;
+  std::atomic<bool> waitingForKeyframeAtomic_{false};
+  int64_t rateWindowStartUs_ = -1;
+  uint64_t rateWindowBytes_ = 0;
+  int64_t ewmaInputBw_ = 0;
+  std::atomic<int64_t> ewmaInputBwAtomic_{0};
+  std::vector<uint8_t> coalesceTail_;
+  std::vector<uint8_t> sendScratch_;
+  std::map<uint16_t, uint8_t> wireContinuity_;
+  uint64_t coalesceGeneration_ = 0;
   bool sendWorkerStopping_ = false;
   std::thread sendWorker_;
 };
@@ -1407,6 +2198,13 @@ StreamState g_state;
 // before those registries are initialized and crash in PacketFilter setup.
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *, void *) {
   g_state.sender.initializeRuntime();
+#if OPENSTREAM_HAVE_LIBSRT
+  g_state.sender.setBondingApi(NativeSender::BondingApi{
+      &srt_create_group,
+      &srt_connect_group,
+      &srt_prepare_endpoint,
+  });
+#endif
   return JNI_VERSION_1_6;
 }
 
@@ -1599,17 +2397,19 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeSendVideo(
   }
 
   const bool keyFrame = (flags & kMediaCodecBufferFlagKeyFrame) != 0;
-  if (keyFrame && !g_state.codecConfig.empty()) {
-    std::vector<uint8_t> withConfig;
-    withConfig.reserve(g_state.codecConfig.size() + annexB.size());
-    withConfig.insert(withConfig.end(), g_state.codecConfig.begin(), g_state.codecConfig.end());
-    withConfig.insert(withConfig.end(), annexB.begin(), annexB.end());
-    annexB = std::move(withConfig);
+  // Fast-path GOP-clean skip: if a prior P-frame was shed, drop dependent
+  // P-frames before muxing to save CPU and keep TS continuity clean until IDR.
+  if (!keyFrame && g_state.sender.isWaitingForKeyframe()) {
+    g_state.sender.recordSkippedFrame();
+    return JNI_TRUE;
   }
 
-  std::vector<uint8_t> ts =
-      g_state.muxer->muxAccessUnit(annexB, static_cast<int64_t>(presentation_time_us), keyFrame);
-  const bool sent = g_state.sender.send(std::move(ts));
+  const std::vector<uint8_t> *prefix =
+      (keyFrame && !g_state.codecConfig.empty()) ? &g_state.codecConfig : nullptr;
+  std::vector<uint8_t> ts = g_state.muxer->muxAccessUnit(
+      annexB, static_cast<int64_t>(presentation_time_us), keyFrame, prefix);
+  const bool sent = g_state.sender.sendMedia(
+      std::move(ts), keyFrame, false, static_cast<int64_t>(presentation_time_us));
   if (!sent) {
     g_state.connected = false;
   }
@@ -1661,7 +2461,8 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeSendAudio(
 
   std::vector<uint8_t> ts = g_state.muxer->muxAudioAccessUnit(
       bytes, g_state.audioCodecConfig, static_cast<int64_t>(presentation_time_us));
-  const bool sent = g_state.sender.send(std::move(ts));
+  const bool sent = g_state.sender.sendMedia(
+      std::move(ts), false, true, static_cast<int64_t>(presentation_time_us));
   if (!sent) {
     g_state.connected = false;
   }

@@ -4,15 +4,21 @@ import android.Manifest
 import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.view.GestureDetector
 import android.view.Gravity
@@ -49,11 +55,13 @@ import dev.openstream.app.control.MicOnlySwitchResult
 import dev.openstream.app.discovery.DiscoveredObsDevice
 import dev.openstream.app.discovery.ObsDiscoveryClient
 import dev.openstream.app.discovery.PhoneDiscoveryAdvertiser
+import dev.openstream.app.encoder.DynamicScaleSurface
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import dev.openstream.app.encoder.MediaCodecAudioEncoder
 import dev.openstream.app.encoder.MediaCodecVideoEncoder
+import dev.openstream.app.encoder.advertisedMimeType
 import dev.openstream.app.irl.IrlStreamService
 import dev.openstream.app.screen.ScreenCaptureController
 import dev.openstream.app.stream.AdaptiveBitrateController
@@ -62,6 +70,7 @@ import dev.openstream.app.stream.StreamConfig
 import dev.openstream.app.stream.SrtStreamClient
 import dev.openstream.app.stream.VideoQuality
 import dev.openstream.app.stream.ReceiverCapabilities
+import dev.openstream.app.network.MultiPathNetworkMonitor
 import dev.openstream.app.network.UsbStreamRoute
 import dev.openstream.app.network.HighQualityCapabilities
 import org.json.JSONObject
@@ -202,9 +211,22 @@ class MainActivity : Activity() {
     private var adaptiveController: AdaptiveBitrateController? = null
     private var adaptiveSession = -1L
     private var adaptiveFailed = false
+    @Volatile private var lastLearnedBitrate: Int? = null
+    @Volatile private var lastUnifiedKeyframeNs: Long = 0L
+    @Volatile private var forceAvcForPeer = false
+    private val codecNegotiationGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile private var adaptationPending = false
     @Volatile private var adaptiveFeedback = ""
     private val adaptationWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val streamLocksLock = Any()
+    private var streamWakeLock: PowerManager.WakeLock? = null
+    private var streamWifiLocks: List<WifiManager.WifiLock> = emptyList()
+    // Feature #3: EGL/GLES surface bridge for seamless mid-stream resolution scaling.
+    private var dynamicScaleSurface: DynamicScaleSurface? = null
+    // Feature #4: Hot-standby Wi-Fi + 5G/LTE multi-path network monitor.
+    private var multiPathMonitor: MultiPathNetworkMonitor? = null
+    // Immutable MIME pinned once SRT muxer is initialized for the active session.
+    @Volatile private var activeSessionMime: String? = null
 
 
     private val reservedBy: String?
@@ -217,6 +239,15 @@ class MainActivity : Activity() {
         get() = reservationState.advertisedSourceInstanceId
 
     private fun isPhoneBusy(): Boolean = reservationState.isBusy(phoneConnected)
+
+    private val abrTicker = object : Runnable {
+        override fun run() {
+            if (activeTargetName != null) {
+                updateAdaptiveBitrate()
+                mainHandler.postDelayed(this, ABR_POLL_MS)
+            }
+        }
+    }
 
     private val statsTicker = object : Runnable {
         override fun run() {
@@ -298,6 +329,10 @@ class MainActivity : Activity() {
             camera = createCameraController()
             renderQualityChip()
             controlServer = createControlServer()
+        }
+        multiPathMonitor = MultiPathNetworkMonitor(applicationContext) { backupIp ->
+            streamClient.backupLocalAddress = backupIp
+            streamClient.bondingMode = if (backupIp != null) "backup" else null
         }
 
         MicOnlyService.onDisconnectRequested = {
@@ -383,14 +418,18 @@ class MainActivity : Activity() {
             onNegotiate = { capabilities, peer, localAddress, bitrate ->
                 activeUiInstance?.prepareHighMode(capabilities, peer, localAddress, bitrate) ?: true
             },
+            onRequestKeyframe = { activeUiInstance?.requestKeyframeThrottled() ?: false },
+            onSyncPulse = { durationMs -> activeUiInstance?.triggerSyncPulse(durationMs) },
             onReservationCommitted = {
                 activeUiInstance?.commitPendingHighRoute()
             },
             sessionProvider = {
-                val cfg = activeUiInstance?.streamConfig
+                val ui = activeUiInstance
+                val cfg = ui?.streamConfig
                     ?: MicOnlyService.peekRetainedSession()?.streamConfig
                     ?: StreamConfig.Default1080p30
-                ReceiverCapabilities.session(cfg)
+                val codecMime = ui?.encoder?.resolvedCodecMime() ?: cfg.codecPreference.advertisedMimeType()
+                ReceiverCapabilities.session(cfg, codecMime)
             },
             batteryTemperatureProvider = {
                 activeUiInstance?.readBatteryTemperatureC()
@@ -512,6 +551,7 @@ class MainActivity : Activity() {
         phoneAdvertiser.start()
         obsDiscoveryClient.start()
         controlServer.start()
+        multiPathMonitor?.start()
         if (micOnlyMode && !MicOnlyService.isRunning) {
             val result = MicOnlyService.startAndConfirm(this, activeTargetName)
             if (!result.started) {
@@ -682,6 +722,7 @@ class MainActivity : Activity() {
                 runCatching { obsDiscoveryClient.stop() }
                 runCatching { phoneAdvertiser.stop() }
                 runCatching { controlServer.stop() }
+                runCatching { multiPathMonitor?.stop() }
             } finally {
                 if (lifecycleStartGate.finishTeardown()) {
                     mainHandler.post { startActivityServices() }
@@ -700,6 +741,9 @@ class MainActivity : Activity() {
         liveDotAnimator?.cancel()
         liveDotAnimator = null
         screenCapture.stop()
+        if (screenCaptureActive) stopStream(updateStatus = false)
+        runCatching { multiPathMonitor?.stop() }
+        releaseStreamLocks()
         adaptationWorker.shutdownNow()
         identifyHideRunnable?.let(mainHandler::removeCallbacks)
         identifyHideRunnable = null
@@ -823,6 +867,7 @@ class MainActivity : Activity() {
                                 callerGeneration == expectedCallerGen &&
                                 activeTargetName != null) { "Screen sharing session ended" }
                             camera.stop()
+                            releaseDynamicScalerLocked()
                             adaptiveSession = -1L
                             encoder.stop()
                             encoder.start(repeatPreviousFrameAfterUs = SCREEN_FRAME_REPEAT_US)
@@ -1743,10 +1788,20 @@ class MainActivity : Activity() {
         get() = streamClient
 
     private fun loadSavedStreamConfig(): StreamConfig {
-        val saved = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
-            .getString(SettingsActivity.KEY_VIDEO_QUALITY, null)
-            ?: return StreamConfig.Default1080p30
-        return StreamConfig.forQuality(VideoQuality.fromPreference(saved))
+        val prefs = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+        val saved = prefs.getString(SettingsActivity.KEY_VIDEO_QUALITY, null)
+        val base = if (saved == null) StreamConfig.Default1080p30 else StreamConfig.forQuality(VideoQuality.fromPreference(saved))
+        val savedLatency = prefs.getInt(SettingsActivity.KEY_LATENCY, ConnectionTarget.DEFAULT_LATENCY_MS)
+        val hasCustomLatency = prefs.getBoolean(
+            SettingsActivity.KEY_LATENCY_CUSTOM,
+            savedLatency != ConnectionTarget.DEFAULT_LATENCY_MS,
+        )
+        val effectiveLatency = if (hasCustomLatency) {
+            savedLatency.coerceIn(StreamConfig.MIN_LATENCY_MS, StreamConfig.MAX_LATENCY_MS)
+        } else {
+            base.latencyMs
+        }
+        return base.copy(latencyMs = effectiveLatency)
     }
 
     private fun readBatteryTemperatureC(): Double? {
@@ -1834,9 +1889,14 @@ class MainActivity : Activity() {
         lensProvider = { currentLens },
         targetFps = streamConfig.fps,
     ).apply {
+        // Feature #7: Feed hardware face detections into MediaCodec API 35+ ROI QP priority.
+        onHeroFaceDetected = { face ->
+            encoder.setHeroFaceRoi(face)
+        }
         onStreamingStarted = {
             mainHandler.post {
                 if (phoneConnected && phoneServerRunning) {
+                    acquireStreamLocks()
                     if (firstMediaFrameSent) {
                         showLiveState(activeTargetName ?: "OBS")
                     } else {
@@ -1845,7 +1905,9 @@ class MainActivity : Activity() {
                         setStatusDotColor(R.color.os_warning)
                     }
                     mainHandler.removeCallbacks(statsTicker)
+                    mainHandler.removeCallbacks(abrTicker)
                     mainHandler.post(statsTicker)
+                    mainHandler.post(abrTicker)
                 }
             }
         }
@@ -1880,6 +1942,7 @@ class MainActivity : Activity() {
         synchronized(this) {
             streamConfig = next
             activeStreamBitrate = next.bitrate
+            lastLearnedBitrate = null
             highRoute = null
             pendingHighRoute = null
             highModeError = null
@@ -1901,8 +1964,15 @@ class MainActivity : Activity() {
     }
 
     private fun createVideoEncoder(bitrate: Int): MediaCodecVideoEncoder {
+        val effectivePreference = if (forceAvcForPeer &&
+            streamConfig.codecPreference == dev.openstream.app.encoder.CodecPreference.HevcSdr
+        ) {
+            dev.openstream.app.encoder.CodecPreference.ForceAvc
+        } else {
+            streamConfig.codecPreference
+        }
         return MediaCodecVideoEncoder(
-            preference = streamConfig.codecPreference,
+            preference = effectivePreference,
             width = streamConfig.width,
             height = streamConfig.height,
             fps = streamConfig.fps,
@@ -1927,6 +1997,18 @@ class MainActivity : Activity() {
                 }
             },
         )
+    }
+
+    /** Unified IDR recovery gate shared by OBS /keyframe (PLI) and native ABR/shedding. */
+    private fun requestKeyframeThrottled(): Boolean = synchronized(callerLifecycleLock) {
+        if (!phoneConnected && activeTargetName == null) return@synchronized false
+        val nowNs = System.nanoTime()
+        if (lastUnifiedKeyframeNs != 0L && nowNs - lastUnifiedKeyframeNs < UNIFIED_KEYFRAME_COOLDOWN_NS) {
+            return@synchronized true
+        }
+        val ok = encoder.requestKeyframe()
+        if (ok) lastUnifiedKeyframeNs = nowNs
+        ok
     }
 
     private fun handleMediaTransportFailure(sessionGeneration: Long) {
@@ -1957,15 +2039,33 @@ class MainActivity : Activity() {
     }
 
     private fun useStreamBitrate(bitrateMbps: Int?) {
-        val nextBitrate = (bitrateMbps ?: streamConfig.bitrateMbps)
-            .coerceIn(StreamConfig.MIN_BITRATE_MBPS, StreamConfig.MAX_BITRATE_MBPS) * 1_000_000
+        // OBS sends its default 12 Mbps in every /reserve; treat it strictly as an
+        // upper ceiling so LowBandwidth (2.5 Mbps), UltraLow (1 Mbps), and DataSaver
+        // (5 Mbps) profiles are NEVER inflated above their configured profile bitrate.
+        val requestedBps = bitrateMbps
+            ?.coerceIn(StreamConfig.MIN_BITRATE_MBPS, StreamConfig.MAX_BITRATE_MBPS)
+            ?.times(1_000_000)
+        val nextBitrate = if (streamConfig.requiresUsb) {
+            streamConfig.bitrate
+        } else {
+            minOf(streamConfig.bitrate, requestedBps ?: streamConfig.bitrate)
+        }
+        var restartPendingListener = false
         synchronized(callerLifecycleLock) {
             if (activeStreamBitrate == nextBitrate) return
+            val prevMime = encoder.resolvedCodecMime()
             activeStreamBitrate = nextBitrate
             if (activeTargetName == null) {
                 encoder.stop()
                 encoder = createVideoEncoder(activeStreamBitrate)
+                val nextMime = encoder.resolvedCodecMime()
+                restartPendingListener = phoneServerRunning && !phoneConnected && nextMime != prevMime
+            } else {
+                encoder.setBitrate(activeStreamBitrate)
             }
+        }
+        if (restartPendingListener) {
+            streamClient.disconnect()
         }
     }
 
@@ -2273,8 +2373,11 @@ class MainActivity : Activity() {
         val wasStreaming = activeTargetName != null
         // Stop the encoder before switching cameras to avoid surface conflicts
         if (wasStreaming) {
-            camera.stopStreaming()
-            encoder.stop()
+            synchronized(callerLifecycleLock) {
+                camera.stopStreaming()
+                releaseDynamicScalerLocked()
+                encoder.stop()
+            }
         }
         currentLens = lens
         configurePreviewBuffer()
@@ -2294,8 +2397,7 @@ class MainActivity : Activity() {
                         // Single-flight with caller/listener paths via callerLifecycleLock.
                         synchronized(callerLifecycleLock) {
                             adaptiveSession = -1L
-                            encoder.start()
-                            camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
+                            startCameraAndEncoderLocked(startAudio = false)
                         }
                     }
                     result.onFailure { e ->
@@ -2557,9 +2659,12 @@ class MainActivity : Activity() {
         val thread = Thread({
             var connected = false
             try {
+                val resolvedMime = synchronized(callerLifecycleLock) {
+                    encoder.resolvedCodecMime().also { activeSessionMime = it }
+                }
                 streamClient.connect(
                     url = target.toSrtCallerUrl(),
-                    codecMime = encoder.codecName,
+                    codecMime = resolvedMime,
                     width = streamConfig.width,
                     height = streamConfig.height,
                     fps = streamConfig.fps,
@@ -2573,16 +2678,17 @@ class MainActivity : Activity() {
                     if (micOnlyMode) {
                         startAudioIfAllowed(requiredForMicOnly = true)
                     } else {
-                        encoder.start()
-                        startAudioIfAllowed()
-                        camera.startStreaming(encoder.inputSurface(), streamConfig.hdr, streamConfig.requiresUsb)
+                        startCameraAndEncoderLocked()
                     }
                 }
                 mainHandler.post {
                     if (callerGeneration != generation) return@post
                     activeTargetName = target.name
+                    acquireStreamLocks()
                     mainHandler.removeCallbacks(statsTicker)
+                    mainHandler.removeCallbacks(abrTicker)
                     mainHandler.post(statsTicker)
+                    if (!micOnlyMode) mainHandler.post(abrTicker)
                     statusText.text = if (micOnlyMode) "Waiting for audio…" else "Waiting for frames…"
                     setStatusDotColor(R.color.os_warning)
                 }
@@ -2638,6 +2744,25 @@ class MainActivity : Activity() {
             streamClient.requiredLocalAddress = null
             streamClient.requiredInterfaceName = null
             streamClient.requiredPeerAddress = null
+            val peerLacksHevc = streamConfig.codecPreference == dev.openstream.app.encoder.CodecPreference.HevcSdr &&
+                !ReceiverCapabilities.supportsCodec(capabilities, "video/hevc")
+            if (forceAvcForPeer != peerLacksHevc) {
+                forceAvcForPeer = peerLacksHevc
+                var restartPendingListener = false
+                synchronized(callerLifecycleLock) {
+                    codecNegotiationGeneration.incrementAndGet()
+                    if (activeTargetName == null) {
+                        encoder.stop()
+                        encoder = createVideoEncoder(activeStreamBitrate)
+                        restartPendingListener = phoneServerRunning && !phoneConnected
+                    }
+                }
+                // Restart a pending SRT listener so its native MPEG-TS PMT is
+                // reconstructed for the newly negotiated AVC MIME.
+                if (restartPendingListener) {
+                    streamClient.disconnect()
+                }
+            }
             return true
         }
         fun reject(reason: String): Boolean {
@@ -2752,13 +2877,23 @@ class MainActivity : Activity() {
                     }
                     val listenUrl = "srt://0.0.0.0:${loopPort}?mode=listener&latency=${loopConfig.latencyMs}"
                     val listenResult = runCatching {
+                        val (resolvedMime, negotiationGen) = uiForLoop?.let { ui ->
+                            synchronized(ui.callerLifecycleLock) {
+                                val gen = ui.codecNegotiationGeneration.get()
+                                val mime = ui.encoder.resolvedCodecMime().also { ui.activeSessionMime = it }
+                                mime to gen
+                            }
+                        } ?: ("video/avc" to 0L)
                         capturedClient.listen(
                             url = listenUrl,
-                            codecMime = uiForLoop?.encoder?.codecName ?: "video/avc",
+                            codecMime = resolvedMime,
                             width = loopConfig.width,
                             height = loopConfig.height,
                             fps = loopConfig.fps,
                             audioOnly = loopMicOnly,
+                            shouldContinue = {
+                                uiForLoop == null || uiForLoop.codecNegotiationGeneration.get() == negotiationGen
+                            },
                         )
                         if (!isListenerActiveOrRetained(generation)) {
                             capturedClient.disconnect()
@@ -2808,9 +2943,7 @@ class MainActivity : Activity() {
                                     }
                                 } else {
                                     capturedClient.setAudioOnly(false)
-                                    uiNow.encoder.start()
-                                    uiNow.startAudioIfAllowed()
-                                    uiNow.camera.startStreaming(uiNow.encoder.inputSurface(), loopConfig.hdr, loopConfig.requiresUsb)
+                                    uiNow.startCameraAndEncoderLocked()
                                 }
                             }
                         } else {
@@ -2947,6 +3080,8 @@ class MainActivity : Activity() {
         if (clearReservation) clearReservation()
         activeTargetName = null
         mainHandler.removeCallbacks(statsTicker)
+        mainHandler.removeCallbacks(abrTicker)
+        releaseStreamLocks()
         val thread = listenerThread
         thread?.interrupt()
         hideLiveState()
@@ -2973,6 +3108,7 @@ class MainActivity : Activity() {
                 // Camera/encoder stops are safe off-UI (synchronized internally).
                 stopScreenCapture()
                 camera.stopStreaming()
+                releaseDynamicScalerLocked()
                 encoder.stop()
                 audioEncoder.stop()
                 if (needsStatus) {
@@ -2999,6 +3135,8 @@ class MainActivity : Activity() {
         callerConnectThread?.interrupt()
         activeTargetName = null
         mainHandler.removeCallbacks(statsTicker)
+        mainHandler.removeCallbacks(abrTicker)
+        releaseStreamLocks()
         phoneConnected = false
         streamClient.disconnect()
         synchronized(callerLifecycleLock) {
@@ -3011,12 +3149,127 @@ class MainActivity : Activity() {
         cancelLensRestart()
         stopScreenCapture()
         camera.stopStreaming()
+        releaseDynamicScalerLocked()
         encoder.stop()
         audioEncoder.stop()
+        releaseStreamLocks()
         if (updateStatus) {
             statusText.text = getString(R.string.status_stopped)
             statusDetail.text = "Camera preview remains active"
         }
+    }
+
+    private fun startCameraAndEncoderLocked(startAudio: Boolean = true) {
+        releaseDynamicScalerLocked()
+        encoder.pinSessionMime(activeSessionMime)
+        encoder.start()
+        camera.faceDetectEnabled = encoder.isRoiSupported
+        camera.streamAspectRatio = streamConfig.width.toFloat() / streamConfig.height.coerceAtLeast(1)
+        if (startAudio) {
+            startAudioIfAllowed()
+        }
+        val abrEnabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
+        // Optimization #5: Use direct Camera2 -> MediaCodec zero-copy path when
+        // dynamic scaling is disabled or unavailable (USB / HDR / fixed bitrate).
+        val cameraSurface = if (abrEnabled && !streamConfig.requiresUsb && !streamConfig.hdr) {
+            runCatching {
+                DynamicScaleSurface(
+                    captureWidth = streamConfig.width,
+                    captureHeight = streamConfig.height,
+                    sensorUsesRealtimeClock = camera.sensorUsesRealtimeClock,
+                ).also { scaler ->
+                    scaler.onFatalOutputError = { reason ->
+                        Log.e("shin", "DynamicScaleSurface fatal output error: $reason")
+                        val currentGen = streamClient.telemetry()?.sessionGeneration
+                        if (currentGen != null) {
+                            handleMediaTransportFailure(currentGen)
+                        }
+                    }
+                    scaler.start(encoder.inputSurface(), streamConfig.width, streamConfig.height)
+                    dynamicScaleSurface = scaler
+                }.inputSurface()
+            }.getOrElse { err ->
+                Log.w("shin", "DynamicScaleSurface unavailable; binding direct encoder surface", err)
+                encoder.inputSurface()
+            }
+        } else {
+            encoder.inputSurface()
+        }
+        camera.startStreaming(cameraSurface, streamConfig.hdr, streamConfig.requiresUsb)
+    }
+
+    private fun releaseDynamicScalerLocked() {
+        val scaler = dynamicScaleSurface
+        dynamicScaleSurface = null
+        runCatching { scaler?.release() }
+    }
+
+    /**
+     * Feature #1: Pre-builds the static 1 kHz AudioTrack buffer FIRST, then
+     * fires the in-band EGL white optical marker and AudioTrack.play() back-to-back
+     * (<2 ms scheduling skew) so OBS can measure exact video vs external-mic offset.
+     */
+    private fun triggerSyncPulse(durationMs: Int): Long? {
+        val holdMs = durationMs.coerceIn(30, 250).toLong()
+        val pulseUs = android.os.SystemClock.elapsedRealtimeNanos() / 1_000L
+        val scaler = dynamicScaleSurface
+        if (scaler == null && !camera.isTorchAvailable) return null
+        Thread({
+            var track: AudioTrack? = null
+            runCatching {
+                val sampleRate = 48_000
+                val samples = (sampleRate * 60) / 1_000
+                val pcm = ShortArray(samples) { i ->
+                    val env = if (i < 96) i / 96.0 else if (i > samples - 96) (samples - i) / 96.0 else 1.0
+                    (kotlin.math.sin(2.0 * Math.PI * 1000.0 * i / sampleRate) * 28_000.0 * env).toInt().toShort()
+                }
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(pcm.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build().apply {
+                        write(pcm, 0, pcm.size)
+                    }
+            }.onFailure { err ->
+                Log.w("shin", "Sync chirp prewarm skipped: ${err.message}")
+            }
+
+            // Fire optical marker and prewarmed 1 kHz chirp simultaneously!
+            if (scaler != null) {
+                scaler.triggerOpticalFlashFrames(3)
+            } else if (camera.isTorchAvailable) {
+                runOnUiThread {
+                    val prevTorch = torchOn
+                    camera.setTorch(true)
+                    mainHandler.postDelayed({
+                        if (camera.isTorchAvailable) camera.setTorch(prevTorch)
+                    }, holdMs)
+                }
+            }
+            val prepared = track
+            if (prepared != null) {
+                runCatching {
+                    prepared.play()
+                    Thread.sleep(holdMs + 60L)
+                    prepared.stop()
+                    prepared.release()
+                }.onFailure { runCatching { prepared.release() } }
+            }
+        }, "shinSyncChirp").apply { isDaemon = true; start() }
+        return pulseUs
     }
 
     // ─────────────────────────── Live state UI ───────────────────────────
@@ -3094,6 +3347,7 @@ class MainActivity : Activity() {
         highRoute = null
         pendingHighRoute = null
         selectedObsHost = null
+        lastLearnedBitrate = null
         renderDisconnectVisibility()
     }
 
@@ -3275,33 +3529,171 @@ class MainActivity : Activity() {
         adaptationWorker.execute {
             try {
                 val sample = streamClient.telemetry() ?: run { adaptiveFeedback = "SRT telemetry unavailable"; return@execute }
-                if (adaptiveSession != sample.sessionGeneration) {
-                    adaptiveSession = sample.sessionGeneration
-                    adaptiveController = AdaptiveBitrateController(activeStreamBitrate)
-                    adaptiveFailed = false
-                }
                 val enabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
                     .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
+                if (adaptiveSession != sample.sessionGeneration) {
+                    adaptiveSession = sample.sessionGeneration
+                    val lowFpsThreshold = when {
+                        streamConfig.width >= 1920 -> 1_100_000
+                        streamConfig.width >= 1280 -> 550_000
+                        else -> 380_000
+                    }
+                    val startBitrate = if (enabled) {
+                        lastLearnedBitrate?.coerceIn(250_000, activeStreamBitrate) ?: activeStreamBitrate
+                    } else {
+                        activeStreamBitrate
+                    }
+                    val allowDynamicRes = enabled && dynamicScaleSurface != null &&
+                        !streamConfig.requiresUsb && !streamConfig.hdr && !screenCaptureActive
+                    val supportedTiers = if (allowDynamicRes) {
+                        encoder.supportedResolutionTiers(
+                            listOf(1920 to 1080, 1280 to 720, 848 to 480, 640 to 360)
+                        )
+                    } else null
+                    adaptiveController = AdaptiveBitrateController(
+                        maxBitrate = activeStreamBitrate,
+                        minBitrate = minOf(250_000, activeStreamBitrate),
+                        initialBitrate = startBitrate,
+                        baseFps = streamConfig.fps,
+                        lowFpsBitrateThreshold = lowFpsThreshold,
+                        baseWidth = if (allowDynamicRes) streamConfig.width else 0,
+                        baseHeight = if (allowDynamicRes) streamConfig.height else 0,
+                        supportedResolutions = supportedTiers,
+                    )
+                    adaptiveFailed = false
+                    if (enabled && startBitrate < activeStreamBitrate) {
+                        synchronized(callerLifecycleLock) {
+                            if (streamClient.isCurrentSessionGeneration(sample.sessionGeneration) &&
+                                !encoder.setBitrate(startBitrate)
+                            ) {
+                                adaptiveFailed = true
+                            }
+                        }
+                    }
+                }
+                val controller = adaptiveController ?: return@execute
+                val decision = controller.evaluate(sample, android.os.SystemClock.elapsedRealtime())
+                // Keep IDR loss recovery active even when ABR is disabled or setBitrate failed.
+                if (decision.requestKeyframe) {
+                    requestKeyframeThrottled()
+                }
                 if (!enabled || adaptiveFailed) {
                     adaptiveFeedback = if (adaptiveFailed) "Encoder rejected adaptive bitrate" else "Fixed bitrate"
                     return@execute
                 }
-                val controller = adaptiveController ?: return@execute
-                val next = controller.update(sample, android.os.SystemClock.elapsedRealtime())
-                if (next != null) synchronized(callerLifecycleLock) {
-                    if (streamClient.isCurrentSessionGeneration(sample.sessionGeneration) && !encoder.setBitrate(next))
-                        adaptiveFailed = true
+                if (decision.bitrate != null || decision.targetFps != null || decision.targetResolution != null) {
+                    synchronized(callerLifecycleLock) {
+                        if (streamClient.isCurrentSessionGeneration(sample.sessionGeneration)) {
+                            decision.bitrate?.let { nextBitrate ->
+                                if (encoder.setBitrate(nextBitrate)) {
+                                    lastLearnedBitrate = nextBitrate
+                                } else {
+                                    adaptiveFailed = true
+                                }
+                            }
+                            val nextFps = decision.targetFps
+                            if (nextFps != null && !screenCaptureActive && !streamConfig.requiresUsb) {
+                                camera.setDynamicFps(nextFps)
+                            }
+                            // Feature #3: Preflighted, EGL-paused seamless mid-stream resolution scaling
+                            // with automatic rollback if swap or reconfigure fails (never freezes video!).
+                            val nextRes = decision.targetResolution
+                            val scaler = dynamicScaleSurface
+                            if (nextRes != null && scaler != null && !screenCaptureActive && !streamConfig.requiresUsb) {
+                                val prevW = encoder.currentWidth
+                                val prevH = encoder.currentHeight
+                                val nowMs = android.os.SystemClock.elapsedRealtime()
+                                if (encoder.canReconfigureResolution(nextRes.first, nextRes.second, controller.currentBitrate)) {
+                                    if (!scaler.pauseAndDetachOutput()) {
+                                        // Detach itself failed: leave live encoder completely untouched!
+                                        controller.rejectResolution(nowMs)
+                                    } else {
+                                        var rollbackFailed = false
+                                        val switched = runCatching {
+                                            val newSurface = encoder.reconfigureResolution(
+                                                nextRes.first,
+                                                nextRes.second,
+                                                controller.currentBitrate,
+                                            )
+                                            check(scaler.swapOutputSurface(newSurface, nextRes.first, nextRes.second)) {
+                                                "EGL swapOutputSurface failed"
+                                            }
+                                            true
+                                        }.getOrElse { err ->
+                                            Log.w("shin", "Mid-stream resolution scale failed; restoring ${prevW}x${prevH}", err)
+                                            val restored = runCatching {
+                                                val fallbackSurface = encoder.reconfigureResolution(
+                                                    prevW, prevH, controller.currentBitrate,
+                                                )
+                                                scaler.swapOutputSurface(fallbackSurface, prevW, prevH)
+                                            }.getOrDefault(false)
+                                            if (!restored) rollbackFailed = true
+                                            false
+                                        }
+                                        if (switched) {
+                                            controller.commitResolution(nextRes.first, nextRes.second, nowMs)
+                                            Log.i("shin", "Seamless live resolution scale -> ${nextRes.first}x${nextRes.second}")
+                                        } else {
+                                            controller.rejectResolution(nowMs)
+                                            if (rollbackFailed) {
+                                                Log.e("shin", "Resolution rollback failed; recovering session")
+                                                handleMediaTransportFailure(sample.sessionGeneration)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    controller.rejectResolution(nowMs)
+                                }
+                            }
+                        }
+                    }
                 }
-                adaptiveFeedback = String.format("%.1f Mbps · RTT %.0f ms · queue %.0f ms%s",
-                    controller.currentBitrate / 1_000_000.0, sample.rttMs, sample.sendBufferMs,
-                    if (adaptiveFailed) " · adaptive unavailable" else " · adaptive")
+                val resNote = controller.currentResolution?.let { (w, h) ->
+                    if (w != streamConfig.width || h != streamConfig.height) " · ${h}p" else ""
+                }.orEmpty()
+                val fpsNote = if (controller.currentTargetFps < streamConfig.fps) " · ${controller.currentTargetFps}fps" else ""
+                adaptiveFeedback = String.format(
+                    "%.1f Mbps%s%s · RTT %.0f ms · q %.0f ms%s",
+                    controller.currentBitrate / 1_000_000.0,
+                    resNote,
+                    fpsNote,
+                    sample.rttMs,
+                    sample.sendBufferMs,
+                    if (adaptiveFailed) " · adaptive unavailable" else " · adaptive",
+                )
             } finally { adaptationPending = false }
         }
     }
 
+    @SuppressLint("WakelockTimeout")
+    private fun acquireStreamLocks() = synchronized(streamLocksLock) {
+        if (streamWakeLock == null) {
+            streamWakeLock = getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OpenStream:ObsLive")
+                ?.apply { setReferenceCounted(false); acquire() }
+        }
+        if (streamWifiLocks.isEmpty()) {
+            val wifi = applicationContext.getSystemService(WifiManager::class.java)
+            @Suppress("DEPRECATION")
+            val modes = listOf(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, WifiManager.WIFI_MODE_FULL_HIGH_PERF)
+            streamWifiLocks = modes.mapNotNull { mode ->
+                runCatching {
+                    wifi?.createWifiLock(mode, "OpenStream:ObsLive:$mode")
+                        ?.apply { setReferenceCounted(false); acquire() }
+                }.getOrNull()
+            }
+        }
+    }
+
+    private fun releaseStreamLocks() = synchronized(streamLocksLock) {
+        streamWakeLock?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
+        streamWakeLock = null
+        streamWifiLocks.forEach { lock -> runCatching { if (lock.isHeld) lock.release() } }
+        streamWifiLocks = emptyList()
+    }
+
     private fun renderStreamStats(forceFailure: Boolean = false) {
         val targetName = activeTargetName ?: return
-        updateAdaptiveBitrate()
         val stats = streamClient.stats
         val megabits = stats.bytesSent * 8.0 / 1_000_000.0
 
@@ -3651,8 +4043,10 @@ class MainActivity : Activity() {
         private const val LENS_RESTART_DELAY_MS = 500L
         private const val PREVIEW_START_FALLBACK_MS = 200L
         private const val IRL_LIVE_RECHECK_MS = 1_000L
-        private const val LISTENER_POLL_MS = 250L
-        private const val LISTENER_RETRY_MS = 750L
+        private const val ABR_POLL_MS = 250L
+        private const val UNIFIED_KEYFRAME_COOLDOWN_NS = 250_000_000L
+        private const val LISTENER_POLL_MS = 120L
+        private const val LISTENER_RETRY_MS = 350L
         private const val LISTENER_STOP_TIMEOUT_MS = 2_000L
         private const val SCREEN_FRAME_REPEAT_US = 100_000L
         private val REQUIRED_PERMISSIONS = arrayOf(

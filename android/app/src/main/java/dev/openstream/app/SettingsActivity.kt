@@ -64,7 +64,9 @@ class SettingsActivity : Activity() {
     private val entries = mutableListOf(
         ProfileEntry(VideoQuality.High, "High", "1080p60 · 25 Mbps"),
         ProfileEntry(VideoQuality.Balanced, "Balanced", "1080p30 · 12 Mbps"),
-        ProfileEntry(VideoQuality.DataSaver, "Data Saver", "720p30 · 8 Mbps"),
+        ProfileEntry(VideoQuality.DataSaver, "Data Saver", "720p30 · 5 Mbps"),
+        ProfileEntry(VideoQuality.LowBandwidth, "Low Bandwidth", "720p30 HEVC · 2.5 Mbps"),
+        ProfileEntry(VideoQuality.UltraLow, "Weak Signal", "480p24 HEVC · 1 Mbps"),
         ProfileEntry(VideoQuality.Usb4k, "USB · 4K SDR", "2160p30 · USB tethering"),
         ProfileEntry(VideoQuality.UsbHdr, "USB · 1080p HDR", "HLG10 · USB tethering"),
         ProfileEntry(VideoQuality.Usb4kHdr, "USB · 4K HDR", "2160p30 HLG10 · USB tethering"),
@@ -381,7 +383,8 @@ class SettingsActivity : Activity() {
     private fun loadSettings() {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val latency = prefs.getInt(KEY_LATENCY, ConnectionTarget.DEFAULT_LATENCY_MS)
-        if (latency != ConnectionTarget.DEFAULT_LATENCY_MS) inputLatency.setText(latency.toString())
+        val hasCustomLatency = prefs.getBoolean(KEY_LATENCY_CUSTOM, latency != ConnectionTarget.DEFAULT_LATENCY_MS)
+        if (hasCustomLatency) inputLatency.setText(latency.toString())
         val listenPort = prefs.getInt(KEY_LISTENING_PORT, ConnectionTarget.DEFAULT_PORT)
         inputListeningPort.setText(listenPort.toString())
 
@@ -395,7 +398,6 @@ class SettingsActivity : Activity() {
             entries.indexOfFirst { it.quality == savedQuality }
         }.takeIf { it >= 0 } ?: 1
         updateSelectedProfileUi()
-
         adaptiveSwitch.isChecked = prefs.getBoolean(KEY_ADAPTIVE_BITRATE, true)
         microphoneSwitch.isChecked = prefs.getBoolean(KEY_MICROPHONE_ENABLED, true)
         framingGridSwitch.isChecked = prefs.getBoolean(KEY_FRAMING_GRID, false)
@@ -408,7 +410,7 @@ class SettingsActivity : Activity() {
         val latency = validatedNumber(
             input = inputLatency,
             defaultValue = ConnectionTarget.DEFAULT_LATENCY_MS,
-            validRange = 80..200,
+            validRange = StreamConfig.MIN_LATENCY_MS..StreamConfig.MAX_LATENCY_MS,
             label = "Latency",
         ) ?: return
         val listenPort = validatedNumber(
@@ -417,7 +419,6 @@ class SettingsActivity : Activity() {
             validRange = 1024..65535,
             label = "Listening port",
         ) ?: return
-
         val entry = entries.getOrNull(selectedProfileIndex) ?: entries[1]
         if (!entry.supported) {
             Toast.makeText(this, entry.unsupportedReason ?: "This profile is unavailable on this device", Toast.LENGTH_LONG).show()
@@ -445,6 +446,7 @@ class SettingsActivity : Activity() {
 
         val editor = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putInt(KEY_LATENCY, latency)
+            .putBoolean(KEY_LATENCY_CUSTOM, inputLatency.text.toString().trim().isNotEmpty())
             .putInt(KEY_LISTENING_PORT, listenPort)
             .putBoolean(KEY_ADAPTIVE_BITRATE, adaptiveSwitch.isChecked)
             .putBoolean(KEY_MICROPHONE_ENABLED, microphoneSwitch.isChecked || entry.isMicOnly)
@@ -513,6 +515,7 @@ class SettingsActivity : Activity() {
         const val KEY_VIDEO_QUALITY = "video_quality"
         const val KEY_ADAPTIVE_BITRATE = "adaptive_bitrate"
         const val KEY_MICROPHONE_ENABLED = "microphone_enabled"
+        const val KEY_LATENCY_CUSTOM = "latency_custom"
         const val KEY_MIC_ONLY_MODE = "mic_only_mode"
         const val KEY_FRAMING_GRID = "framing_grid"
         const val KEY_AUTO_HIDE_HUD = "auto_hide_hud"

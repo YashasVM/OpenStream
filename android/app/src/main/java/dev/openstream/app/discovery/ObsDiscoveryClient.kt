@@ -332,7 +332,10 @@ object ObsDiscoveryProtocol {
             name = json.optString("name", "OpenStream Camera").ifBlank { "OpenStream Camera" },
             host = host,
             port = port,
-            latencyMs = json.optInt("latencyMs", 120).coerceIn(80, 200),
+            latencyMs = json.optInt("latencyMs", 120).coerceIn(
+                StreamConfig.MIN_LATENCY_MS,
+                StreamConfig.MAX_LATENCY_MS,
+            ),
             bitrateMbps = json.optInt("bitrateMbps", StreamConfig.Default1080p30.bitrateMbps).coerceIn(
                 StreamConfig.MIN_BITRATE_MBPS,
                 StreamConfig.MAX_BITRATE_MBPS,

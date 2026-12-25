@@ -49,3 +49,9 @@ void openstream_unregister_dock();
 const char *openstream_camera_pro_state(obs_source_t *source);
 
 double openstream_camera_temperature(obs_source_t *source);
+
+// 1-Click Optical-Acoustic External Mic Auto-Sync + NTP/SEI latency status.
+// Measures exact video-vs-external-mic offset and applies obs_source_set_sync_offset().
+bool openstream_calibrate_external_mic_sync(obs_source_t *source,
+                                            const char *audio_source_name);
+const char *openstream_camera_sync_status(obs_source_t *source);
