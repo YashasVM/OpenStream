@@ -207,6 +207,7 @@ class MediaCodecVideoEncoder(
         activeHeight = height
         activeBitrate = bitrate
         startWithDimensions(width, height, bitrate, repeatPreviousFrameAfterUs, pinnedMime = sessionPinnedMime)
+        lastHeroFace?.let { setHeroFaceRoi(it) }
     }
 
     private fun startWithDimensions(

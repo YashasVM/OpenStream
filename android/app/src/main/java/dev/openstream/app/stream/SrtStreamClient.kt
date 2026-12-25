@@ -209,6 +209,7 @@ class SrtStreamClient : EncodedMediaSink {
         height: Int,
         fps: Int,
         audioOnly: Boolean = false,
+        shouldContinue: () -> Boolean = { true },
     ) {
         require(url.startsWith("srt://")) { "shin expects an SRT URL" }
         synchronized(operationLock) {
@@ -218,6 +219,7 @@ class SrtStreamClient : EncodedMediaSink {
             // survive into the new session. Callers must not start a second
             // listen without going through establishSession/disconnect.
             establishSession("listener") { generation ->
+                if (!shouldContinue()) return@establishSession false
                 SrtNativeBridge.setAudioOnly(audioOnly, generation)
                 SrtNativeBridge.listen(boundUrl(url), codecMime, width, height, fps, generation)
             }

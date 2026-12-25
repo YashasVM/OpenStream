@@ -213,6 +213,7 @@ class MainActivity : Activity() {
     @Volatile private var lastLearnedBitrate: Int? = null
     @Volatile private var lastUnifiedKeyframeNs: Long = 0L
     @Volatile private var forceAvcForPeer = false
+    private val codecNegotiationGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile private var adaptationPending = false
     @Volatile private var adaptiveFeedback = ""
     private val adaptationWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -1790,7 +1791,11 @@ class MainActivity : Activity() {
         val saved = prefs.getString(SettingsActivity.KEY_VIDEO_QUALITY, null)
         val base = if (saved == null) StreamConfig.Default1080p30 else StreamConfig.forQuality(VideoQuality.fromPreference(saved))
         val savedLatency = prefs.getInt(SettingsActivity.KEY_LATENCY, ConnectionTarget.DEFAULT_LATENCY_MS)
-        val effectiveLatency = if (savedLatency != ConnectionTarget.DEFAULT_LATENCY_MS) {
+        val hasCustomLatency = prefs.getBoolean(
+            SettingsActivity.KEY_LATENCY_CUSTOM,
+            savedLatency != ConnectionTarget.DEFAULT_LATENCY_MS,
+        )
+        val effectiveLatency = if (hasCustomLatency) {
             savedLatency.coerceIn(StreamConfig.MIN_LATENCY_MS, StreamConfig.MAX_LATENCY_MS)
         } else {
             base.latencyMs
@@ -2744,6 +2749,7 @@ class MainActivity : Activity() {
                 forceAvcForPeer = peerLacksHevc
                 var restartPendingListener = false
                 synchronized(callerLifecycleLock) {
+                    codecNegotiationGeneration.incrementAndGet()
                     if (activeTargetName == null) {
                         encoder.stop()
                         encoder = createVideoEncoder(activeStreamBitrate)
@@ -2870,11 +2876,13 @@ class MainActivity : Activity() {
                     }
                     val listenUrl = "srt://0.0.0.0:${loopPort}?mode=listener&latency=${loopConfig.latencyMs}"
                     val listenResult = runCatching {
-                        val resolvedMime = uiForLoop?.let { ui ->
+                        val (resolvedMime, negotiationGen) = uiForLoop?.let { ui ->
                             synchronized(ui.callerLifecycleLock) {
-                                ui.encoder.resolvedCodecMime().also { ui.activeSessionMime = it }
+                                val gen = ui.codecNegotiationGeneration.get()
+                                val mime = ui.encoder.resolvedCodecMime().also { ui.activeSessionMime = it }
+                                mime to gen
                             }
-                        } ?: "video/avc"
+                        } ?: ("video/avc" to 0L)
                         capturedClient.listen(
                             url = listenUrl,
                             codecMime = resolvedMime,
@@ -2882,6 +2890,9 @@ class MainActivity : Activity() {
                             height = loopConfig.height,
                             fps = loopConfig.fps,
                             audioOnly = loopMicOnly,
+                            shouldContinue = {
+                                uiForLoop == null || uiForLoop.codecNegotiationGeneration.get() == negotiationGen
+                            },
                         )
                         if (!isListenerActiveOrRetained(generation)) {
                             capturedClient.disconnect()
@@ -3198,10 +3209,11 @@ class MainActivity : Activity() {
      * fires the in-band EGL white optical marker and AudioTrack.play() back-to-back
      * (<2 ms scheduling skew) so OBS can measure exact video vs external-mic offset.
      */
-    private fun triggerSyncPulse(durationMs: Int): Long {
+    private fun triggerSyncPulse(durationMs: Int): Long? {
         val holdMs = durationMs.coerceIn(30, 250).toLong()
         val pulseUs = android.os.SystemClock.elapsedRealtimeNanos() / 1_000L
         val scaler = dynamicScaleSurface
+        if (scaler == null && !camera.isTorchAvailable) return null
         Thread({
             var track: AudioTrack? = null
             runCatching {

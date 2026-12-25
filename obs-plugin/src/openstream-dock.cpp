@@ -430,12 +430,18 @@ class OpenStreamDock final : public QWidget {
         flash("No external audio source found in OBS.");
         return;
       }
+      const OpenStreamConnectionStatus conn = openstream_camera_connection_status(source);
+      if (!conn.receiving) {
+        flash("Connect a phone before calibrating mic sync.");
+        return;
+      }
       const QByteArray utf8 = mic_name.toUtf8();
       if (openstream_calibrate_external_mic_sync(source, utf8.constData())) {
+        sync_mic_btn_->setEnabled(false);
         sync_status_->setText("Calibrating external mic sync...");
         sync_status_->show();
       } else {
-        flash("Connect a phone before calibrating mic sync.");
+        flash("Sync calibration already running or audio source unavailable.");
       }
     });
     return lens_group;
@@ -1174,6 +1180,8 @@ class OpenStreamDock final : public QWidget {
     if (obs_source_t *source = currentSource(); source && sync_status_) {
       const OpenStreamConnectionStatus conn = openstream_camera_connection_status(source);
       if (!conn.receiving) {
+        if (sync_mic_btn_) sync_mic_btn_->setEnabled(false);
+        sync_status_->clear();
         sync_status_->hide();
         return;
       }
@@ -1183,6 +1191,8 @@ class OpenStreamDock final : public QWidget {
         const QJsonObject obj = doc.object();
         const QString msg = obj.value("message").toString();
         const double lat_ms = obj.value("measuredLatencyMs").toDouble();
+        const bool calibrating = obj.value("active").toBool() || msg.startsWith("Calibrating");
+        if (sync_mic_btn_) sync_mic_btn_->setEnabled(!calibrating);
         if (!msg.isEmpty() && msg != "Idle") {
           sync_status_->setText(msg);
           sync_status_->show();
@@ -1190,7 +1200,14 @@ class OpenStreamDock final : public QWidget {
           sync_status_->setText(
               QStringLiteral("Live glass-to-OBS delay: %1 ms").arg(qRound(lat_ms)));
           sync_status_->show();
+        } else {
+          sync_status_->clear();
+          sync_status_->hide();
         }
+      } else {
+        if (sync_mic_btn_) sync_mic_btn_->setEnabled(true);
+        sync_status_->clear();
+        sync_status_->hide();
       }
     }
   }

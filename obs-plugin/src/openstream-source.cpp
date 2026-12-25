@@ -2591,8 +2591,9 @@ bool output_decoded_frame(OpenStreamSource *ctx,
         ctx->mic_sync_luma_baseline.store(next, std::memory_order_relaxed);
       } else if (ctx->mic_sync_video_ns.load(std::memory_order_acquire) == 0) {
         const double base = ctx->mic_sync_luma_baseline.load(std::memory_order_relaxed);
-        // Require a crisp optical flash (solid in-band white frame >= 235 or >= +30 luma jump).
-        if (base >= 0.0 && ((mean_y - base) >= 30.0 || mean_y >= 235.0)) {
+        // Require a crisp optical flash: either a +30 luma jump over baseline, or
+        // hitting solid white (>= 235) from a non-saturated baseline (< 220).
+        if (base >= 0.0 && ((mean_y - base) >= 30.0 || (base < 220.0 && mean_y >= 235.0))) {
           uint64_t expected = 0;
           ctx->mic_sync_video_ns.compare_exchange_strong(
               expected, os_gettime_ns(), std::memory_order_acq_rel);
@@ -3019,7 +3020,14 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       }
       if (last_video_out_ns != 0 && out_timestamp_ns <= last_video_out_ns) {
         const uint64_t nudged = last_video_out_ns + 1'000'000ULL;
-        out_timestamp_ns = (nudged <= now_ns + 40'000'000ULL) ? nudged : now_ns;
+        if (nudged > now_ns + 40'000'000ULL) {
+          if (frame_to_output == sw_frame.get()) {
+            av_frame_unref(sw_frame.get());
+          }
+          av_frame_unref(frame.get());
+          continue;
+        }
+        out_timestamp_ns = nudged;
       }
       if (output_decoded_frame(ctx,
                                video_decoder_ctx,

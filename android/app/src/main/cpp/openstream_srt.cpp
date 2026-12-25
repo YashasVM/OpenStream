@@ -982,6 +982,9 @@ class NativeSender {
     // sendNow() can fail over immediately without waiting for OS route teardown.
     {
       std::lock_guard<std::mutex> lock(socketMutex_);
+      if (!ownsAttemptSocketLocked(socket, attempt)) {
+        return false;
+      }
       if (!parsed->irl && !parsed->bondingMode.empty() &&
           (!parsed->backupAddress.empty() || !parsed->backupHost.empty() || !parsed->backupPort.empty())) {
         hotBackupRoute_ = *parsed;
@@ -991,7 +994,7 @@ class NativeSender {
         hotBackupAttempted_ = false;
       }
     }
-    return ownsAttemptSocket(socket, attempt);
+    return true;
 #else
     (void)url;
     setConnectError("CONFIG: Native SRT library built without libsrt");

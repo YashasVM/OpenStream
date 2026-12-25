@@ -383,7 +383,8 @@ class SettingsActivity : Activity() {
     private fun loadSettings() {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val latency = prefs.getInt(KEY_LATENCY, ConnectionTarget.DEFAULT_LATENCY_MS)
-        if (latency != ConnectionTarget.DEFAULT_LATENCY_MS) inputLatency.setText(latency.toString())
+        val hasCustomLatency = prefs.getBoolean(KEY_LATENCY_CUSTOM, latency != ConnectionTarget.DEFAULT_LATENCY_MS)
+        if (hasCustomLatency) inputLatency.setText(latency.toString())
         val listenPort = prefs.getInt(KEY_LISTENING_PORT, ConnectionTarget.DEFAULT_PORT)
         inputListeningPort.setText(listenPort.toString())
 
@@ -445,6 +446,7 @@ class SettingsActivity : Activity() {
 
         val editor = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putInt(KEY_LATENCY, latency)
+            .putBoolean(KEY_LATENCY_CUSTOM, inputLatency.text.toString().trim().isNotEmpty())
             .putInt(KEY_LISTENING_PORT, listenPort)
             .putBoolean(KEY_ADAPTIVE_BITRATE, adaptiveSwitch.isChecked)
             .putBoolean(KEY_MICROPHONE_ENABLED, microphoneSwitch.isChecked || entry.isMicOnly)
@@ -513,6 +515,7 @@ class SettingsActivity : Activity() {
         const val KEY_VIDEO_QUALITY = "video_quality"
         const val KEY_ADAPTIVE_BITRATE = "adaptive_bitrate"
         const val KEY_MICROPHONE_ENABLED = "microphone_enabled"
+        const val KEY_LATENCY_CUSTOM = "latency_custom"
         const val KEY_MIC_ONLY_MODE = "mic_only_mode"
         const val KEY_FRAMING_GRID = "framing_grid"
         const val KEY_AUTO_HIDE_HUD = "auto_hide_hud"

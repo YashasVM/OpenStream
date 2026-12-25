@@ -661,9 +661,12 @@ class Camera2Controller(
             if (clamped == dynamicFps) return
             dynamicFps = clamped
             val chosen = selectFpsRange(availableFpsRanges, clamped)
-            if (chosen != null && chosen != captureFpsRange) {
+            val rangeChanged = chosen != null && chosen != captureFpsRange
+            if (rangeChanged) {
                 captureFpsRange = chosen
-                Log.i(TAG, "Dynamic FPS updated to ${chosen.lower}-${chosen.upper} for ${clamped}fps target")
+                Log.i(TAG, "Dynamic FPS updated to ${chosen!!.lower}-${chosen.upper} for ${clamped}fps target")
+            }
+            if (rangeChanged || proState.exposureTimeNs != null) {
                 rebuildRepeatingRequest()
             }
         }
