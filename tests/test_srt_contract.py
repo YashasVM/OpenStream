@@ -353,3 +353,23 @@ def test_obs_srt_input_has_bounded_io_and_connect_timeouts():
 
     assert 'av_dict_set_int(&options, "timeout", kSrtIoTimeoutUs, 0);' in options
     assert 'av_dict_set_int(&options, "connect_timeout", kSrtConnectTimeoutMs, 0);' in options
+
+
+def test_shed_video_requests_one_generation_bound_keyframe_without_reconnect():
+    native = NATIVE.read_text()
+    client = KOTLIN.read_text()
+    activity = (KOTLIN.parent.parent / "MainActivity.kt").read_text()
+    video = block_after(native, "Java_dev_openstream_app_stream_SrtNativeBridge_nativeSendVideo")
+    assert video.index("return kSkipped") < video.index("GetByteArrayRegion")
+    assert "return wasWaiting ? kSkipped : kNeedsIdr" in video
+    for code, name, value in (("kFailed", "FAILED", 0), ("kAccepted", "ACCEPTED", 1),
+                              ("kNeedsIdr", "NEEDS_IDR", 2), ("kSkipped", "SKIPPED", 3)):
+        assert f"{code} = {value}" in native
+        assert f"const val {name} = {value}" in client
+    shed = block_after(client, "if (status == SrtNativeBridge.NEEDS_IDR")
+    assert "SrtSendResult(false, generation, requestKeyframe = status == SrtNativeBridge.NEEDS_IDR)" in shed
+    dispatch = block_after(activity, "if (result.requestKeyframe)")
+    assert "adaptationWorker.execute" in dispatch and "sample.needsKeyframe" in dispatch
+    assert "requestKeyframeThrottled(result.sessionGeneration)" in dispatch
+    gate = block_after(activity, "private fun requestKeyframeThrottled(")
+    assert gate.index("isCurrentSessionGeneration") < gate.index("encoder.requestKeyframe()")

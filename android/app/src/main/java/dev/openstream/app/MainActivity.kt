@@ -778,6 +778,20 @@ class MainActivity : Activity() {
             keyframeIntervalSeconds = streamConfig.keyframeIntervalSeconds,
             onEncodedAccessUnit = { accessUnit ->
                 val result = encodedMediaSink.sendVideoAccessUnit(accessUnit)
+                if (result.requestKeyframe) {
+                    // Encoder delivery holds deliveryLock. Never take the
+                    // lifecycle lock synchronously from this callback.
+                    try {
+                        adaptationWorker.execute {
+                            val sample = streamClient.telemetry() ?: return@execute
+                            if (sample.sessionGeneration == result.sessionGeneration && sample.needsKeyframe) {
+                                requestKeyframeThrottled(result.sessionGeneration)
+                            }
+                        }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        // Activity teardown shut down the worker.
+                    }
+                }
                 if (result.recoveryRequired &&
                     streamClient.isCurrentSessionGeneration(result.sessionGeneration)
                 ) {
@@ -788,7 +802,10 @@ class MainActivity : Activity() {
     }
 
     /** Unified IDR recovery gate shared by OBS /keyframe (PLI) and native ABR/shedding. */
-    private fun requestKeyframeThrottled(): Boolean = synchronized(callerLifecycleLock) {
+    private fun requestKeyframeThrottled(sessionGeneration: Long? = null): Boolean = synchronized(callerLifecycleLock) {
+        if (sessionGeneration != null && !streamClient.isCurrentSessionGeneration(sessionGeneration)) {
+            return@synchronized false
+        }
         if (!phoneConnected && activeTargetName == null) return@synchronized false
         val nowNs = System.nanoTime()
         if (lastUnifiedKeyframeNs != 0L && nowNs - lastUnifiedKeyframeNs < UNIFIED_KEYFRAME_COOLDOWN_NS) {
@@ -2011,7 +2028,7 @@ class MainActivity : Activity() {
                 val decision = controller.evaluate(sample, android.os.SystemClock.elapsedRealtime())
                 // Keep IDR loss recovery active even when ABR is disabled or setBitrate failed.
                 if (decision.requestKeyframe) {
-                    requestKeyframeThrottled()
+                    requestKeyframeThrottled(sample.sessionGeneration)
                 }
                 if (!enabled || adaptiveFailed) {
                     adaptiveFeedback = if (adaptiveFailed) "Encoder rejected adaptive bitrate" else "Fixed bitrate"

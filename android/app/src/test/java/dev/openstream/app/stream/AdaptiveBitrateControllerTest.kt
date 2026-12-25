@@ -73,6 +73,17 @@ class AdaptiveBitrateControllerTest {
         assertNull(control.update(sample(1).copy(rttMs = Double.NaN), 6500))
     }
 
+    @Test fun slightlyEarlyPollStillSeesDropsWithoutCountingRapidDuplicates() {
+        val control = AdaptiveBitrateController(4_000_000)
+        control.evaluate(sample(0), 0)
+        val dropped = sample(1, queueDrops = 1)
+        assertFalse(control.evaluate(dropped, 100).requestKeyframe)
+        assertEquals(4_000_000, control.currentBitrate)
+        assertTrue(control.evaluate(dropped, 248).requestKeyframe)
+        assertEquals(2_000_000, control.currentBitrate)
+        assertFalse(control.evaluate(dropped, 250).requestKeyframe)
+    }
+
     @Test fun idleTrafficCannotTriggerRecovery() {
         val control = AdaptiveBitrateController(4_000_000)
         control.update(sample(0, true), 0)

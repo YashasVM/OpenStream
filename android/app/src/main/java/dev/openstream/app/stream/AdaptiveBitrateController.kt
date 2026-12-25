@@ -148,7 +148,7 @@ class AdaptiveBitrateController(
             return AdaptiveDecision()
         }
 
-        if (nowMs <= lastSampleMs || nowMs - lastSampleMs < MIN_SAMPLE_INTERVAL_MS) {
+        if (nowMs <= lastSampleMs || nowMs - lastSampleMs < MIN_SAMPLE_INTERVAL_MS - POLL_JITTER_MS) {
             return AdaptiveDecision()
         }
         if (nowMs - lastSampleMs > 4 * MIN_SAMPLE_INTERVAL_MS) {
@@ -434,6 +434,9 @@ class AdaptiveBitrateController(
 
     companion object {
         private const val MIN_SAMPLE_INTERVAL_MS = 250L
+        // The ticker schedules every 250 ms, but worker dispatch varies by a few ms.
+        // Rejecting a 249 ms interval delays loss feedback until the next tick.
+        private const val POLL_JITTER_MS = 15L
         private const val MIN_LOSS_WINDOW_PACKETS = 20L
         private const val PANIC_COOLDOWN_MS = 350L
         private const val MODERATE_COOLDOWN_MS = 600L

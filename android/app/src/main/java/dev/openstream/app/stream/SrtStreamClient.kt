@@ -20,6 +20,7 @@ data class SrtSendResult(
     val sent: Boolean,
     val sessionGeneration: Long,
     val recoveryRequired: Boolean = false,
+    val requestKeyframe: Boolean = false,
 )
 
 /** Socket counters, rather than the encoded bytes accepted into the native queue. */
@@ -224,12 +225,16 @@ class SrtStreamClient : EncodedMediaSink {
             markSendFailure(generation)
             return SrtSendResult(false, generation, recoveryRequired = true)
         }
-        val sent = SrtNativeBridge.sendVideo(
+        val status = SrtNativeBridge.sendVideo(
             accessUnit.data,
             accessUnit.presentationTimeUs,
             accessUnit.flags,
             generation,
         )
+        if (status == SrtNativeBridge.NEEDS_IDR || status == SrtNativeBridge.SKIPPED) {
+            return SrtSendResult(false, generation, requestKeyframe = status == SrtNativeBridge.NEEDS_IDR)
+        }
+        val sent = status == SrtNativeBridge.ACCEPTED
         val isCodecConfig = (accessUnit.flags and BUFFER_FLAG_CODEC_CONFIG) != 0
         if (sent) {
             if (!isCodecConfig) {
@@ -466,12 +471,18 @@ private object SrtNativeBridge {
     ): Boolean = guardOr(false) {
         nativeListen(url, codecMime, width, height, fps, sessionGeneration)
     }
+    // VideoSendStatus in openstream_srt.cpp
+    private const val FAILED = 0
+    const val ACCEPTED = 1
+    const val NEEDS_IDR = 2
+    const val SKIPPED = 3
+
     fun sendVideo(
         data: ByteArray,
         presentationTimeUs: Long,
         flags: Int,
         sessionGeneration: Long,
-    ): Boolean = guardOr(false) {
+    ): Int = guardOr(FAILED) {
         nativeSendVideo(data, presentationTimeUs, flags, sessionGeneration)
     }
     fun sendAudio(
@@ -513,7 +524,7 @@ private object SrtNativeBridge {
         presentationTimeUs: Long,
         flags: Int,
         sessionGeneration: Long,
-    ): Boolean
+    ): Int
     private external fun nativeSendAudio(
         data: ByteArray,
         presentationTimeUs: Long,
