@@ -46,7 +46,8 @@ struct ReleaseProbe {
 };
 
 void start_control_probe(ReleaseProbe &probe,
-                         std::function<std::string(const std::string &)> response_builder) {
+                         std::function<std::string(const std::string &)> response_builder,
+                         int expected_requests = 1) {
   probe.listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   require(probe.listener >= 0, "could not create release probe socket");
 
@@ -73,55 +74,61 @@ void start_control_probe(ReleaseProbe &probe,
                         &address_length) == 0,
           "could not read release probe port");
   probe.port = ntohs(address.sin_port);
-  require(::listen(probe.listener, 1) == 0, "could not listen for release probe");
+  require(::listen(probe.listener, 4) == 0, "could not listen for release probe");
 
   const int listener = probe.listener;
-  probe.worker = std::thread([listener, &request = probe.request, builder = std::move(response_builder)] {
-    sockaddr_in peer = {};
-    socklen_t peer_length = sizeof(peer);
-    const int client = ::accept(listener,
-                                reinterpret_cast<sockaddr *>(&peer),
-                                &peer_length);
-    if (client < 0) {
-      request.set_value({});
-      return;
-    }
+  probe.worker = std::thread([listener, expected_requests, &request = probe.request, builder = std::move(response_builder)] {
+    std::string first_received;
+    for (int i = 0; i < expected_requests; ++i) {
+      sockaddr_in peer = {};
+      socklen_t peer_length = sizeof(peer);
+      const int client = ::accept(listener,
+                                  reinterpret_cast<sockaddr *>(&peer),
+                                  &peer_length);
+      if (client < 0) {
+        if (i == 0) request.set_value({});
+        return;
+      }
 
-    std::string received;
-    char buffer[1024] = {};
-    while (received.size() < 16 * 1024) {
-      const ssize_t count = ::recv(client, buffer, sizeof(buffer), 0);
-      if (count <= 0) break;
-      received.append(buffer, static_cast<size_t>(count));
-      const size_t header_end = received.find("\r\n\r\n");
-      if (header_end == std::string::npos) continue;
-      const size_t length_header = received.find("Content-Length:");
-      if (length_header == std::string::npos) break;
-      const size_t length_start = received.find_first_of("0123456789", length_header + 15);
-      if (length_start == std::string::npos) break;
-      const size_t length_end = received.find_first_not_of("0123456789", length_start);
-      const size_t content_length = std::stoul(received.substr(
-          length_start,
-          length_end == std::string::npos ? std::string::npos : length_end - length_start));
-      if (received.size() >= header_end + 4 + content_length) break;
-    }
+      std::string received;
+      char buffer[1024] = {};
+      while (received.size() < 16 * 1024) {
+        const ssize_t count = ::recv(client, buffer, sizeof(buffer), 0);
+        if (count <= 0) break;
+        received.append(buffer, static_cast<size_t>(count));
+        const size_t header_end = received.find("\r\n\r\n");
+        if (header_end == std::string::npos) continue;
+        const size_t length_header = received.find("Content-Length:");
+        if (length_header == std::string::npos) break;
+        const size_t length_start = received.find_first_of("0123456789", length_header + 15);
+        if (length_start == std::string::npos) break;
+        const size_t length_end = received.find_first_not_of("0123456789", length_start);
+        const size_t content_length = std::stoul(received.substr(
+            length_start,
+            length_end == std::string::npos ? std::string::npos : length_end - length_start));
+        if (received.size() >= header_end + 4 + content_length) break;
+      }
 
-    const std::string body = builder(received);
-    const std::string response =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: " + std::to_string(body.size()) + "\r\n"
-        "Connection: close\r\n"
-        "\r\n" + body;
-    ::send(client, response.data(), response.size(), 0);
-    ::close(client);
-    request.set_value(std::move(received));
+      const std::string body = builder(received);
+      const std::string response =
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Type: application/json\r\n"
+          "Content-Length: " + std::to_string(body.size()) + "\r\n"
+          "Connection: close\r\n"
+          "\r\n" + body;
+      ::send(client, response.data(), response.size(), 0);
+      ::close(client);
+      if (i == 0) {
+        first_received = std::move(received);
+      }
+    }
+    request.set_value(std::move(first_received));
   });
 }
 
-void start_release_probe(ReleaseProbe &probe) {
+void start_release_probe(ReleaseProbe &probe, int expected_requests = 1) {
   const std::string body = probe.response_body;
-  start_control_probe(probe, [body](const std::string &) { return body; });
+  start_control_probe(probe, [body](const std::string &) { return body; }, expected_requests);
 }
 
 void test_async_camera_status_loads_phone_lenses_and_zoom_range() {
@@ -321,7 +328,7 @@ void test_usb_route_preference_and_labeling() {
 
 void test_reserve_phone_uses_destination_bound_rebind_proof() {
   ReleaseProbe initial_probe;
-  start_release_probe(initial_probe);
+  start_release_probe(initial_probe, /*expected_requests=*/2);
   std::future<std::string> initial_req = initial_probe.request.get_future();
 
   OpenStreamSource context;
@@ -392,13 +399,16 @@ void test_reserve_phone_uses_destination_bound_rebind_proof() {
   // A legitimate phone returning a matching rebindAck succeeds and rotates state.
   ReleaseProbe rebind_probe;
   start_control_probe(rebind_probe, [first_token](const std::string &raw_request) {
+    if (raw_request.find("POST /mic-only ") != std::string::npos) {
+      return std::string(R"({"ok":true,"applied":true,"micOnly":false})");
+    }
     const size_t body_pos = raw_request.find("\r\n\r\n");
     const std::string req_body =
         body_pos == std::string::npos ? "" : raw_request.substr(body_pos + 4);
     const std::string next_token = json_string_value(req_body, "reservationToken").value_or("");
     const std::string ack = compute_rebind_ack(first_token, "127.0.0.1", next_token);
     return "{\"ok\":true,\"reservedBy\":\"source-rebind\",\"rebindAck\":\"" + ack + "\"}";
-  });
+  }, /*expected_requests=*/2);
   std::future<std::string> rebind_req = rebind_probe.request.get_future();
 
   phone.control_port = rebind_probe.port;

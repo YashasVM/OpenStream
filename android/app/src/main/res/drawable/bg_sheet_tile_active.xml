@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Quick Sheet active tile (warm bone #F2F1EC, r 14dp) -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="#260B0B0C">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/os_accent" />
+            <corners android:radius="14dp" />
+        </shape>
+    </item>
+</ripple>

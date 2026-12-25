@@ -3,30 +3,36 @@
     <style name="SettingsSection">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
-        <item name="android:layout_marginTop">12dp</item>
+        <item name="android:layout_marginTop">20dp</item>
         <item name="android:layout_marginBottom">8dp</item>
+        <item name="android:layout_marginStart">2dp</item>
         <item name="android:accessibilityHeading">true</item>
-        <item name="android:textColor">@color/os_text_primary</item>
-        <item name="android:textSize">18sp</item>
+        <item name="android:textAllCaps">true</item>
+        <item name="android:letterSpacing">0.1</item>
+        <item name="android:fontFamily">@font/geist_mono</item>
+        <item name="android:textColor">@color/os_text_tertiary</item>
+        <item name="android:textSize">11sp</item>
     </style>
+
     <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:colorPrimary">@color/os_black</item>
         <item name="android:colorPrimaryDark">@color/os_black</item>
-        <item name="android:colorAccent">@color/os_accent</item>
+        <item name="android:colorAccent">@color/os_brand_orange</item>
         <item name="android:windowBackground">@color/os_black</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowTranslucentStatus">true</item>
-        <item name="android:windowTranslucentNavigation">true</item>
-        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:fontFamily">@font/geist_sans</item>
         <item name="android:alertDialogTheme">@style/OpenStreamAlertDialog</item>
     </style>
 
     <style name="OpenStreamAlertDialog" parent="android:style/Theme.Material.Dialog.Alert">
         <item name="android:windowBackground">@drawable/bg_dialog</item>
-        <item name="android:colorAccent">@color/os_accent</item>
-        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:colorAccent">@color/os_brand_orange</item>
+        <item name="android:fontFamily">@font/geist_sans</item>
     </style>
 
     <style name="MinimalDialogTheme" parent="android:style/Theme.Material.Dialog.NoActionBar">
@@ -34,6 +40,6 @@
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowIsFloating">true</item>
         <item name="android:backgroundDimEnabled">true</item>
-        <item name="android:backgroundDimAmount">0.85</item>
+        <item name="android:backgroundDimAmount">0.78</item>
     </style>
 </resources>
