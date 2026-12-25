@@ -3390,7 +3390,8 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     raw_format_ctx->interrupt_callback.opaque = ctx;
 
     AVDictionary *options = nullptr;
-    av_dict_set(&options, "fflags", "nobuffer", 0);
+    // Keep the first IDR read by the bounded stream-info probe. On a
+    // non-seekable input it cannot be replayed if the control path is down.
     av_dict_set(&options, "flags", "low_delay", 0);
     // Compact probesize (64 KB) + 250 ms analyzeduration locks onto low-bandwidth
     // streams 4x faster than 256 KB while reliably detecting both video and AAC audio.

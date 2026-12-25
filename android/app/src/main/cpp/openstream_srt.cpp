@@ -1301,7 +1301,7 @@ class NativeSender {
         return true;
       }
       const size_t remaining = bytes.size() - offset;
-      if (remaining < kChunkSize && hasQueuedForGeneration(generation)) {
+      if (transientTimeouts == 0 && remaining < kChunkSize && hasQueuedForGeneration(generation)) {
         coalesceTail_.assign(bytes.begin() + static_cast<std::ptrdiff_t>(offset), bytes.end());
         return true;
       }
@@ -1333,6 +1333,9 @@ class NativeSender {
             srt_getsockstate(activeSocket) == SRTS_CONNECTED &&
             transientTimeouts < kMaxConsecutiveSendTimeouts;
         if (transient) {
+          // Don't wait for a whole access unit to finish before the producer
+          // learns that the SRT buffer has filled.
+          refreshSendPressure(activeSocket);
           ++transientTimeouts;
           continue;
         }
@@ -1375,26 +1378,7 @@ class NativeSender {
       transientTimeouts = 0;
       offset += static_cast<size_t>(sent);
     }
-    // Refresh live libsrt excess send-buffer pressure (O(1) in-memory read),
-    // subtracting expected healthy RTT flight bytes so clean high-RTT or
-    // high-bitrate links never falsely trigger P-frame shedding.
-    SRT_TRACEBSTATS liveStats{};
-    if (srt_bistats(activeSocket, &liveStats, 0, 1) == 0) {
-      const size_t rawBufBytes =
-          liveStats.byteSndBuf > 0 ? static_cast<size_t>(liveStats.byteSndBuf) : 0u;
-      const double rttMs = liveStats.msRTT > 0.0 ? liveStats.msRTT : 0.0;
-      const int64_t rateSnap = ewmaInputBwAtomic_.load(std::memory_order_acquire);
-      const int64_t rateBps = rateSnap > 0 ? rateSnap : 500'000;
-      const size_t expectedFlightBytes = static_cast<size_t>(
-          (static_cast<double>(rateBps) * (rttMs * 1.25)) / 1000.0);
-      const size_t excessBytes =
-          rawBufBytes > expectedFlightBytes ? (rawBufBytes - expectedFlightBytes) : 0u;
-      const double rttGuardMs = rttMs * 1.25;
-      const int excessMs =
-          liveStats.msSndBuf > rttGuardMs ? static_cast<int>(liveStats.msSndBuf - rttGuardMs) : 0;
-      srtSendBufBytes_.store(excessBytes, std::memory_order_release);
-      srtExcessBufMs_.store(excessMs, std::memory_order_release);
-    }
+    refreshSendPressure(activeSocket);
     return true;
 #else
     (void)inputBytes;
@@ -1927,37 +1911,37 @@ class NativeSender {
     setWaitingForKeyframeLocked(false);
   }
 
-  void flushCoalesceTailIfIdle(uint64_t generation) {
 #if OPENSTREAM_HAVE_LIBSRT
-    std::lock_guard<std::mutex> ioLock(ioMutex_);
-    if (coalesceTail_.empty() || coalesceGeneration_ != generation) return;
-    if (generation != connectionGeneration_.load(std::memory_order_acquire)) {
-      coalesceTail_.clear();
-      return;
+  void refreshSendPressure(SRTSOCKET activeSocket) {
+    // Refresh live libsrt excess send-buffer pressure (O(1) in-memory read),
+    // subtracting expected healthy RTT flight bytes so clean high-RTT or
+    // high-bitrate links never falsely trigger P-frame shedding.
+    SRT_TRACEBSTATS liveStats{};
+    if (srt_bistats(activeSocket, &liveStats, 0, 1) == 0) {
+      const size_t rawBufBytes =
+          liveStats.byteSndBuf > 0 ? static_cast<size_t>(liveStats.byteSndBuf) : 0u;
+      const double rttMs = liveStats.msRTT > 0.0 ? liveStats.msRTT : 0.0;
+      const int64_t rateSnap = ewmaInputBwAtomic_.load(std::memory_order_acquire);
+      const int64_t rateBps = rateSnap > 0 ? rateSnap : 500'000;
+      const size_t expectedFlightBytes = static_cast<size_t>(
+          (static_cast<double>(rateBps) * (rttMs * 1.25)) / 1000.0);
+      const size_t excessBytes =
+          rawBufBytes > expectedFlightBytes ? (rawBufBytes - expectedFlightBytes) : 0u;
+      const double rttGuardMs = rttMs * 1.25;
+      const int excessMs =
+          liveStats.msSndBuf > rttGuardMs ? static_cast<int>(liveStats.msSndBuf - rttGuardMs) : 0;
+      srtSendBufBytes_.store(excessBytes, std::memory_order_release);
+      srtExcessBufMs_.store(excessMs, std::memory_order_release);
     }
-    const SRTSOCKET socket = currentSocket();
-    if (socket == SRT_INVALID_SOCK) {
-      coalesceTail_.clear();
-      return;
-    }
-    for (size_t pos = 0; pos + 188 <= coalesceTail_.size(); pos += 188) {
-      if (coalesceTail_[pos] == 0x47 && (coalesceTail_[pos + 3] & 0x10u) != 0) {
-        const uint16_t pid =
-            static_cast<uint16_t>(((coalesceTail_[pos + 1] & 0x1fu) << 8u) | coalesceTail_[pos + 2]);
-        uint8_t &cc = wireContinuity_[pid];
-        coalesceTail_[pos + 3] = static_cast<uint8_t>((coalesceTail_[pos + 3] & 0xf0u) | (cc & 0x0fu));
-        cc = static_cast<uint8_t>((cc + 1u) & 0x0fu);
-      }
-    }
-    srt_sendmsg(socket,
-                reinterpret_cast<const char *>(coalesceTail_.data()),
-                static_cast<int>(coalesceTail_.size()),
-                -1,
-                0);
-    coalesceTail_.clear();
-#else
-    (void)generation;
+  }
 #endif
+
+  bool flushCoalesceTailIfIdle(uint64_t generation) {
+    // Only the send worker touches the coalescing buffers. Reuse the normal
+    // generation, continuity, retry and failover handling for a final short
+    // datagram. If more work arrived, sendNow can coalesce it again.
+    return coalesceTail_.empty() || coalesceGeneration_ != generation ||
+           sendNow({}, generation);
   }
 
   void runSendWorker() {
@@ -1981,10 +1965,7 @@ class NativeSender {
         }
         queueNowEmpty = sendQueue_.empty();
       }
-      if (sent && queueNowEmpty) {
-        flushCoalesceTailIfIdle(pending.generation);
-      }
-      if (!sent) {
+      if (!sent || (queueNowEmpty && !flushCoalesceTailIfIdle(pending.generation))) {
         markGenerationFailed(pending.generation);
       }
     }
@@ -2371,7 +2352,11 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeListen(
   return published ? JNI_TRUE : JNI_FALSE;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
+// Keep these return codes in sync with SrtNativeBridge. A shed frame is
+// neither a socket failure nor a frame delivered to the transport.
+enum VideoSendStatus : jint { kFailed = 0, kAccepted = 1, kNeedsIdr = 2, kSkipped = 3 };
+
+extern "C" JNIEXPORT jint JNICALL
 Java_dev_openstream_app_stream_SrtNativeBridge_nativeSendVideo(
     JNIEnv *env,
     jobject,
@@ -2379,29 +2364,27 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeSendVideo(
     jlong presentation_time_us,
     jint flags,
     jlong session_generation) {
-  const jsize size = env->GetArrayLength(data);
-  std::vector<uint8_t> bytes(static_cast<size_t>(size));
-  env->GetByteArrayRegion(data, 0, size, reinterpret_cast<jbyte *>(bytes.data()));
-
   std::lock_guard<std::mutex> lock(g_state.mediaMutex);
   if (static_cast<uint64_t>(session_generation) != g_state.mediaSessionGeneration ||
       !g_state.connected || !g_state.muxer) {
-    return JNI_FALSE;
+    return kFailed;
   }
+
+  const bool keyFrame = (flags & kMediaCodecBufferFlagKeyFrame) != 0;
+  const bool wasWaiting = g_state.sender.isWaitingForKeyframe();
+  if (wasWaiting && !keyFrame && (flags & kMediaCodecBufferFlagCodecConfig) == 0) {
+    g_state.sender.recordSkippedFrame();
+    return kSkipped;
+  }
+  const jsize size = env->GetArrayLength(data);
+  std::vector<uint8_t> bytes(static_cast<size_t>(size));
+  env->GetByteArrayRegion(data, 0, size, reinterpret_cast<jbyte *>(bytes.data()));
 
   std::vector<uint8_t> annexB = normalizeAnnexB(std::move(bytes));
   if ((flags & kMediaCodecBufferFlagCodecConfig) != 0) {
     g_state.codecConfig = std::move(annexB);
     logInfo("Stored codec config for keyframe pre-roll");
-    return JNI_TRUE;
-  }
-
-  const bool keyFrame = (flags & kMediaCodecBufferFlagKeyFrame) != 0;
-  // Fast-path GOP-clean skip: if a prior P-frame was shed, drop dependent
-  // P-frames before muxing to save CPU and keep TS continuity clean until IDR.
-  if (!keyFrame && g_state.sender.isWaitingForKeyframe()) {
-    g_state.sender.recordSkippedFrame();
-    return JNI_TRUE;
+    return kAccepted;
   }
 
   const std::vector<uint8_t> *prefix =
@@ -2412,8 +2395,12 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeSendVideo(
       std::move(ts), keyFrame, false, static_cast<int64_t>(presentation_time_us));
   if (!sent) {
     g_state.connected = false;
+    return kFailed;
   }
-  return sent ? JNI_TRUE : JNI_FALSE;
+  if (g_state.sender.isWaitingForKeyframe()) {
+    return wasWaiting ? kSkipped : kNeedsIdr;
+  }
+  return kAccepted;
 }
 
 extern "C" JNIEXPORT void JNICALL

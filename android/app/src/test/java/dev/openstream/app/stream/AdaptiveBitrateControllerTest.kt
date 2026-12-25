@@ -73,6 +73,17 @@ class AdaptiveBitrateControllerTest {
         assertNull(control.update(sample(1).copy(rttMs = Double.NaN), 6500))
     }
 
+    @Test fun slightlyEarlyPollStillSeesDropsWithoutCountingRapidDuplicates() {
+        val control = AdaptiveBitrateController(4_000_000)
+        control.evaluate(sample(0), 0)
+        val dropped = sample(1, queueDrops = 1)
+        assertFalse(control.evaluate(dropped, 100).requestKeyframe)
+        assertEquals(4_000_000, control.currentBitrate)
+        assertTrue(control.evaluate(dropped, 248).requestKeyframe)
+        assertEquals(2_000_000, control.currentBitrate)
+        assertFalse(control.evaluate(dropped, 250).requestKeyframe)
+    }
+
     @Test fun idleTrafficCannotTriggerRecovery() {
         val control = AdaptiveBitrateController(4_000_000)
         control.update(sample(0, true), 0)
@@ -111,5 +122,111 @@ class AdaptiveBitrateControllerTest {
         }
         assertTrue("Expected dynamic step-down to 720p under sustained collapse", steppedTo720)
         assertEquals(1280 to 720, control.currentResolution)
+    }
+
+    @Test fun cleanPathRegainsFullQualityAfterADeepFade() {
+        val controller = AdaptiveBitrateController(12_000_000, initialBitrate = 250_000)
+        for (n in 0..96) controller.evaluate(sample(n), n * 250L)
+        assertEquals(12_000_000, controller.currentBitrate)
+    }
+
+    @Test fun queueGrowthRevertsRecentProbeAndDelaysRetry() {
+        val controller = AdaptiveBitrateController(12_000_000, initialBitrate = 4_000_000)
+        for (n in 0..6) controller.update(sample(n), n * 250L)
+        assertEquals(4_600_000, controller.currentBitrate)
+        assertEquals(4_000_000, controller.update(sample(7).copy(sendBufferMs = 90.0), 1750))
+        for (n in 8..26) assertNull(controller.update(sample(n), n * 250L))
+        assertEquals(4_240_000, controller.update(sample(27), 6750))
+    }
+
+    @Test fun severeDropsStillTakePriorityDuringAProbe() {
+        val controller = AdaptiveBitrateController(12_000_000, initialBitrate = 4_000_000)
+        for (n in 0..7) controller.update(sample(n), n * 250L)
+        assertEquals(2_300_000, controller.update(sample(8, srtDrops = 1), 2000))
+    }
+
+    @Test fun acceleratedGrowthNeedsHeadroomAndContinuousFeedback() {
+        val controller = AdaptiveBitrateController(12_000_000, initialBitrate = 4_000_000)
+        for (n in 0..12) controller.update(sample(n), n * 250L)
+        assertEquals(5_290_000, controller.currentBitrate)
+        for (n in 13..15) assertNull(controller.update(sample(n, estBwMbps = 6.0), n * 250L))
+        assertNull(controller.update(sample(16), 6000))
+        assertEquals(5_290_000, controller.currentBitrate)
+    }
+
+    private fun roamSample(n: Int, drops: Long = 0, capacity: Double = 24.0): SrtTelemetry {
+        val rtt = if (n < 16) 15.0 else 90.0 + (n % 4 - 2)
+        return sample(n, srtDrops = drops, estBwMbps = capacity).copy(rttMs = rtt, sendBufferMs = rtt)
+    }
+
+    @Test fun stableLongerRoutePreservesQualityWhenCapacityIsAvailable() {
+        val control = AdaptiveBitrateController(12_000_000, baseWidth = 1920, baseHeight = 1080)
+        for (n in 0..80) assertEquals(AdaptiveDecision(), control.evaluate(roamSample(n), n * 250L))
+    }
+
+    @Test fun singleRoamingDropNeedsThreeCleanMeasurementsToRestorePriorRate() {
+        val control = AdaptiveBitrateController(12_000_000)
+        for (n in 0..15) control.update(roamSample(n), n * 250L)
+        val cut = control.evaluate(roamSample(16, 1), 4000)
+        assertEquals(6_000_000, cut.bitrate)
+        assertTrue(cut.requestKeyframe)
+        for (n in 17..18) assertNull(control.update(roamSample(n, 1), n * 250L))
+        assertEquals(12_000_000, control.update(roamSample(19, 1), 4750))
+    }
+
+    @Test fun risingDelayOrRealQueueCannotBeMistakenForAStableLongerPath() {
+        for (mode in listOf("queue", "native", "rising", "loss", "low estimate", "gap", "session")) {
+            val control = AdaptiveBitrateController(12_000_000)
+            for (n in 0..16) control.update(roamSample(n, if (n == 16) 1 else 0), n * 250L)
+            for (n in 17..20) {
+                val sample = roamSample(n, 1)
+                val disturbed = when (mode) {
+                    "queue" -> sample.copy(sendBufferMs = 300.0)
+                    "native" -> sample.copy(queuedBytes = 500_000)
+                    "rising" -> sample.copy(rttMs = 100.0 + (n - 17) * 20)
+                    "loss" -> sample.copy(lostPackets = n.toLong(), retransmittedPackets = n.toLong())
+                    "low estimate" -> sample.copy(estimatedBandwidthMbps = 3.0)
+                    "session" -> sample.copy(sessionGeneration = 2)
+                    else -> sample
+                }
+                control.update(disturbed, n * 250L + if (mode == "gap") 1500L else 0L)
+                assertTrue(mode, control.currentBitrate < 12_000_000)
+            }
+            if (mode in listOf("queue", "native", "rising", "loss")) {
+                assertTrue(mode, control.currentBitrate < 6_000_000)
+            }
+        }
+    }
+
+    @Test fun missingEstimateRelearnsRttWithoutAnUnverifiedJump() {
+        val control = AdaptiveBitrateController(12_000_000)
+        for (n in 0..19) control.update(roamSample(n, if (n >= 16) 1 else 0, 0.0), n * 250L)
+        assertEquals(6_000_000, control.currentBitrate)
+        for (n in 20..48) {
+            control.update(roamSample(n, 1, 0.0), n * 250L)
+            assertTrue(control.currentBitrate >= 6_000_000)
+        }
+        assertEquals(12_000_000, control.currentBitrate)
+    }
+
+    @Test fun recoveredCapacitySkipsIntermediateEncoderRebuildsAndRetriesRejectedJump() {
+        val control = AdaptiveBitrateController(12_000_000, baseWidth = 1920, baseHeight = 1080)
+        control.commitResolution(640, 360, 0)
+        for (n in 0..23) assertNull(control.evaluate(sample(n), n * 250L).targetResolution)
+        assertEquals(1920 to 1080, control.evaluate(sample(24), 6000).targetResolution)
+        assertEquals(640 to 360, control.currentResolution)
+        control.rejectResolution(6000)
+        for (n in 25..47) assertNull(control.evaluate(sample(n), n * 250L).targetResolution)
+        assertEquals(848 to 480, control.evaluate(sample(48), 12000).targetResolution)
+    }
+
+    @Test fun cappedProfileCanRestoreOnlyAnAffordableSupportedResolution() {
+        for ((rate, expected) in listOf(2_000_000 to (1920 to 1080), 1_000_000 to (1280 to 720))) {
+            val control = AdaptiveBitrateController(rate, baseWidth = 1920, baseHeight = 1080,
+                supportedResolutions = listOf(1280 to 720, 640 to 360))
+            control.commitResolution(640, 360, 0)
+            for (n in 0..23) control.evaluate(sample(n), n * 250L)
+            assertEquals(expected, control.evaluate(sample(24), 6000).targetResolution)
+        }
     }
 }

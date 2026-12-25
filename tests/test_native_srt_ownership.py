@@ -66,6 +66,9 @@ SRTSOCKET nextSocket = 100;
 std::map<SRTSOCKET, int> closes;
 std::map<SRTSOCKET, int> connectCalls;
 std::vector<SRTSOCKET> sentOn;
+std::vector<int> continuity;
+std::vector<size_t> statsBeforeSend;
+thread_local int fakeError = SRT_EASYNCRCV;
 std::vector<SRTSOCKET> statsOn;
 int useAfterClose = 0;
 int created = 0;
@@ -117,18 +120,26 @@ int srt_close(SRTSOCKET u) {
   return 0;
 }
 const char *srt_getlasterror_str(void) { return "fake"; }
-int srt_getlasterror(int *) { return SRT_EASYNCRCV; }
+int srt_getlasterror(int *) { return fakeError; }
+SRT_SOCKSTATUS srt_getsockstate(SRTSOCKET u) { touch(u); return SRTS_CONNECTED; }
 int srt_bistats(SRTSOCKET u, SRT_TRACEBSTATS *, int, int) {
   touch(u);
   std::lock_guard<std::mutex> lock(fakeMutex);
   statsOn.push_back(u);
   return 0;
 }
-int srt_sendmsg(SRTSOCKET u, const char *, int len, int, int) {
+int srt_sendmsg(SRTSOCKET u, const char *data, int len, int, int) {
   touch(u);
   {
     std::lock_guard<std::mutex> lock(fakeMutex);
     sentOn.push_back(u);
+    assert(len == 188);
+    continuity.push_back(data[3] & 0x0f);
+    statsBeforeSend.push_back(statsOn.size());
+    if (sentOn.size() == 1) {
+      fakeError = SRT_ETIMEOUT;
+      return SRT_ERROR;
+    }
   }
   fakeChanged.notify_all();
   return len;
@@ -230,11 +241,22 @@ int main() {
   assert(closes[socketA] == 1);
   assert(closes[socketB] == 0);
   assert(sender.connectError().rfind("AUTH:", 0) != 0);  // A's reject reason is not B's error
-  assert(sender.send(std::vector<uint8_t>(188, 0x47)));
-  waitUntil([&] { return !sentOn.empty(); });
-  assert(sentOn.back() == socketB);
+  // A short TS packet times out once. Refresh pressure before retrying,
+  // reuse its continuity counter, then advance exactly once for the next packet.
+  std::vector<uint8_t> packet(188, 0x47);
+  packet[3] = 0x1f;
+  assert(sender.send(packet));
+  waitUntil([&] { return sentOn.size() >= 2; });
+  assert(sender.send(packet));
+  waitUntil([&] { return sentOn.size() >= 3; });
+  assert((sentOn == std::vector<SRTSOCKET>{socketB, socketB, socketB}));
+  assert((continuity == std::vector<int>{0, 0, 1}));
+  assert(statsBeforeSend[1] > statsBeforeSend[0]);
   sender.publisherStats();
-  assert(statsOn.back() == socketB);
+  {
+    std::lock_guard<std::mutex> lock(fakeMutex);
+    assert(statsOn.back() == socketB);
+  }
   sender.disconnect();
   assert(closes[socketB] == 1);
 

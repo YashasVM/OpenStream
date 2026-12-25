@@ -1990,6 +1990,20 @@ class MainActivity : Activity() {
                         }
                     }
                 }
+                if (result.requestKeyframe) {
+                    // Encoder delivery holds deliveryLock. Never take the
+                    // lifecycle lock synchronously from this callback.
+                    try {
+                        adaptationWorker.execute {
+                            val sample = streamClient.telemetry() ?: return@execute
+                            if (sample.sessionGeneration == result.sessionGeneration && sample.needsKeyframe) {
+                                requestKeyframeThrottled(result.sessionGeneration)
+                            }
+                        }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        // Activity teardown shut down the worker.
+                    }
+                }
                 if (result.recoveryRequired &&
                     streamClient.isCurrentSessionGeneration(result.sessionGeneration)
                 ) {
@@ -2000,7 +2014,10 @@ class MainActivity : Activity() {
     }
 
     /** Unified IDR recovery gate shared by OBS /keyframe (PLI) and native ABR/shedding. */
-    private fun requestKeyframeThrottled(): Boolean = synchronized(callerLifecycleLock) {
+    private fun requestKeyframeThrottled(sessionGeneration: Long? = null): Boolean = synchronized(callerLifecycleLock) {
+        if (sessionGeneration != null && !streamClient.isCurrentSessionGeneration(sessionGeneration)) {
+            return@synchronized false
+        }
         if (!phoneConnected && activeTargetName == null) return@synchronized false
         val nowNs = System.nanoTime()
         if (lastUnifiedKeyframeNs != 0L && nowNs - lastUnifiedKeyframeNs < UNIFIED_KEYFRAME_COOLDOWN_NS) {
@@ -3159,17 +3176,27 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun startingBitrate(enabled: Boolean): Int =
+        if (enabled) lastLearnedBitrate?.coerceIn(250_000, activeStreamBitrate) ?: activeStreamBitrate
+        else activeStreamBitrate
+
     private fun startCameraAndEncoderLocked(startAudio: Boolean = true) {
         releaseDynamicScalerLocked()
         encoder.pinSessionMime(activeSessionMime)
         encoder.start()
+        val abrEnabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
+        // Before Camera2 can feed the first IDR, restore the rate learned on
+        // this reservation. The first ABR tick retries if the codec isn't ready.
+        if (abrEnabled && !streamConfig.requiresUsb) {
+            val initialRate = startingBitrate(abrEnabled)
+            if (initialRate < activeStreamBitrate) encoder.setBitrate(initialRate)
+        }
         camera.faceDetectEnabled = encoder.isRoiSupported
         camera.streamAspectRatio = streamConfig.width.toFloat() / streamConfig.height.coerceAtLeast(1)
         if (startAudio) {
             startAudioIfAllowed()
         }
-        val abrEnabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
-            .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
         // Optimization #5: Use direct Camera2 -> MediaCodec zero-copy path when
         // dynamic scaling is disabled or unavailable (USB / HDR / fixed bitrate).
         val cameraSurface = if (abrEnabled && !streamConfig.requiresUsb && !streamConfig.hdr) {
@@ -3538,11 +3565,7 @@ class MainActivity : Activity() {
                         streamConfig.width >= 1280 -> 550_000
                         else -> 380_000
                     }
-                    val startBitrate = if (enabled) {
-                        lastLearnedBitrate?.coerceIn(250_000, activeStreamBitrate) ?: activeStreamBitrate
-                    } else {
-                        activeStreamBitrate
-                    }
+                    val startBitrate = startingBitrate(enabled)
                     val allowDynamicRes = enabled && dynamicScaleSurface != null &&
                         !streamConfig.requiresUsb && !streamConfig.hdr && !screenCaptureActive
                     val supportedTiers = if (allowDynamicRes) {
@@ -3575,7 +3598,7 @@ class MainActivity : Activity() {
                 val decision = controller.evaluate(sample, android.os.SystemClock.elapsedRealtime())
                 // Keep IDR loss recovery active even when ABR is disabled or setBitrate failed.
                 if (decision.requestKeyframe) {
-                    requestKeyframeThrottled()
+                    requestKeyframeThrottled(sample.sessionGeneration)
                 }
                 if (!enabled || adaptiveFailed) {
                     adaptiveFeedback = if (adaptiveFailed) "Encoder rejected adaptive bitrate" else "Fixed bitrate"
@@ -3605,8 +3628,11 @@ class MainActivity : Activity() {
                                 val nowMs = android.os.SystemClock.elapsedRealtime()
                                 if (encoder.canReconfigureResolution(nextRes.first, nextRes.second, controller.currentBitrate)) {
                                     if (!scaler.pauseAndDetachOutput()) {
-                                        // Detach itself failed: leave live encoder completely untouched!
+                                        // The GL command may complete after its timeout. Continuing
+                                        // here could leave audio live with video paused forever.
                                         controller.rejectResolution(nowMs)
+                                        handleMediaTransportFailure(sample.sessionGeneration)
+                                        return@execute
                                     } else {
                                         var rollbackFailed = false
                                         val switched = runCatching {

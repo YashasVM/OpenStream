@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import shutil
 import signal
 import socket
@@ -56,19 +57,41 @@ class ForwardingProtocol(asyncio.DatagramProtocol):
         self.state.forwarded_packets += 1
 
 
+def camera_reference(sender_args: list[str], seconds: float) -> dict[str, int]:
+    """Index decoded pictures from the same deterministic AVC source without SRT."""
+    encode = [arg for arg in sender_args if arg != "-re"]
+    encoded = subprocess.run(
+        [*encode, "-t", str(seconds), "pipe:1"], capture_output=True, check=True, timeout=30,
+    )
+    frames = subprocess.run(
+        [encode[0], "-loglevel", "error", "-i", "pipe:0", "-f", "framemd5", "-"],
+        input=encoded.stdout, capture_output=True, check=True, timeout=30,
+    )
+    hashes = [line.split(",")[-1].strip() for line in frames.stdout.decode().splitlines()
+              if line.startswith("0,")]
+    if not hashes or len(set(hashes)) != len(hashes):
+        raise RuntimeError("camera reference frames must be unique")
+    return {digest: index for index, digest in enumerate(hashes, start=1)}
+
+
 class ReceiverProgress:
-    def __init__(self) -> None:
+    def __init__(self, reference: Optional[dict[str, int]] = None) -> None:
+        self.reference = reference
         self._frame = 0
         self._lock = threading.Lock()
 
     def update_from_line(self, line: str) -> None:
-        rest = line.removeprefix("frame=")
-        if rest == line:
-            return
-        try:
-            value = int(rest)
-        except ValueError:
-            return
+        if self.reference is not None:
+            # Concealed/corrupt frames cannot move the recovery marker.
+            value = self.reference.get(line.rsplit(",", 1)[-1].strip(), 0)
+        else:
+            rest = line.removeprefix("frame=")
+            if rest == line:
+                return
+            try:
+                value = int(rest)
+            except ValueError:
+                return
         with self._lock:
             if value > self._frame:
                 self._frame = value
@@ -211,11 +234,12 @@ async def run_probe(
     flow_timeout_s: float = 8.0,
     frame_timeout_s: float = 8.0,
     sender_bind_retries: int = 5,
+    latency_ms: int = 120,
+    camera: bool = False,
 ) -> tuple[str, float]:
     ffmpeg = ffmpeg_path()
     loop = asyncio.get_running_loop()
     state = RelayState()
-    progress = ReceiverProgress()
 
     ingress = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     ingress.bind(("127.0.0.1", 0))
@@ -253,14 +277,19 @@ async def run_probe(
             "testsrc2=size=320x180:rate=30",
             "-an",
             "-c:v",
-            "mpeg2video",
+            *(["libx264", "-threads", "1", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "60"]
+              if camera else ["mpeg2video"]),
             "-f",
             "mpegts",
         ]
+        reference = camera_reference(
+            sender_args_base, warmup_s + (outage_s or 0) + max_wait_s + frame_timeout_s + 2,
+        ) if camera else None
+        progress = ReceiverProgress(reference)
         for attempt in range(max(1, sender_bind_retries)):
             sender_url = (
                 f"srt://127.0.0.1:{listener_port}?mode=listener"
-                "&latency=120000&transtype=live&tlpktdrop=1"
+                f"&latency={latency_ms * 1000}&transtype=live&tlpktdrop=1"
             )
             sender = subprocess.Popen(
                 [*sender_args_base, sender_url],
@@ -288,7 +317,7 @@ async def run_probe(
         receiver_url = (
             f"srt://127.0.0.1:{ingress_port}?mode=caller"
             f"&timeout={timeout_us}&connect_timeout=2000"
-            "&latency=120000&transtype=live"
+            f"&latency={latency_ms * 1000}&transtype=live"
         )
         receiver = subprocess.Popen(
             [
@@ -297,14 +326,13 @@ async def run_probe(
                 "-loglevel",
                 "warning",
                 "-stats_period",
-                "0.1",
+                "0.02" if camera else "0.1",
+                *(["-flags", "low_delay", "-probesize", "65536", "-analyzeduration", "250000",
+                   "-fpsprobesize", "0", "-max_delay", "0", "-flush_packets", "1", "-f", "mpegts"] if camera else []),
                 "-i",
                 receiver_url,
-                "-progress",
-                "pipe:1",
-                "-f",
-                "null",
-                "-",
+                *(["-fps_mode", "passthrough", "-flush_packets", "1", "-f", "framemd5", "pipe:1"]
+                  if camera else ["-progress", "pipe:1", "-f", "null", "-"]),
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -312,15 +340,18 @@ async def run_probe(
         )
         assert receiver.stdout is not None
         stdout = receiver.stdout
-        progress_thread = threading.Thread(
-            target=lambda: [progress.update_from_line(line.strip()) for line in stdout],
-            daemon=True,
-        )
+
+        def read_progress() -> None:
+            for line in stdout:
+                progress.update_from_line(line.strip())
+
+        progress_thread = threading.Thread(target=read_progress, daemon=True)
         progress_thread.start()
 
         await wait_for_transport_flow(state, receiver, sender, flow_packets, flow_timeout_s)
         await wait_for_frame_progress(progress, receiver, sender, 0, frame_timeout_s)
         await asyncio.sleep(warmup_s)
+        frame_at_start = progress.frame()
         state.blackhole = True
         blackhole_at = time.monotonic()
 
@@ -331,6 +362,11 @@ async def run_probe(
                     f"receiver exited during {outage_s:.2f}s temporary blackhole"
                 )
             frame_before_restore = progress.frame()
+            if camera:
+                # Require the reference timeline to advance through the outage.
+                # Buffered frames from before a fade are insufficient.
+                skip_frames = math.ceil(30 * (outage_s + latency_ms / 1000))
+                frame_before_restore = max(frame_before_restore, frame_at_start + skip_frames)
             state.blackhole = False
             elapsed = await wait_for_frame_progress(
                 progress, receiver, sender, frame_before_restore, max_wait_s
@@ -357,6 +393,8 @@ async def run_probe(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--camera", action="store_true", help="use AVC, a 2 s GOP and OBS probe options")
+    parser.add_argument("--latency-ms", type=int, default=120, choices=range(40, 1001), metavar="40..1000")
     parser.add_argument("--timeout-us", type=int, default=4_500_000)
     parser.add_argument("--warmup-s", type=float, default=0.5)
     parser.add_argument("--max-wait-s", type=float, default=8.0)
@@ -426,6 +464,8 @@ def main() -> int:
                 args.flow_timeout_s,
                 args.frame_timeout_s,
                 args.sender_bind_retries,
+                args.latency_ms,
+                args.camera,
             )
         )
     except Exception as exc:
@@ -433,9 +473,11 @@ def main() -> int:
         return 1
     print(f"configured_timeout_us={args.timeout_us}")
     print("receiver_role=caller")
+    print(f"latency_ms={args.latency_ms}")
     if mode == "recovery":
         print(f"temporary_blackhole_s={args.outage_s:.3f}")
-        print(f"traffic_restore_to_receiver_frame_ms={elapsed * 1000:.1f}")
+        metric = "clean_frame" if args.camera else "receiver_frame"
+        print(f"traffic_restore_to_{metric}_ms={elapsed * 1000:.1f}")
     else:
         print(f"blackhole_to_receiver_exit_ms={elapsed * 1000:.1f}")
     return 0
