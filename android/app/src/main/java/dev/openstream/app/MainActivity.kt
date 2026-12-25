@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.graphics.drawable.InsetDrawable
 import android.graphics.Typeface
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -132,11 +133,12 @@ class MainActivity : Activity() {
     private var screenConsentCallerGen = -1L
     private var screenConsentEncoder: MediaCodecVideoEncoder? = null
     private var adaptiveController: AdaptiveBitrateController? = null
-    private var adaptiveSession = -1L
+    @Volatile private var adaptiveSession = -1L
     private var adaptiveFailed = false
-    @Volatile private var adaptationPending = false
+    private var adaptationTask: java.util.concurrent.ScheduledFuture<*>? = null
+    private var streamWifiLock: WifiManager.WifiLock? = null
     @Volatile private var adaptiveFeedback = ""
-    private val adaptationWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val adaptationWorker = java.util.concurrent.Executors.newSingleThreadScheduledExecutor()
 
 
     private val reservedBy: String?
@@ -356,6 +358,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         screenCapture.stop()
         if (screenCaptureActive) stopStream(updateStatus = false)
+        stopStreamMonitoring()
         adaptationWorker.shutdownNow()
         clearReservation()
         identifyHideRunnable?.let(mainHandler::removeCallbacks)
@@ -610,10 +613,10 @@ class MainActivity : Activity() {
         get() = streamClient
 
     private fun loadSavedStreamConfig(): StreamConfig {
-        val saved = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
-            .getString(SettingsActivity.KEY_VIDEO_QUALITY, null)
-            ?: return StreamConfig.Default1080p30
-        return StreamConfig.forQuality(VideoQuality.fromPreference(saved))
+        val prefs = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+        val saved = prefs.getString(SettingsActivity.KEY_VIDEO_QUALITY, null)
+        val config = StreamConfig.forQuality(VideoQuality.fromPreference(saved))
+        return config.copy(latencyMs = prefs.getInt(SettingsActivity.KEY_LATENCY, config.latencyMs).coerceIn(80, 200))
     }
 
     private fun readBatteryTemperatureC(): Double? {
@@ -1669,6 +1672,18 @@ class MainActivity : Activity() {
     }
 
     private fun showLiveState(targetName: String) {
+        if (!streamConfig.requiresUsb && streamWifiLock == null) {
+            streamWifiLock = runCatching {
+                applicationContext.getSystemService(WifiManager::class.java)
+                    ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "OpenStream:OBS")
+                    ?.apply { acquire() }
+            }.onFailure { Log.w("shin", "Low latency Wi-Fi lock unavailable", it) }.getOrNull()
+        }
+        if (adaptationTask == null && !adaptationWorker.isShutdown) {
+            adaptationTask = adaptationWorker.scheduleWithFixedDelay(
+                ::updateAdaptiveBitrate, 0, AdaptiveBitrateController.POLL_MS, java.util.concurrent.TimeUnit.MILLISECONDS,
+            )
+        }
         obsStartupError = null
         liveBadge.visibility = View.VISIBLE
         btnStop.visibility = View.VISIBLE
@@ -1679,7 +1694,19 @@ class MainActivity : Activity() {
         statusDetail.text = "${streamConfig.width}×${streamConfig.height}@${streamConfig.fps} · ${activeStreamBitrate / 1_000_000} Mbps"
     }
 
+    private fun stopStreamMonitoring() {
+        adaptationTask?.cancel(false)
+        adaptationTask = null
+        streamWifiLock?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
+        streamWifiLock = null
+    }
+
     private fun hideLiveState() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { hideLiveState() }
+            return
+        }
+        stopStreamMonitoring()
         previewPaused.visibility = View.GONE
         liveBadge.visibility = View.GONE
         streamInfoChip.visibility = View.GONE
@@ -1717,38 +1744,41 @@ class MainActivity : Activity() {
     }
 
     private fun updateAdaptiveBitrate() {
-        if (adaptationPending || adaptationWorker.isShutdown) return
-        adaptationPending = true
-        adaptationWorker.execute {
-            try {
-                val sample = streamClient.telemetry() ?: run { adaptiveFeedback = "SRT telemetry unavailable"; return@execute }
-                if (adaptiveSession != sample.sessionGeneration) {
-                    adaptiveSession = sample.sessionGeneration
-                    adaptiveController = AdaptiveBitrateController(activeStreamBitrate)
-                    adaptiveFailed = false
+        if (activeTargetName == null) return
+        val enabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
+        if (!enabled) {
+            adaptiveFeedback = "Fixed bitrate"
+            return
+        }
+        val sample = streamClient.telemetry() ?: run {
+            adaptiveFeedback = "SRT telemetry unavailable"
+            return
+        }
+        synchronized(callerLifecycleLock) {
+            if (activeTargetName == null || !streamClient.isCurrentSessionGeneration(sample.sessionGeneration)) return
+            if (adaptiveSession != sample.sessionGeneration) {
+                adaptiveSession = sample.sessionGeneration
+                adaptiveController = if (streamConfig.requiresUsb) {
+                    AdaptiveBitrateController(activeStreamBitrate, activeStreamBitrate / 4, streamConfig.latencyMs)
+                } else {
+                    AdaptiveBitrateController(activeStreamBitrate, latencyMs = streamConfig.latencyMs)
                 }
-                val enabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
-                    .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
-                if (!enabled || adaptiveFailed) {
-                    adaptiveFeedback = if (adaptiveFailed) "Encoder rejected adaptive bitrate" else "Fixed bitrate"
-                    return@execute
-                }
-                val controller = adaptiveController ?: return@execute
-                val next = controller.update(sample, android.os.SystemClock.elapsedRealtime())
-                if (next != null) synchronized(callerLifecycleLock) {
-                    if (streamClient.isCurrentSessionGeneration(sample.sessionGeneration) && !encoder.setBitrate(next))
-                        adaptiveFailed = true
-                }
-                adaptiveFeedback = String.format("%.1f Mbps · RTT %.0f ms · queue %.0f ms%s",
-                    controller.currentBitrate / 1_000_000.0, sample.rttMs, sample.sendBufferMs,
-                    if (adaptiveFailed) " · adaptive unavailable" else " · adaptive")
-            } finally { adaptationPending = false }
+                adaptiveFailed = false
+            }
+            val controller = adaptiveController ?: return
+            val next = controller.update(sample, android.os.SystemClock.elapsedRealtime())
+            if (!adaptiveFailed && next != null && !encoder.setBitrate(next)) adaptiveFailed = true
+            if (controller.requestKeyframe) encoder.requestKeyframe()
+            adaptiveFeedback = if (adaptiveFailed) "Encoder rejected adaptive bitrate" else String.format(
+                "%.1f Mbps · RTT %.0f ms · queue %.0f ms · adaptive",
+                controller.currentBitrate / 1_000_000.0, sample.rttMs, sample.sendBufferMs,
+            )
         }
     }
 
     private fun renderStreamStats(forceFailure: Boolean = false) {
         val targetName = activeTargetName ?: return
-        updateAdaptiveBitrate()
         val stats = streamClient.stats
         val megabits = stats.bytesSent * 8.0 / 1_000_000.0
 

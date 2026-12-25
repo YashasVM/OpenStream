@@ -68,6 +68,8 @@ std::map<SRTSOCKET, int> connectCalls;
 std::vector<SRTSOCKET> sentOn;
 std::vector<SRTSOCKET> statsOn;
 int useAfterClose = 0;
+int sendTimeouts = 0;
+std::vector<char> chunkStarts;
 int created = 0;
 int rejectReason = SRT_REJ_BADSECRET;
 int addressCount = 1;
@@ -117,18 +119,23 @@ int srt_close(SRTSOCKET u) {
   return 0;
 }
 const char *srt_getlasterror_str(void) { return "fake"; }
-int srt_getlasterror(int *) { return SRT_EASYNCRCV; }
+int srt_getlasterror(int *) { return SRT_ETIMEOUT; }
 int srt_bistats(SRTSOCKET u, SRT_TRACEBSTATS *, int, int) {
   touch(u);
   std::lock_guard<std::mutex> lock(fakeMutex);
   statsOn.push_back(u);
   return 0;
 }
-int srt_sendmsg(SRTSOCKET u, const char *, int len, int, int) {
+int srt_sendmsg(SRTSOCKET u, const char *data, int len, int, int) {
   touch(u);
   {
     std::lock_guard<std::mutex> lock(fakeMutex);
     sentOn.push_back(u);
+    chunkStarts.push_back(data[0]);
+    if (data[0] == 2 && sendTimeouts > 0) {
+      --sendTimeouts;
+      return SRT_ERROR;
+    }
   }
   fakeChanged.notify_all();
   return len;
@@ -193,6 +200,27 @@ void resetHooks() {
 int main() {
   NativeSender sender;
   sender.initializeRuntime();
+
+  // Retry the unsent second chunk only. Repeated timeouts stay bounded.
+  {
+    NativeSender stalled;
+    stalled.initializeRuntime();
+    stalled.advanceLifecycleGeneration(1);
+    assert(stalled.connect(kObs, 1));
+    std::vector<uint8_t> frame(1316 + 188, 1);
+    frame[1316] = 2;
+    // connect retires the empty connection and publishes a new socket.
+    constexpr uint64_t generation = 2;
+    sendTimeouts = 1;
+    assert(stalled.sendNow(frame, generation));
+    assert((chunkStarts == std::vector<char>{1, 2, 2}));
+    sendTimeouts = 2;
+    assert(!stalled.sendNow(frame, generation));
+    assert((chunkStarts == std::vector<char>{1, 2, 2, 1, 2, 2}));
+    stalled.disconnect();
+    sentOn.clear();
+    chunkStarts.clear();
+  }
 
   // 1. Network switch: attempt A is cancelled while blocked in srt_connect(),
   // replacement B publishes its socket, then A's srt_connect() fails late.

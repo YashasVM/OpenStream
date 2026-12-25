@@ -130,10 +130,11 @@ class SrtStreamClient : EncodedMediaSink {
             sessionGeneration.get()
         }
         val values = SrtNativeBridge.telemetry(generation) ?: return null
-        if (values.size != 7 || values.any { !it.isFinite() || it < 0 }) return null
+        if (values.size != 9 || values.any { !it.isFinite() || it < 0 }) return null
         return SrtTelemetry(
             generation, values[0].toLong(), values[1].toLong(), values[2].toLong(),
             values[3], values[4], values[5].toLong(), values[6].toInt(),
+            values[7].toLong(), values[8].toLong(),
         ).takeIf { isCurrentSessionGeneration(generation) }
     }
 

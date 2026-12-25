@@ -211,6 +211,8 @@ async def run_probe(
     flow_timeout_s: float = 8.0,
     frame_timeout_s: float = 8.0,
     sender_bind_retries: int = 5,
+    latency_ms: int = 120,
+    camera: bool = False,
 ) -> tuple[str, float]:
     ffmpeg = ffmpeg_path()
     loop = asyncio.get_running_loop()
@@ -253,14 +255,15 @@ async def run_probe(
             "testsrc2=size=320x180:rate=30",
             "-an",
             "-c:v",
-            "mpeg2video",
+            *(["libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "60"]
+              if camera else ["mpeg2video"]),
             "-f",
             "mpegts",
         ]
         for attempt in range(max(1, sender_bind_retries)):
             sender_url = (
                 f"srt://127.0.0.1:{listener_port}?mode=listener"
-                "&latency=120000&transtype=live&tlpktdrop=1"
+                f"&latency={latency_ms * 1000}&transtype=live&tlpktdrop=1"
             )
             sender = subprocess.Popen(
                 [*sender_args_base, sender_url],
@@ -288,7 +291,7 @@ async def run_probe(
         receiver_url = (
             f"srt://127.0.0.1:{ingress_port}?mode=caller"
             f"&timeout={timeout_us}&connect_timeout=2000"
-            "&latency=120000&transtype=live"
+            f"&latency={latency_ms * 1000}&transtype=live"
         )
         receiver = subprocess.Popen(
             [
@@ -297,7 +300,9 @@ async def run_probe(
                 "-loglevel",
                 "warning",
                 "-stats_period",
-                "0.1",
+                "0.02" if camera else "0.1",
+                *(["-flags", "low_delay", "-probesize", "262144", "-analyzeduration", "250000",
+                   "-f", "mpegts"] if camera else []),
                 "-i",
                 receiver_url,
                 "-progress",
@@ -357,6 +362,8 @@ async def run_probe(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--camera", action="store_true", help="use AVC, a 2 s GOP and OBS probe options")
+    parser.add_argument("--latency-ms", type=int, default=120, choices=range(80, 201), metavar="80..200")
     parser.add_argument("--timeout-us", type=int, default=4_500_000)
     parser.add_argument("--warmup-s", type=float, default=0.5)
     parser.add_argument("--max-wait-s", type=float, default=8.0)
@@ -426,6 +433,8 @@ def main() -> int:
                 args.flow_timeout_s,
                 args.frame_timeout_s,
                 args.sender_bind_retries,
+                args.latency_ms,
+                args.camera,
             )
         )
     except Exception as exc:
@@ -433,6 +442,7 @@ def main() -> int:
         return 1
     print(f"configured_timeout_us={args.timeout_us}")
     print("receiver_role=caller")
+    print(f"latency_ms={args.latency_ms}")
     if mode == "recovery":
         print(f"temporary_blackhole_s={args.outage_s:.3f}")
         print(f"traffic_restore_to_receiver_frame_ms={elapsed * 1000:.1f}")

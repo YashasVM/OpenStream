@@ -976,7 +976,7 @@ class NativeSender {
 #endif
   }
 
-  std::optional<std::array<double, 7>> telemetry() {
+  std::optional<std::array<double, 9>> telemetry() {
 #if OPENSTREAM_HAVE_LIBSRT
     // Keep socket ownership across bstats so teardown cannot close/reuse its ID.
     std::lock_guard<std::mutex> socketLock(socketMutex_);
@@ -986,11 +986,12 @@ class NativeSender {
     SRT_TRACEBSTATS stats{};
     if (srt_bstats(socket_, &stats, 0) == SRT_ERROR) return std::nullopt;
     std::lock_guard<std::mutex> queueLock(sendQueueMutex_);
-    return std::array<double, 7>{
+    return std::array<double, 9>{
         static_cast<double>(stats.pktSentTotal), static_cast<double>(stats.pktSndLossTotal),
         static_cast<double>(stats.pktRetransTotal), stats.msRTT,
         static_cast<double>(stats.msSndBuf), static_cast<double>(sendQueueBytes_),
-        static_cast<double>(stats.pktSndBuf)};
+        static_cast<double>(stats.pktSndBuf), static_cast<double>(stats.pktSndDropTotal),
+        static_cast<double>(stats.pktRecvACKTotal)};
 #else
     return std::nullopt;
 #endif
@@ -1065,6 +1066,7 @@ class NativeSender {
       return false;
     }
     constexpr size_t kChunkSize = 188 * 7;
+    bool retried = false;
     size_t offset = 0;
     while (offset < bytes.size()) {
       if (generation != connectionGeneration_.load(std::memory_order_acquire)) {
@@ -1077,6 +1079,15 @@ class NativeSender {
                                    -1,
                                    0);
       if (sent == SRT_ERROR) {
+        // A brief stall can fill the socket without losing the peer. Retry
+        // only the unsent chunk, once per access unit, via the generation
+        // guard above. The in-flight bytes still count against the queue cap.
+        int systemError = 0;
+        const int error = srt_getlasterror(&systemError);
+        if (!retried && (error == SRT_ETIMEOUT || error == SRT_EASYNCSND)) {
+          retried = true;
+          continue;
+        }
         __android_log_print(ANDROID_LOG_ERROR, kTag, "SRT send failed: %s", srt_getlasterror_str());
         return false;
       }

@@ -54,7 +54,6 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
-#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -1892,55 +1891,9 @@ bool open_video_decoder(AVFormatContext *format_ctx,
     return false;
   }
 
-  // Hardware decode probe with explicit software fallback (AGENTS.md rules
-  // 9/18: never enable a software codec silently; HW must have an explicit
-  // fallback and warning). Full zero-copy AVHWFramesContext wiring is still
-  // TODO; today we probe device availability so the fallback is explicit and
-  // logged instead of silent. This never re-encodes ISO video (rule 2).
-  {
-    const char *codec_name = avcodec_get_name(stream->codecpar->codec_id);
-    blog(LOG_INFO, "[OpenStream] Probing hardware decode for codec %s",
-         codec_name ? codec_name : "unknown");
-    bool hw_device_available = false;
-#ifdef _WIN32
-    for (const char *hw_name : {"d3d11va", "qsv"}) {
-      const AVHWDeviceType hw_type = av_hwdevice_find_type_by_name(hw_name);
-      if (hw_type == AV_HWDEVICE_TYPE_NONE) continue;
-      AVBufferRef *probe = nullptr;
-      if (av_hwdevice_ctx_create(&probe, hw_type, nullptr, nullptr, 0) == 0) {
-        av_buffer_unref(&probe);
-        hw_device_available = true;
-        blog(LOG_INFO, "[OpenStream] HW decode device %s available", hw_name);
-        break;
-      }
-    }
-#else
-    for (const char *hw_name : {"vaapi", "qsv", "videotoolbox", "drm"}) {
-      const AVHWDeviceType hw_type = av_hwdevice_find_type_by_name(hw_name);
-      if (hw_type == AV_HWDEVICE_TYPE_NONE) continue;
-      AVBufferRef *probe = nullptr;
-      if (av_hwdevice_ctx_create(&probe, hw_type, nullptr, nullptr, 0) == 0) {
-        av_buffer_unref(&probe);
-        hw_device_available = true;
-        blog(LOG_INFO, "[OpenStream] HW decode device %s available", hw_name);
-        break;
-      }
-    }
-#endif
-    if (!hw_device_available) {
-      blog(LOG_WARNING,
-           "[OpenStream] No hardware decode device available; using explicit "
-           "software decode fallback (codec=%s)",
-           codec_name ? codec_name : "unknown");
-    } else {
-      // TODO(hw-frames): attach AVHWFramesContext/get_format to decoder_ctx
-      // for zero-copy output; until then fall back explicitly with warning.
-      blog(LOG_WARNING,
-           "[OpenStream] Hardware device present but zero-copy HW frame path "
-           "not wired yet; using explicit software decode fallback (codec=%s)",
-           codec_name ? codec_name : "unknown");
-    }
-  }
+  // Output consumes CPU frames. Creating and immediately destroying GPU
+  // devices here delayed every reconnect without changing the decoder.
+  blog(LOG_INFO, "[OpenStream] Using FFmpeg software decode (codec=%s)", decoder->name);
 
   CodecContextPtr codec_ctx(avcodec_alloc_context3(decoder));
   if (!codec_ctx) {
@@ -2486,8 +2439,9 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       }
       reserved_phone = phone;
       set_active_phone(ctx, phone);
+      // FFmpeg SRT URL latency is in microseconds. Discovery and Android use ms.
       srt_url = "srt://" + phone->host + ":" + std::to_string(phone->port) +
-                "?mode=caller&latency=" + std::to_string(phone->latency_ms);
+                "?mode=caller&latency=" + std::to_string(phone->latency_ms * 1000);
       // Distinguish control-OK vs media-blocked: reserve can succeed on TCP
       // 9101 while SRT 9100 is firewalled/isolated. Surface the media target
       // so "Reserved" is diagnosable instead of stuck.
@@ -2518,7 +2472,8 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     raw_format_ctx->interrupt_callback.opaque = ctx;
 
     AVDictionary *options = nullptr;
-    av_dict_set(&options, "fflags", "nobuffer", 0);
+    // Retain the bounded stream-info probe. Discarding its first IDR leaves
+    // a non-seekable SRT input undecodable until the next GOP (up to 2 s).
     av_dict_set(&options, "flags", "low_delay", 0);
     av_dict_set(&options, "probesize", "262144", 0);
     av_dict_set(&options, "analyzeduration", "250000", 0);
@@ -2778,7 +2733,7 @@ void openstream_update(void *data, obs_data_t *settings) {
     // listener; automatic pairing instead calls the phone's SRT listener.
     ctx->srt_url = obs_data_get_bool(settings, "manual_receive")
         ? "srt://0.0.0.0:" + std::to_string(ctx->listener_port) +
-              "?mode=listener&latency=" + std::to_string(ctx->latency_ms)
+              "?mode=listener&latency=" + std::to_string(ctx->latency_ms * 1000)
         : "shin:auto";
     obs_data_set_string(settings, "srt_url", ctx->srt_url.c_str());
     ctx->pairing_url = pairing_url_for_slot(first_pairing_host(),

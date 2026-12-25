@@ -43,13 +43,13 @@ def ffmpeg_supports_srt(ffmpeg: str) -> bool:
 
 
 def build_command(args: argparse.Namespace) -> list[str]:
-    srt_url = f"srt://0.0.0.0:{args.port}?mode=listener&latency={args.latency_ms}"
+    srt_url = f"srt://0.0.0.0:{args.port}?mode=listener&latency={args.latency_ms * 1000}"
     if args.ffplay:
         return [
             require_binary("ffplay"),
             "-hide_banner",
-            "-fflags",
-            "nobuffer",
+            "-analyzeduration",
+            "250000",
             "-flags",
             "low_delay",
             "-i",
@@ -62,8 +62,8 @@ def build_command(args: argparse.Namespace) -> list[str]:
         ffmpeg,
         "-hide_banner",
         "-stats",
-        "-fflags",
-        "nobuffer",
+        "-analyzeduration",
+        "250000",
         "-flags",
         "low_delay",
         "-i",
@@ -113,7 +113,7 @@ def main(argv: list[str]) -> int:
             raise SystemExit("The ffplay build on PATH does not list SRT protocol support.")
 
     print("OpenStream receiver listening for Android caller:")
-    print(f"  srt://0.0.0.0:{args.port}?mode=listener&latency={args.latency_ms}")
+    print(f"  srt://0.0.0.0:{args.port}?mode=listener&latency={args.latency_ms * 1000}")
     print("Android target URL:")
     print(f"  srt://<windows-ip>:{args.port}?mode=caller&latency={args.latency_ms}")
     print()
