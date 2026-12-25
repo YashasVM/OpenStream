@@ -61,6 +61,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import dev.openstream.app.encoder.MediaCodecAudioEncoder
 import dev.openstream.app.encoder.MediaCodecVideoEncoder
+import dev.openstream.app.encoder.advertisedMimeType
 import dev.openstream.app.irl.IrlStreamService
 import dev.openstream.app.screen.ScreenCaptureController
 import dev.openstream.app.stream.AdaptiveBitrateController

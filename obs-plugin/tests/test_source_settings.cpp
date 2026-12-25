@@ -400,7 +400,7 @@ void test_reserve_phone_uses_destination_bound_rebind_proof() {
   ReleaseProbe rebind_probe;
   start_control_probe(rebind_probe, [first_token](const std::string &raw_request) {
     if (raw_request.find("POST /mic-only ") != std::string::npos) {
-      return std::string(R"({"applied":true,"micOnly":false})");
+      return std::string(R"({"ok":true,"applied":true,"micOnly":false})");
     }
     const size_t body_pos = raw_request.find("\r\n\r\n");
     const std::string req_body =
