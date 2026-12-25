@@ -1633,17 +1633,27 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun startingBitrate(enabled: Boolean): Int =
+        if (enabled) lastLearnedBitrate?.coerceIn(250_000, activeStreamBitrate) ?: activeStreamBitrate
+        else activeStreamBitrate
+
     private fun startCameraAndEncoderLocked(startAudio: Boolean = true) {
         releaseDynamicScalerLocked()
         encoder.pinSessionMime(activeSessionMime)
         encoder.start()
+        val abrEnabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
+        // Before Camera2 can feed the first IDR, restore the rate learned on
+        // this reservation. The first ABR tick retries if the codec isn't ready.
+        if (abrEnabled && !streamConfig.requiresUsb) {
+            val initialRate = startingBitrate(abrEnabled)
+            if (initialRate < activeStreamBitrate) encoder.setBitrate(initialRate)
+        }
         camera.faceDetectEnabled = encoder.isRoiSupported
         camera.streamAspectRatio = streamConfig.width.toFloat() / streamConfig.height.coerceAtLeast(1)
         if (startAudio) {
             startAudioIfAllowed()
         }
-        val abrEnabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
-            .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
         // Optimization #5: Use direct Camera2 -> MediaCodec zero-copy path when
         // dynamic scaling is disabled or unavailable (USB / HDR / fixed bitrate).
         val cameraSurface = if (abrEnabled && !streamConfig.requiresUsb && !streamConfig.hdr) {
@@ -1968,11 +1978,7 @@ class MainActivity : Activity() {
                         streamConfig.width >= 1280 -> 550_000
                         else -> 380_000
                     }
-                    val startBitrate = if (enabled) {
-                        lastLearnedBitrate?.coerceIn(250_000, activeStreamBitrate) ?: activeStreamBitrate
-                    } else {
-                        activeStreamBitrate
-                    }
+                    val startBitrate = startingBitrate(enabled)
                     val allowDynamicRes = enabled && dynamicScaleSurface != null &&
                         !streamConfig.requiresUsb && !streamConfig.hdr && !screenCaptureActive
                     val supportedTiers = if (allowDynamicRes) {
@@ -2035,8 +2041,11 @@ class MainActivity : Activity() {
                                 val nowMs = android.os.SystemClock.elapsedRealtime()
                                 if (encoder.canReconfigureResolution(nextRes.first, nextRes.second, controller.currentBitrate)) {
                                     if (!scaler.pauseAndDetachOutput()) {
-                                        // Detach itself failed: leave live encoder completely untouched!
+                                        // The GL command may complete after its timeout. Continuing
+                                        // here could leave audio live with video paused forever.
                                         controller.rejectResolution(nowMs)
+                                        handleMediaTransportFailure(sample.sessionGeneration)
+                                        return@execute
                                     } else {
                                         var rollbackFailed = false
                                         val switched = runCatching {

@@ -54,12 +54,17 @@ class AdaptiveBitrateController(
     private var lowResSamples = 0
     private var highResSamples = 0
     private var lastResolutionChangeMs = Long.MIN_VALUE
+    private var retryOneTier = false
+
+    private fun canRestoreTier(tier: ResolutionTier): Boolean =
+        maxBitrate >= tier.minGoodBps && currentBitrate >= minOf(maxBitrate, tier.minGoodBps * 3 / 2)
 
     /** Confirms that the encoder successfully switched to [width]x[height]. */
     fun commitResolution(width: Int, height: Int, nowMs: Long = lastSampleMs) {
         val idx = resolutionLadder.indexOfFirst { it.width == width && it.height == height }
         if (idx >= 0) {
             currentResolutionIndex = idx
+            retryOneTier = false
             lowResSamples = 0
             highResSamples = 0
             lastResolutionChangeMs = nowMs
@@ -68,6 +73,7 @@ class AdaptiveBitrateController(
 
     /** Records a failed/rejected tier switch so ABR backs off before retrying. */
     fun rejectResolution(nowMs: Long = lastSampleMs) {
+        retryOneTier = true
         lowResSamples = 0
         highResSamples = 0
         lastResolutionChangeMs = nowMs
@@ -199,7 +205,7 @@ class AdaptiveBitrateController(
         // SRT includes unacknowledged flight time in msSndBuf. After roaming,
         // a higher but stable RTT can otherwise look like congestion for minutes.
         val headroom = estimatedCapBps != Long.MAX_VALUE && estimatedCapBps >= maxBitrate
-        val shifted = sample.rttMs > maxOf(60.0, baselineRtt * 1.6) &&
+        val shifted = sample.rttMs > maxOf(60.0, baselineRtt * 1.4) &&
             sent > 0 && lostDelta == 0L && retransDelta == 0L && !sample.needsKeyframe &&
             sample.queuedBytes < currentBitrate / 80 && sample.sendBufferMs <= sample.rttMs + 15.0
         val wasStable = nowMs - healthySinceMs >= FAST_RECOVERY_WINDOW_MS
@@ -387,9 +393,7 @@ class AdaptiveBitrateController(
             if (canStepDown && currentBitrate < currentTier.minGoodBps) {
                 lowResSamples += 1
                 highResSamples = 0
-            } else if (canStepUp && healthy &&
-                currentBitrate >= (resolutionLadder[currentResolutionIndex - 1].minGoodBps * 3 / 2)
-            ) {
+            } else if (canStepUp && healthy && canRestoreTier(resolutionLadder[currentResolutionIndex - 1])) {
                 highResSamples += 1
                 lowResSamples = 0
             } else {
@@ -408,7 +412,11 @@ class AdaptiveBitrateController(
                 canStepUp && highResSamples >= RES_STEP_UP_SAMPLES && sinceResChange >= RES_CHANGE_COOLDOWN_MS -> {
                     lowResSamples = 0
                     highResSamples = 0
-                    resolutionLadder[currentResolutionIndex - 1].let { it.width to it.height }
+                    // Avoid rebuilding the codec at every intermediate size on
+                    // a recovered path. A rejected jump retries one tier next.
+                    val next = if (retryOneTier) currentResolutionIndex - 1 else
+                        (0 until currentResolutionIndex).first { canRestoreTier(resolutionLadder[it]) }
+                    resolutionLadder[next].let { it.width to it.height }
                 }
                 else -> null
             }

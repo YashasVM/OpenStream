@@ -126,12 +126,12 @@ class DynamicScaleSurface(
         outputPaused.set(true)
         val latch = CountDownLatch(1)
         var ok = false
-        handler.post {
+        val posted = handler.post {
             try {
                 if (!released.get() && eglDisplay != EGL14.EGL_NO_DISPLAY) {
                     if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
-                        EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)
-                        EGL14.eglDestroySurface(eglDisplay, encoderEglSurface)
+                        check(EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext))
+                        check(EGL14.eglDestroySurface(eglDisplay, encoderEglSurface))
                         encoderEglSurface = EGL14.EGL_NO_SURFACE
                     }
                     ok = true
@@ -142,7 +142,7 @@ class DynamicScaleSurface(
                 latch.countDown()
             }
         }
-        return latch.await(1, TimeUnit.SECONDS) && ok
+        return posted && latch.await(1, TimeUnit.SECONDS) && ok
     }
 
     /**

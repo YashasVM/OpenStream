@@ -197,4 +197,25 @@ class AdaptiveBitrateControllerTest {
         }
         assertEquals(12_000_000, control.currentBitrate)
     }
+
+    @Test fun recoveredCapacitySkipsIntermediateEncoderRebuildsAndRetriesRejectedJump() {
+        val control = AdaptiveBitrateController(12_000_000, baseWidth = 1920, baseHeight = 1080)
+        control.commitResolution(640, 360, 0)
+        for (n in 0..23) assertNull(control.evaluate(sample(n), n * 250L).targetResolution)
+        assertEquals(1920 to 1080, control.evaluate(sample(24), 6000).targetResolution)
+        assertEquals(640 to 360, control.currentResolution)
+        control.rejectResolution(6000)
+        for (n in 25..47) assertNull(control.evaluate(sample(n), n * 250L).targetResolution)
+        assertEquals(848 to 480, control.evaluate(sample(48), 12000).targetResolution)
+    }
+
+    @Test fun cappedProfileCanRestoreOnlyAnAffordableSupportedResolution() {
+        for ((rate, expected) in listOf(2_000_000 to (1920 to 1080), 1_000_000 to (1280 to 720))) {
+            val control = AdaptiveBitrateController(rate, baseWidth = 1920, baseHeight = 1080,
+                supportedResolutions = listOf(1280 to 720, 640 to 360))
+            control.commitResolution(640, 360, 0)
+            for (n in 0..23) control.evaluate(sample(n), n * 250L)
+            assertEquals(expected, control.evaluate(sample(24), 6000).targetResolution)
+        }
+    }
 }

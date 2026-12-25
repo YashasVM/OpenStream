@@ -242,3 +242,25 @@ def test_main_activity_drops_stale_failure_before_destructive_recovery():
     )
     stop_stream = posted.index("stopStream(updateStatus = false)")
     assert stale_guard < stop_stream
+
+
+def test_reconnect_restores_learned_rate_before_camera_can_produce_idr():
+    activity = MAIN_ACTIVITY.read_text(encoding="utf-8")
+    start = block_after(activity, "private fun startCameraAndEncoderLocked")
+    apply = block_after(start, "if (abrEnabled && !streamConfig.requiresUsb)")
+    assert "startingBitrate(abrEnabled)" in apply
+    assert "if (initialRate < activeStreamBitrate) encoder.setBitrate(initialRate)" in apply
+    assert start.index("encoder.start()") < start.index(apply) < start.index("camera.startStreaming(")
+    assert "lastLearnedBitrate = null" in block_after(activity, "private fun clearReservation()")
+
+
+def test_detach_timeout_cannot_silently_leave_video_paused():
+    activity = MAIN_ACTIVITY.read_text(encoding="utf-8")
+    scaler = (VIDEO_ENCODER.parent / "DynamicScaleSurface.kt").read_text(encoding="utf-8")
+    detach = block_after(scaler, "fun pauseAndDetachOutput()")
+    assert "check(EGL14.eglMakeCurrent(" in detach
+    assert "check(EGL14.eglDestroySurface(" in detach
+    assert "return posted && latch.await(" in detach
+    failed = block_after(activity, "if (!scaler.pauseAndDetachOutput())")
+    assert "handleMediaTransportFailure(sample.sessionGeneration)" in failed
+    assert "return@execute" in failed
