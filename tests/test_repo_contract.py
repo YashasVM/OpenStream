@@ -21,7 +21,7 @@ def test_android_project_declares_camera_media_codec_srt_discovery_boundaries() 
     stream_config = read("android/app/src/main/java/dev/openstream/app/stream/StreamConfig.kt")
     assert "Default1080p30" in stream_config
     assert "codecPreference = CodecPreference.ForceAvc" in stream_config
-    assert "MIN_BITRATE_MBPS = 8" in stream_config
+    assert "MIN_BITRATE_MBPS = 1" in stream_config
     assert "MAX_BITRATE_MBPS = 50" in stream_config
     assert "SHIN_PHONE/1" in discovery
     assert "DISCOVERY_PORT = 51615" in discovery
@@ -115,7 +115,7 @@ def test_obs_source_ownership_and_advanced_transport() -> None:
     assert "listener_port" in source
     assert "SRT latency (ms)" in source
     assert "kDefaultBitrateMbps = 12" in source
-    assert "kMinBitrateMbps = 8" in source
+    assert "kMinBitrateMbps = 1" in source
     assert "kMaxBitrateMbps = 50" in source
     assert '"bitrate_mbps"' in source
     assert '"Expected bitrate (Mbps)"' in source

@@ -88,7 +88,33 @@
                     android:paddingEnd="12dp"
                     android:layout_marginBottom="4dp"
                     android:background="@drawable/bg_settings_choice"
-                    android:text="Data saver · 720p30 · 8 Mbps"
+                    android:text="Data saver · 720p30 · 5 Mbps"
+                    android:textColor="@color/os_text_primary"
+                    android:buttonTint="@color/os_accent" />
+
+                <RadioButton
+                    android:id="@+id/qualityLowBandwidth"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:layout_marginBottom="4dp"
+                    android:background="@drawable/bg_settings_choice"
+                    android:text="Low bandwidth · 720p30 HEVC · 2.5 Mbps"
+                    android:textColor="@color/os_text_primary"
+                    android:buttonTint="@color/os_accent" />
+
+                <RadioButton
+                    android:id="@+id/qualityUltraLow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:layout_marginBottom="4dp"
+                    android:background="@drawable/bg_settings_choice"
+                    android:text="Weak signal · 480p24 HEVC · 1 Mbps"
                     android:textColor="@color/os_text_primary"
                     android:buttonTint="@color/os_accent" />
 

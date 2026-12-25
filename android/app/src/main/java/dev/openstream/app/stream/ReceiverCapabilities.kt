@@ -19,8 +19,15 @@ object ReceiverCapabilities {
             limit("maxWidth", config.width) && limit("maxHeight", config.height) && limit("maxFps", config.fps)
     }
 
-    fun session(config: StreamConfig): JSONObject = JSONObject()
-        .put("codec", config.codecPreference.advertisedMimeType())
-        .put("width", config.width).put("height", config.height).put("fps", config.fps)
-        .put("dynamicRange", config.dynamicRange)
+    fun supportsCodec(json: JSONObject?, codecMime: String): Boolean {
+        if (json == null || json.opt("version") != 1) return codecMime == "video/avc"
+        val array = json.optJSONArray("codecs") ?: return codecMime == "video/avc"
+        return (0 until array.length()).any { array.opt(it) == codecMime }
+    }
+
+    fun session(config: StreamConfig, resolvedCodecMime: String = config.codecPreference.advertisedMimeType()): JSONObject =
+        JSONObject()
+            .put("codec", resolvedCodecMime)
+            .put("width", config.width).put("height", config.height).put("fps", config.fps)
+            .put("dynamicRange", config.dynamicRange)
 }

@@ -26,10 +26,14 @@ object HighQualityCapabilities {
                     codec.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) } &&
                     runCatching {
                         val caps = codec.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                        val encCaps = caps.encoderCapabilities
+                        val vidCaps = caps.videoCapabilities
                         caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) &&
-                            caps.encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) &&
-                            caps.videoCapabilities.areSizeAndRateSupported(3840, 2160, fps.toDouble()) &&
-                            caps.videoCapabilities.bitrateRange.contains(bitrate)
+                            encCaps != null &&
+                            encCaps.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) &&
+                            vidCaps != null &&
+                            vidCaps.areSizeAndRateSupported(3840, 2160, fps.toDouble()) &&
+                            vidCaps.bitrateRange.contains(bitrate)
                     }.getOrDefault(false)
             }
             if (hardware) Support(true, "4K SDR camera and hardware encoder available")
@@ -60,11 +64,15 @@ object HighQualityCapabilities {
                         codec.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) } &&
                         runCatching {
                             val caps = codec.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                            val encCaps = caps.encoderCapabilities
+                            val vidCaps = caps.videoCapabilities
                             dev.openstream.app.encoder.supportsMain10(caps.profileLevels.map { it.profile }) &&
                                 caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) &&
-                                caps.encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) &&
-                                caps.videoCapabilities.areSizeAndRateSupported(width, height, fps.toDouble()) &&
-                                caps.videoCapabilities.bitrateRange.contains(bitrate)
+                                encCaps != null &&
+                                encCaps.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) &&
+                                vidCaps != null &&
+                                vidCaps.areSizeAndRateSupported(width, height, fps.toDouble()) &&
+                                vidCaps.bitrateRange.contains(bitrate)
                         }.getOrDefault(false)
                 }
                 if (hardware) Support(true, "Ten-bit HLG camera and HEVC Main10 hardware encoder available")
