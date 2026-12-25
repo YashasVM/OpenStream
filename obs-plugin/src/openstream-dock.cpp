@@ -1,32 +1,41 @@
 #include "openstream-control-api.hpp"
 
 #include <obs-frontend-api.h>
+#include <util/bmem.h>
 
 #include <QAbstractButton>
 #include <QButtonGroup>
 #include <QByteArray>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDir>
 #include <QDoubleSpinBox>
+#include <QFileDialog>
 #include <QFont>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMetaObject>
+#include <QPixmap>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
+#include <QSettings>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSlider>
 #include <QSpinBox>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QStringList>
+#include <QTabWidget>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -34,6 +43,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
 #include <vector>
 
 namespace {
@@ -116,7 +126,13 @@ class OpenStreamDock final : public QWidget {
 
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
-    auto *scroll = new QScrollArea(this);
+    tabs_ = new QTabWidget(this);
+    tabs_->setObjectName("openstreamDockTabs");
+    tabs_->setDocumentMode(true);
+    outer->addWidget(tabs_);
+
+    // Tab 1: Camera Control
+    auto *scroll = new QScrollArea(tabs_);
     scroll->setObjectName("openstreamControlsScroll");
     scroll->setWidgetResizable(true);
     scroll->setMinimumSize(0, 0);
@@ -128,7 +144,7 @@ class OpenStreamDock final : public QWidget {
     layout->setContentsMargins(10, 12, 10, 12);
     layout->setSpacing(14);
     scroll->setWidget(content);
-    outer->addWidget(scroll);
+    tabs_->addTab(scroll, "Camera");
 
     buildHeader(content, layout);
     buildSourcePicker(content, layout);
@@ -165,6 +181,37 @@ class OpenStreamDock final : public QWidget {
 
     layout->addStretch();
 
+    // Tab 2: Recording (Live Preview + Source Selector + Zero-CPU ISO Recording)
+    auto *rec_scroll = new QScrollArea(tabs_);
+    rec_scroll->setObjectName("openstreamRecordingScroll");
+    rec_scroll->setWidgetResizable(true);
+    rec_scroll->setMinimumSize(0, 0);
+    rec_scroll->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    rec_scroll->setFrameShape(QFrame::NoFrame);
+    auto *rec_content = new QWidget(rec_scroll);
+    auto *rec_layout = new QVBoxLayout(rec_content);
+    rec_layout->setSizeConstraint(QLayout::SetMinAndMaxSize);
+    rec_layout->setContentsMargins(10, 12, 10, 12);
+    rec_layout->setSpacing(12);
+    rec_scroll->setWidget(rec_content);
+    buildIsoRecordingPanel(rec_content, rec_layout);
+    rec_layout->addStretch();
+    tabs_->addTab(rec_scroll, "Recording");
+
+    preview_timer_ = new QTimer(this);
+    preview_timer_->setInterval(200);  // ~5 FPS lightweight preview only while Recording tab is open
+    connect(preview_timer_, &QTimer::timeout, this, [this] { refreshIsoPreview(); });
+    connect(tabs_, &QTabWidget::currentChanged, this, [this](int index) {
+      if (index == 1) {
+        preview_timer_->start();
+        refreshIsoPreview();
+      } else {
+        preview_timer_->stop();
+      }
+    });
+
+    obs_frontend_add_event_callback(&OpenStreamDock::onObsFrontendEvent, this);
+
     feedback_timer_ = new QTimer(this);
     feedback_timer_->setSingleShot(true);
     feedback_timer_->setInterval(kFeedbackHoldMs);
@@ -177,7 +224,11 @@ class OpenStreamDock final : public QWidget {
     refreshSources();
   }
 
-  ~OpenStreamDock() override { releaseSources(); }
+  ~OpenStreamDock() override {
+    obs_frontend_remove_event_callback(&OpenStreamDock::onObsFrontendEvent, this);
+    openstream_stop_all_iso_recordings();
+    releaseSources();
+  }
 
  private:
   // ---------------------------------------------------------------- layout
@@ -539,6 +590,611 @@ class OpenStreamDock final : public QWidget {
     }
     pro_body_ = controls_group->body();
     return controls_group;
+  }
+
+  void buildIsoRecordingPanel(QWidget *parent, QVBoxLayout *layout) {
+    iso_panel_ = new QFrame(parent);
+    iso_panel_->setObjectName("openstreamIsoPanel");
+    iso_panel_->setFrameShape(QFrame::NoFrame);
+    auto *panel_layout = new QVBoxLayout(iso_panel_);
+    panel_layout->setContentsMargins(0, 0, 0, 0);
+    panel_layout->setSpacing(10);
+
+    // Live Preview box for the selected camera source (even off-scene cameras)
+    auto *preview_frame = new QFrame(iso_panel_);
+    preview_frame->setObjectName("openstreamIsoPreviewFrame");
+    preview_frame->setFrameShape(QFrame::StyledPanel);
+    auto *preview_box = new QVBoxLayout(preview_frame);
+    preview_box->setContentsMargins(6, 6, 6, 6);
+    preview_box->setSpacing(4);
+
+    iso_preview_label_ = new QLabel("Select a camera below to preview", preview_frame);
+    iso_preview_label_->setObjectName("openstreamIsoPreview");
+    iso_preview_label_->setAlignment(Qt::AlignCenter);
+    iso_preview_label_->setMinimumHeight(140);
+    iso_preview_label_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    iso_preview_label_->setStyleSheet(
+        QStringLiteral("QLabel { background-color: #111318; color: #8b949e; border-radius: 4px; }"));
+    preview_box->addWidget(iso_preview_label_);
+
+    iso_preview_caption_ = new QLabel("No camera selected", preview_frame);
+    iso_preview_caption_->setObjectName("openstreamIsoPreviewCaption");
+    iso_preview_caption_->setTextFormat(Qt::PlainText);
+    makeSecondary(iso_preview_caption_);
+    preview_box->addWidget(iso_preview_caption_);
+    panel_layout->addWidget(preview_frame);
+
+    // Checkable source selector (choose which sources to record + click to preview)
+    auto *sources_header = new QHBoxLayout();
+    auto *sources_title = new QLabel("Sources to record", iso_panel_);
+    makeBold(sources_title);
+    sources_header->addWidget(sources_title, 1);
+    auto *select_all_btn = new QToolButton(iso_panel_);
+    select_all_btn->setText("All");
+    select_all_btn->setToolTip("Select all OpenStream cameras for recording");
+    auto *select_none_btn = new QToolButton(iso_panel_);
+    select_none_btn->setText("None");
+    select_none_btn->setToolTip("Unselect all OpenStream cameras");
+    sources_header->addWidget(select_all_btn);
+    sources_header->addWidget(select_none_btn);
+    panel_layout->addLayout(sources_header);
+
+    iso_sources_box_ = new QWidget(iso_panel_);
+    iso_sources_box_->setObjectName("openstreamIsoSourceList");
+    iso_sources_layout_ = new QVBoxLayout(iso_sources_box_);
+    iso_sources_layout_->setContentsMargins(0, 0, 0, 0);
+    iso_sources_layout_->setSpacing(4);
+    panel_layout->addWidget(iso_sources_box_);
+
+    iso_empty_label_ = new QLabel(
+        "Add an OpenStream Camera source in OBS (in any scene) to preview and record it here.",
+        iso_panel_);
+    iso_empty_label_->setWordWrap(true);
+    makeSecondary(iso_empty_label_);
+    panel_layout->addWidget(iso_empty_label_);
+
+    iso_status_label_ = new QLabel("Zero-CPU stream-copy (records off-scene cams too)", iso_panel_);
+    iso_status_label_->setObjectName("openstreamIsoStatus");
+    iso_status_label_->setTextFormat(Qt::PlainText);
+    makeSecondary(iso_status_label_);
+    panel_layout->addWidget(iso_status_label_);
+
+    auto *btn_row = new QHBoxLayout();
+    btn_row->setSpacing(6);
+    iso_record_all_btn_ = new QPushButton(QStringLiteral("\u25cf Record Selected"), iso_panel_);
+    iso_record_all_btn_->setObjectName("openstreamIsoRecordAll");
+    iso_record_all_btn_->setMinimumHeight(34);
+    makeBold(iso_record_all_btn_);
+    iso_record_all_btn_->setToolTip(
+        "Record all checked OpenStream cameras to separate compact files without re-encoding, "
+        "even cameras not in the active OBS scene");
+    iso_record_one_btn_ = new QPushButton("Record Previewed", iso_panel_);
+    iso_record_one_btn_->setObjectName("openstreamIsoRecordOne");
+    iso_record_one_btn_->setMinimumHeight(34);
+    iso_record_one_btn_->setToolTip("Start or stop ISO recording for only the previewed camera");
+    btn_row->addWidget(iso_record_all_btn_, 1);
+    btn_row->addWidget(iso_record_one_btn_, 1);
+    panel_layout->addLayout(btn_row);
+
+    iso_sync_obs_ = new QCheckBox("Sync with OBS Start/Stop Recording", iso_panel_);
+    iso_sync_obs_->setObjectName("openstreamIsoSyncObs");
+    iso_sync_obs_->setToolTip(
+        "Automatically start and stop ISO recording for all checked OpenStream cameras "
+        "whenever you start or stop recording in OBS");
+    panel_layout->addWidget(iso_sync_obs_);
+
+    auto *iso_settings_section = new Section("ISO settings", iso_panel_);
+    auto *form = new QFormLayout(iso_settings_section->body());
+    form->setContentsMargins(4, 0, 0, 0);
+    form->setVerticalSpacing(6);
+    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    auto *dir_row = new QHBoxLayout();
+    dir_row->setSpacing(4);
+    iso_dir_edit_ = new QLineEdit(iso_settings_section);
+    iso_dir_edit_->setObjectName("openstreamIsoOutputDir");
+    iso_dir_edit_->setPlaceholderText("Folder for per-camera ISO files");
+    auto *browse_btn = new QPushButton("Browse", iso_settings_section);
+    browse_btn->setToolTip("Choose where to save per-camera ISO recordings");
+    dir_row->addWidget(iso_dir_edit_, 1);
+    dir_row->addWidget(browse_btn);
+    form->addRow("Save folder", dir_row);
+
+    iso_container_combo_ = new QComboBox(iso_settings_section);
+    iso_container_combo_->setObjectName("openstreamIsoContainer");
+    iso_container_combo_->addItem("MKV (Crash-safe, compact)", "mkv");
+    iso_container_combo_->addItem("MP4 (Fragmented)", "mp4");
+    form->addRow("Format", iso_container_combo_);
+
+    iso_storage_cap_combo_ = new QComboBox(iso_settings_section);
+    iso_storage_cap_combo_->setObjectName("openstreamIsoStorageCap");
+    iso_storage_cap_combo_->setToolTip(
+        "Automatically deletes the oldest OpenStream ISO files when this folder exceeds the cap");
+    iso_storage_cap_combo_->addItem("Unlimited", 0);
+    iso_storage_cap_combo_->addItem("5 GB max", 5);
+    iso_storage_cap_combo_->addItem("10 GB max", 10);
+    iso_storage_cap_combo_->addItem("25 GB max", 25);
+    iso_storage_cap_combo_->addItem("50 GB max", 50);
+    iso_storage_cap_combo_->addItem("100 GB max", 100);
+    form->addRow("Storage cap", iso_storage_cap_combo_);
+
+    iso_segment_combo_ = new QComboBox(iso_settings_section);
+    iso_segment_combo_->setObjectName("openstreamIsoSegment");
+    iso_segment_combo_->setToolTip("Split long ISO recordings into compact chunks");
+    iso_segment_combo_->addItem("Single file", 0);
+    iso_segment_combo_->addItem("Every 15 min", 15);
+    iso_segment_combo_->addItem("Every 30 min", 30);
+    iso_segment_combo_->addItem("Every 60 min", 60);
+    form->addRow("Split", iso_segment_combo_);
+
+    iso_skip_hidden_decode_ = new QCheckBox("Save CPU on off-scene cams", iso_settings_section);
+    iso_skip_hidden_decode_->setObjectName("openstreamIsoSkipHiddenDecode");
+    iso_skip_hidden_decode_->setToolTip(
+        "Skip video decoding for cameras not currently visible in OBS while still "
+        "recording their full stream to disk");
+    form->addRow(iso_skip_hidden_decode_);
+
+    iso_include_audio_ = new QCheckBox("Include camera audio", iso_settings_section);
+    iso_include_audio_->setObjectName("openstreamIsoIncludeAudio");
+    form->addRow(iso_include_audio_);
+
+    panel_layout->addWidget(iso_settings_section);
+    layout->addWidget(iso_panel_);
+
+    loadIsoSettings();
+
+    connect(select_all_btn, &QToolButton::clicked, this, [this] {
+      iso_unchecked_uuids_.clear();
+      iso_source_list_key_.clear();
+      refreshIsoStatus();
+    });
+    connect(select_none_btn, &QToolButton::clicked, this, [this] {
+      for (obs_source_t *source : sources_) {
+        const char *uuid = obs_source_get_uuid(source);
+        if (uuid && uuid[0]) iso_unchecked_uuids_.insert(QString::fromUtf8(uuid));
+      }
+      iso_source_list_key_.clear();
+      refreshIsoStatus();
+    });
+
+    connect(browse_btn, &QPushButton::clicked, this, [this] {
+      const QString start_dir = iso_dir_edit_->text().trimmed().isEmpty()
+                                    ? defaultIsoOutputDir()
+                                    : iso_dir_edit_->text().trimmed();
+      const QString chosen = QFileDialog::getExistingDirectory(
+          this, "Choose OpenStream ISO Recording Folder", start_dir);
+      if (!chosen.isEmpty()) {
+        iso_dir_edit_->setText(QDir::toNativeSeparators(chosen));
+        saveIsoSettings();
+      }
+    });
+    connect(iso_dir_edit_, &QLineEdit::editingFinished, this, [this] { saveIsoSettings(); });
+    connect(iso_sync_obs_, &QCheckBox::toggled, this, [this] { saveIsoSettings(); });
+    connect(iso_container_combo_, &QComboBox::currentIndexChanged, this,
+            [this] { saveIsoSettings(); });
+    connect(iso_storage_cap_combo_, &QComboBox::currentIndexChanged, this,
+            [this] { saveIsoSettings(); });
+    connect(iso_segment_combo_, &QComboBox::currentIndexChanged, this,
+            [this] { saveIsoSettings(); });
+    connect(iso_skip_hidden_decode_, &QCheckBox::toggled, this, [this] { saveIsoSettings(); });
+    connect(iso_include_audio_, &QCheckBox::toggled, this, [this] { saveIsoSettings(); });
+
+    connect(iso_record_all_btn_, &QPushButton::clicked, this, [this] {
+      if (anySourceIsoRecording()) {
+        stopAllIsoRecordings(false);
+      } else {
+        startSelectedIsoRecordings(false);
+      }
+    });
+    connect(iso_record_one_btn_, &QPushButton::clicked, this, [this] {
+      obs_source_t *source = previewedIsoSource();
+      if (!source) {
+        showNoSource();
+        return;
+      }
+      const auto st = openstream_iso_recording_status(source);
+      if (st.recording) {
+        openstream_stop_iso_recording(source);
+        flash("Stopped ISO recording for this camera.");
+      } else {
+        const auto cfg = currentIsoConfig();
+        if (openstream_start_iso_recording(source, cfg)) {
+          flash("ISO recording started (zero-CPU remux).");
+        } else {
+          flash("Could not start ISO recording. Check the output folder.");
+        }
+      }
+      refreshIsoStatus();
+    });
+  }
+
+  static void onObsFrontendEvent(enum obs_frontend_event event, void *data) {
+    auto *self = static_cast<OpenStreamDock *>(data);
+    if (!self) return;
+    if (event == OBS_FRONTEND_EVENT_RECORDING_STARTED) {
+      QMetaObject::invokeMethod(
+          self,
+          [self] {
+            if (self->iso_sync_obs_ && self->iso_sync_obs_->isChecked()) {
+              self->startSelectedIsoRecordings(true);
+            }
+          },
+          Qt::QueuedConnection);
+    } else if (event == OBS_FRONTEND_EVENT_RECORDING_STOPPED) {
+      QMetaObject::invokeMethod(
+          self,
+          [self] {
+            if (self->iso_sync_obs_ && self->iso_sync_obs_->isChecked()) {
+              self->stopAllIsoRecordings(true);
+            }
+          },
+          Qt::QueuedConnection);
+    } else if (event == OBS_FRONTEND_EVENT_EXIT) {
+      openstream_stop_all_iso_recordings();
+    }
+  }
+
+  obs_source_t *previewedIsoSource() const {
+    if (sources_.empty()) return nullptr;
+    if (!iso_preview_uuid_.isEmpty()) {
+      for (obs_source_t *source : sources_) {
+        const char *uuid = obs_source_get_uuid(source);
+        if (uuid && QString::fromUtf8(uuid) == iso_preview_uuid_) {
+          return source;
+        }
+      }
+    }
+    return currentSource() ? currentSource() : sources_.front();
+  }
+
+  bool isSourceSelectedForIso(obs_source_t *source) const {
+    if (!source) return false;
+    const char *uuid = obs_source_get_uuid(source);
+    const QString key = uuid ? QString::fromUtf8(uuid) : QString();
+    return key.isEmpty() || iso_unchecked_uuids_.count(key) == 0;
+  }
+
+  void startSelectedIsoRecordings(bool from_obs_sync) {
+    if (sources_.empty()) {
+      if (!from_obs_sync) showNoSource();
+      return;
+    }
+    saveIsoSettings();
+    const auto cfg = currentIsoConfig();
+    int selected_count = 0;
+    for (obs_source_t *source : sources_) {
+      if (isSourceSelectedForIso(source)) ++selected_count;
+    }
+    int started = 0;
+    if (selected_count == static_cast<int>(sources_.size())) {
+      started = openstream_start_all_iso_recordings(cfg);
+    } else {
+      for (obs_source_t *source : sources_) {
+        if (!isSourceSelectedForIso(source)) continue;
+        if (openstream_start_iso_recording(source, cfg)) ++started;
+      }
+    }
+    if (started > 0) {
+      flash(QStringLiteral("ISO recording armed on %1 camera(s) (0% CPU remux).").arg(started));
+    } else if (!from_obs_sync) {
+      flash(selected_count == 0 ? "Select at least one camera source to record."
+                                : "Could not start ISO recording. Check the output folder.");
+    }
+    refreshIsoStatus();
+  }
+
+  void refreshIsoPreview() {
+    if (!iso_preview_label_ || !tabs_ || tabs_->currentIndex() != 1) return;
+    obs_source_t *source = previewedIsoSource();
+    if (!source) {
+      iso_preview_label_->setPixmap(QPixmap());
+      iso_preview_label_->setText("Add an OpenStream camera source to preview");
+      iso_preview_caption_->setText("No camera selected");
+      return;
+    }
+    const QString name = QString::fromUtf8(obs_source_get_name(source));
+    const auto conn = openstream_camera_connection_status(source);
+    const auto iso_st = openstream_iso_recording_status(source);
+
+    QString caption = name;
+    if (iso_st.recording) {
+      caption += QStringLiteral(" \u00b7 REC (%1)").arg(formatCompactBytes(iso_st.bytes_written));
+    } else if (conn.receiving) {
+      caption += QStringLiteral(" \u00b7 Live");
+    } else {
+      caption += QStringLiteral(" \u00b7 Offline");
+    }
+    iso_preview_caption_->setText(caption);
+
+    if (!conn.receiving) {
+      iso_preview_label_->setPixmap(QPixmap());
+      iso_preview_label_->setText(name + "\n(Not connected)");
+      iso_preview_generation_ = 0;
+      return;
+    }
+
+    int w = 0;
+    int h = 0;
+    const uint64_t prev_gen = iso_preview_generation_;
+    if (openstream_camera_preview_frame(source, &w, &h, &iso_preview_rgba_,
+                                        &iso_preview_generation_) &&
+        w > 0 && h > 0 &&
+        iso_preview_rgba_.size() >= static_cast<size_t>(w) * static_cast<size_t>(h) * 4) {
+      if (iso_preview_generation_ != prev_gen || iso_preview_label_->pixmap().isNull()) {
+        QImage img(iso_preview_rgba_.data(), w, h, w * 4, QImage::Format_RGBA8888);
+        const QSize target = iso_preview_label_->size().boundedTo(QSize(320, 180));
+        QPixmap pix = QPixmap::fromImage(img).scaled(
+            target.width() > 16 ? target : QSize(240, 135),
+            Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        iso_preview_label_->setText(QString());
+        iso_preview_label_->setPixmap(pix);
+      }
+    } else {
+      iso_preview_label_->setPixmap(QPixmap());
+      iso_preview_label_->setText("Waiting for video frame...");
+    }
+  }
+
+  QString defaultIsoOutputDir() const {
+    if (char *obs_rec_path = obs_frontend_get_current_record_output_path()) {
+      const QString base = QString::fromUtf8(obs_rec_path).trimmed();
+      bfree(obs_rec_path);
+      if (!base.isEmpty()) {
+        return QDir::toNativeSeparators(QDir(base).filePath("OpenStream-ISO"));
+      }
+    }
+    const QString movies =
+        QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+    const QString fallback = movies.isEmpty() ? QDir::homePath() : movies;
+    return QDir::toNativeSeparators(QDir(fallback).filePath("OpenStream-ISO"));
+  }
+
+  void loadIsoSettings() {
+    QSettings settings("OpenStream", "OpenStreamOBS");
+    const QString saved_dir = settings.value("iso/outputDir").toString().trimmed();
+    iso_dir_edit_->setText(saved_dir.isEmpty() ? defaultIsoOutputDir() : saved_dir);
+    iso_sync_obs_->setChecked(settings.value("iso/syncWithObs", false).toBool());
+    iso_skip_hidden_decode_->setChecked(settings.value("iso/skipHiddenDecode", true).toBool());
+    iso_include_audio_->setChecked(settings.value("iso/includeAudio", true).toBool());
+
+    const QString container = settings.value("iso/container", "mkv").toString();
+    const int container_idx = iso_container_combo_->findData(container);
+    if (container_idx >= 0) iso_container_combo_->setCurrentIndex(container_idx);
+
+    const int storage_gb = settings.value("iso/maxStorageGb", 0).toInt();
+    const int storage_idx = iso_storage_cap_combo_->findData(storage_gb);
+    if (storage_idx >= 0) iso_storage_cap_combo_->setCurrentIndex(storage_idx);
+
+    const int segment_min = settings.value("iso/segmentMinutes", 0).toInt();
+    const int segment_idx = iso_segment_combo_->findData(segment_min);
+    if (segment_idx >= 0) iso_segment_combo_->setCurrentIndex(segment_idx);
+  }
+
+  void saveIsoSettings() const {
+    if (!iso_dir_edit_) return;
+    QSettings settings("OpenStream", "OpenStreamOBS");
+    settings.setValue("iso/outputDir", iso_dir_edit_->text().trimmed());
+    settings.setValue("iso/syncWithObs", iso_sync_obs_->isChecked());
+    settings.setValue("iso/skipHiddenDecode", iso_skip_hidden_decode_->isChecked());
+    settings.setValue("iso/includeAudio", iso_include_audio_->isChecked());
+    settings.setValue("iso/container", iso_container_combo_->currentData().toString());
+    settings.setValue("iso/maxStorageGb", iso_storage_cap_combo_->currentData().toInt());
+    settings.setValue("iso/segmentMinutes", iso_segment_combo_->currentData().toInt());
+  }
+
+  OpenStreamIsoRecordConfig currentIsoConfig() const {
+    OpenStreamIsoRecordConfig cfg;
+    QString dir = iso_dir_edit_ ? iso_dir_edit_->text().trimmed() : QString();
+    if (dir.isEmpty()) dir = defaultIsoOutputDir();
+    cfg.output_dir = dir.toUtf8().constData();
+    cfg.container =
+        iso_container_combo_ ? iso_container_combo_->currentData().toString().toStdString() : "mkv";
+    cfg.max_storage_gb =
+        iso_storage_cap_combo_ ? iso_storage_cap_combo_->currentData().toInt() : 0;
+    cfg.segment_minutes =
+        iso_segment_combo_ ? iso_segment_combo_->currentData().toInt() : 0;
+    cfg.include_audio = iso_include_audio_ ? iso_include_audio_->isChecked() : true;
+    cfg.skip_hidden_decode =
+        iso_skip_hidden_decode_ ? iso_skip_hidden_decode_->isChecked() : true;
+    return cfg;
+  }
+
+  bool anySourceIsoRecording() const {
+    for (obs_source_t *source : sources_) {
+      if (openstream_iso_recording_status(source).recording) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void stopAllIsoRecordings(bool from_obs_sync) {
+    const int stopped = openstream_stop_all_iso_recordings();
+    if (stopped > 0 && !from_obs_sync) {
+      flash(QStringLiteral("Saved ISO recordings for %1 camera(s).").arg(stopped));
+    }
+    refreshIsoStatus();
+  }
+
+  static QString formatCompactBytes(uint64_t bytes) {
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+      return QString::number(static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0), 'f', 2) +
+             " GB";
+    }
+    return QString::number(static_cast<double>(bytes) / (1024.0 * 1024.0), 'f', 1) + " MB";
+  }
+
+  static QString formatDurationMs(uint64_t ms) {
+    const uint64_t total_sec = ms / 1000ULL;
+    const uint64_t hours = total_sec / 3600ULL;
+    const uint64_t mins = (total_sec % 3600ULL) / 60ULL;
+    const uint64_t secs = total_sec % 60ULL;
+    if (hours > 0) {
+      return QStringLiteral("%1:%2:%3")
+          .arg(hours, 2, 10, QChar('0'))
+          .arg(mins, 2, 10, QChar('0'))
+          .arg(secs, 2, 10, QChar('0'));
+    }
+    return QStringLiteral("%1:%2")
+        .arg(mins, 2, 10, QChar('0'))
+        .arg(secs, 2, 10, QChar('0'));
+  }
+
+  void refreshIsoStatus() {
+    if (!iso_panel_) return;
+    iso_empty_label_->setVisible(sources_.empty());
+    iso_sources_box_->setVisible(!sources_.empty());
+
+    // Keep preview target valid.
+    obs_source_t *preview_src = previewedIsoSource();
+    if (preview_src) {
+      const char *puuid = obs_source_get_uuid(preview_src);
+      if (puuid && puuid[0]) iso_preview_uuid_ = QString::fromUtf8(puuid);
+    } else {
+      iso_preview_uuid_.clear();
+    }
+
+    // Rebuild checkable source rows only when source list, selection, or states change.
+    QStringList row_keys;
+    int selected_count = 0;
+    int recording_count = 0;
+    int waiting_count = 0;
+    uint64_t total_bytes = 0;
+    uint64_t max_duration_ms = 0;
+    QString first_error;
+    for (obs_source_t *source : sources_) {
+      const char *raw_uuid = obs_source_get_uuid(source);
+      const char *raw_name = obs_source_get_name(source);
+      const QString uuid = raw_uuid ? QString::fromUtf8(raw_uuid) : QString();
+      const QString name =
+          raw_name && raw_name[0] ? QString::fromUtf8(raw_name) : QStringLiteral("OpenStream Camera");
+      const bool checked = isSourceSelectedForIso(source);
+      if (checked) ++selected_count;
+      const auto conn = openstream_camera_connection_status(source);
+      const auto st = openstream_iso_recording_status(source);
+      if (st.recording) {
+        ++recording_count;
+        if (st.waiting_for_keyframe) ++waiting_count;
+        total_bytes += st.bytes_written;
+        if (st.duration_ms > max_duration_ms) max_duration_ms = st.duration_ms;
+      }
+      if (first_error.isEmpty() && !st.last_error.empty()) {
+        first_error = QString::fromStdString(st.last_error);
+      }
+      const QString badge = st.recording
+                                ? QStringLiteral("REC \u00b7 %1").arg(formatCompactBytes(st.bytes_written))
+                                : conn.receiving ? QStringLiteral("Live")
+                                                 : QStringLiteral("Offline");
+      row_keys << (uuid + "|" + name + "|" + (checked ? "1" : "0") + "|" +
+                   (uuid == iso_preview_uuid_ ? "P" : "-") + "|" + badge);
+    }
+
+    const QString joined_key = row_keys.join('\n');
+    if (joined_key != iso_source_list_key_) {
+      iso_source_list_key_ = joined_key;
+      while (QLayoutItem *item = iso_sources_layout_->takeAt(0)) {
+        if (QWidget *w = item->widget()) {
+          w->hide();
+          w->deleteLater();
+        }
+        delete item;
+      }
+      for (obs_source_t *source : sources_) {
+        const char *raw_uuid = obs_source_get_uuid(source);
+        const char *raw_name = obs_source_get_name(source);
+        const QString uuid = raw_uuid ? QString::fromUtf8(raw_uuid) : QString();
+        const QString name = raw_name && raw_name[0] ? QString::fromUtf8(raw_name)
+                                                     : QStringLiteral("OpenStream Camera");
+        const bool checked = isSourceSelectedForIso(source);
+        const bool is_previewed = (uuid == iso_preview_uuid_);
+        const auto conn = openstream_camera_connection_status(source);
+        const auto st = openstream_iso_recording_status(source);
+
+        auto *row = new QFrame(iso_sources_box_);
+        row->setFrameShape(QFrame::StyledPanel);
+        auto *hbox = new QHBoxLayout(row);
+        hbox->setContentsMargins(6, 4, 6, 4);
+        hbox->setSpacing(6);
+
+        auto *cb = new QCheckBox(row);
+        cb->setChecked(checked);
+        cb->setToolTip("Include " + name + " when clicking Record Selected");
+        connect(cb, &QCheckBox::toggled, this, [this, uuid](bool on) {
+          if (on) {
+            iso_unchecked_uuids_.erase(uuid);
+          } else {
+            iso_unchecked_uuids_.insert(uuid);
+          }
+          iso_source_list_key_.clear();
+          refreshIsoStatus();
+        });
+        hbox->addWidget(cb);
+
+        auto *preview_btn = new QToolButton(row);
+        preview_btn->setText(name);
+        preview_btn->setCheckable(true);
+        preview_btn->setChecked(is_previewed);
+        preview_btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        preview_btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        preview_btn->setToolTip("Preview " + name);
+        connect(preview_btn, &QToolButton::clicked, this, [this, uuid] {
+          iso_preview_uuid_ = uuid;
+          iso_preview_generation_ = 0;
+          iso_source_list_key_.clear();
+          refreshIsoStatus();
+          refreshIsoPreview();
+        });
+        hbox->addWidget(preview_btn, 1);
+
+        const QString badge_text =
+            st.recording ? QStringLiteral("REC \u00b7 %1").arg(formatCompactBytes(st.bytes_written))
+                         : conn.receiving ? QStringLiteral("Live")
+                                          : QStringLiteral("Offline");
+        auto *badge = new QLabel(badge_text, row);
+        makeSecondary(badge);
+        hbox->addWidget(badge);
+
+        iso_sources_layout_->addWidget(row);
+      }
+    }
+
+    const bool any_rec = recording_count > 0;
+    iso_record_all_btn_->setEnabled(!sources_.empty() && (any_rec || selected_count > 0));
+    iso_record_all_btn_->setText(
+        any_rec ? QStringLiteral("\u25a0 Stop All ISO")
+                : QStringLiteral("\u25cf Record Selected (%1)").arg(selected_count));
+    iso_record_all_btn_->setStyleSheet(
+        any_rec ? QStringLiteral(
+                      "QPushButton { background-color: #d73a49; color: #ffffff; font-weight: bold; }")
+                : QString());
+
+    const bool preview_rec =
+        preview_src && openstream_iso_recording_status(preview_src).recording;
+    iso_record_one_btn_->setEnabled(preview_src != nullptr);
+    iso_record_one_btn_->setText(preview_rec ? "Stop Previewed" : "Record Previewed");
+
+    if (any_rec) {
+      QString text = QStringLiteral("REC \u00b7 %1/%2 cam(s) \u00b7 %3 \u00b7 %4")
+                         .arg(recording_count)
+                         .arg(sources_.size())
+                         .arg(formatDurationMs(max_duration_ms))
+                         .arg(formatCompactBytes(total_bytes));
+      if (waiting_count > 0 && total_bytes == 0) {
+        text += QStringLiteral(" \u00b7 waiting for keyframe");
+      }
+      iso_status_label_->setText(text);
+    } else if (!first_error.isEmpty()) {
+      iso_status_label_->setText("ISO error: " + first_error);
+    } else {
+      iso_status_label_->setText(
+          QStringLiteral("Ready (%1/%2 selected) \u00b7 Zero-CPU stream-copy")
+              .arg(selected_count)
+              .arg(sources_.size()));
+    }
+    if (tabs_ && tabs_->currentIndex() == 1) {
+      refreshIsoPreview();
+    }
   }
 
   void buildSettings(QWidget *parent, QVBoxLayout *layout) {
@@ -1114,6 +1770,7 @@ class OpenStreamDock final : public QWidget {
     }
     updateSelectedSource(false);
     refreshExternalAudioSources();
+    refreshIsoStatus();
   }
 
   void refreshExternalAudioSources() {
@@ -1260,6 +1917,31 @@ class OpenStreamDock final : public QWidget {
   QDoubleSpinBox *shutter_ = nullptr;
   QSpinBox *iso_ = nullptr;
   QPushButton *manual_exposure_apply_ = nullptr;
+
+  // Tabs & Multi-Cam ISO Recording
+  QTabWidget *tabs_ = nullptr;
+  QTimer *preview_timer_ = nullptr;
+  QFrame *iso_panel_ = nullptr;
+  QLabel *iso_preview_label_ = nullptr;
+  QLabel *iso_preview_caption_ = nullptr;
+  QWidget *iso_sources_box_ = nullptr;
+  QVBoxLayout *iso_sources_layout_ = nullptr;
+  QLabel *iso_empty_label_ = nullptr;
+  QLabel *iso_status_label_ = nullptr;
+  QPushButton *iso_record_all_btn_ = nullptr;
+  QPushButton *iso_record_one_btn_ = nullptr;
+  QCheckBox *iso_sync_obs_ = nullptr;
+  QLineEdit *iso_dir_edit_ = nullptr;
+  QComboBox *iso_container_combo_ = nullptr;
+  QComboBox *iso_storage_cap_combo_ = nullptr;
+  QComboBox *iso_segment_combo_ = nullptr;
+  QCheckBox *iso_skip_hidden_decode_ = nullptr;
+  QCheckBox *iso_include_audio_ = nullptr;
+  QString iso_preview_uuid_;
+  QString iso_source_list_key_;
+  std::set<QString> iso_unchecked_uuids_;
+  std::vector<uint8_t> iso_preview_rgba_;
+  uint64_t iso_preview_generation_ = 0;
 
   // Settings
   QWidget *settings_ = nullptr;

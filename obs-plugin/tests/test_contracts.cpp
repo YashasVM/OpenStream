@@ -1,4 +1,5 @@
 #include "../src/async-control-client.hpp"
+#include "../src/iso-recorder-utils.hpp"
 #include "../src/media-clock.hpp"
 #include "contract_helpers.hpp"
 
@@ -202,5 +203,70 @@ int main() {
     check(discontinuity);
     check(after_gap.value() == obs_origin + 5'000'000'000ULL);
     check(clock.gap_count() == 1);
+  }
+
+  {
+    // ISO filename sanitization: strips invalid path chars, trims dots/spaces,
+    // guards Windows reserved device names, and formats segments cleanly.
+    using namespace openstream::iso;
+    check(sanitize_filename_component("Cam 1: Wide/Front?") == "Cam_1_Wide_Front");
+    check(sanitize_filename_component("   ...  ") == "Camera");
+    check(sanitize_filename_component("CON") == "Cam_CON");
+    check(sanitize_filename_component("nul") == "Cam_nul");
+    check(sanitize_filename_component("COM3") == "Cam_COM3");
+    check(normalize_container("MP4") == "mp4");
+    check(normalize_container("avi") == "mkv");
+    check(format_iso_filename("Cam B", "2026-12-26_01-52-00", "mkv", 0) ==
+          "OpenStream_ISO_2026-12-26_01-52-00_Cam_B.mkv");
+    check(format_iso_filename("Cam B", "2026-12-26_01-52-00", "mp4", 1) ==
+          "OpenStream_ISO_2026-12-26_01-52-00_Cam_B_part02.mp4");
+    check(is_openstream_iso_filename("OpenStream_ISO_2026-12-26_01-52-00_Cam_B.mkv"));
+    check(!is_openstream_iso_filename("other_video.mkv"));
+  }
+
+  {
+    // Storage pruning: deletes oldest completed ISO files first while never
+    // touching protected (currently active) recordings.
+    using namespace openstream::iso;
+    std::vector<IsoStorageEntry> entries = {
+        {"/iso/old_done.mkv", 400, 100},
+        {"/iso/active_cam1.mkv", 500, 90},
+        {"/iso/mid_done.mkv", 350, 200},
+        {"/iso/newest_done.mkv", 300, 300},
+    };
+    const std::set<std::string> protected_paths = {"/iso/active_cam1.mkv"};
+    // Total = 1550, cap = 900 -> must prune old_done (400) + mid_done (350) -> remaining 800.
+    const auto pruned = plan_storage_pruning(entries, 900, protected_paths);
+    check(pruned.size() == 2);
+    check(pruned[0] == "/iso/old_done.mkv");
+    check(pruned[1] == "/iso/mid_done.mkv");
+  }
+
+  {
+    // Timestamp rebaser: ignores pre-keyframe video & audio, anchors on first
+    // IDR keyframe, and enforces monotonic DTS per stream.
+    using namespace openstream::iso;
+    IsoTimestampRebaser rebaser;
+    check(!rebaser.is_anchored());
+    check(!rebaser.rebase_video(1'000'000, 1'000'000, false).accept);
+    check(!rebaser.rebase_audio(1'000'000, 1'000'000).accept);
+
+    const auto kf = rebaser.rebase_video(5'000'000, 5'000'000, true);
+    check(kf.accept && kf.pts_us == 0 && kf.dts_us == 0);
+    check(rebaser.is_anchored());
+
+    // Pre-anchor audio (>50 ms earlier than keyframe) is dropped cleanly.
+    check(!rebaser.rebase_audio(4'900'000, 4'900'000).accept);
+
+    // Duplicate/rewound video DTS is clamped monotonically.
+    const auto dup = rebaser.rebase_video(5'000'000, 5'000'000, false);
+    check(dup.accept && dup.dts_us == 1 && dup.pts_us >= dup.dts_us);
+
+    const auto next_v = rebaser.rebase_video(5'033'333, 5'033'333, false);
+    check(next_v.accept && next_v.dts_us == 33'333);
+    check(rebaser.duration_ms() == 33);
+
+    const auto aud = rebaser.rebase_audio(5'020'000, 5'020'000);
+    check(aud.accept && aud.dts_us == 20'000 && aud.pts_us == 20'000);
   }
 }

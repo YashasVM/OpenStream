@@ -22,6 +22,7 @@
 #include <QCryptographicHash>
 
 #include "async-control-client.hpp"
+#include "iso-recorder.hpp"
 #include "openstream-control-api.hpp"
 #include "media-clock.hpp"
 #include "control-json.hpp"
@@ -1258,6 +1259,16 @@ struct OpenStreamSource {
   // they NEVER starve /keyframe (PLI) or live camera controls.
   std::shared_ptr<AsyncControlClient> sync_controls =
       std::make_shared<AsyncControlClient>();
+  // Zero-CPU stream-copy ISO recorder (captures compressed SRT packets directly).
+  openstream::iso::IsoRecorder iso_recorder;
+  // On-demand low-FPS thumbnail preview for the dock's Recording tab.
+  std::atomic<uint64_t> preview_requested_until_ns = 0;
+  std::mutex preview_mutex;
+  std::vector<uint8_t> preview_rgba;
+  int preview_width = 0;
+  int preview_height = 0;
+  uint64_t preview_generation = 0;
+  uint64_t last_preview_capture_ns = 0;
 };
 
 // Context registry with UAF mitigation (see comment at forward declaration).
@@ -2654,6 +2665,62 @@ bool output_decoded_frame(OpenStreamSource *ctx,
   return true;
 }
 
+void maybe_capture_preview_thumbnail(OpenStreamSource *ctx,
+                                     const AVFrame *decoded_frame,
+                                     SwsContextPtr *preview_sws_ctx) {
+  if (!ctx || !decoded_frame || !preview_sws_ctx) return;
+  const uint64_t now_ns = os_gettime_ns();
+  if (now_ns > ctx->preview_requested_until_ns.load(std::memory_order_relaxed)) {
+    return;
+  }
+  constexpr uint64_t kPreviewMinIntervalNs = 200'000'000ULL;  // ~5 FPS max
+  if (ctx->last_preview_capture_ns != 0 &&
+      now_ns - ctx->last_preview_capture_ns < kPreviewMinIntervalNs) {
+    return;
+  }
+  const int src_w = decoded_frame->width;
+  const int src_h = decoded_frame->height;
+  const AVPixelFormat src_fmt = static_cast<AVPixelFormat>(decoded_frame->format);
+  if (src_w <= 0 || src_h <= 0 || src_fmt == AV_PIX_FMT_NONE) return;
+
+  constexpr int kMaxPreviewW = 320;
+  constexpr int kMaxPreviewH = 180;
+  int dst_w = src_w;
+  int dst_h = src_h;
+  if (dst_w > kMaxPreviewW) {
+    dst_h = static_cast<int>(static_cast<int64_t>(dst_h) * kMaxPreviewW / dst_w);
+    dst_w = kMaxPreviewW;
+  }
+  if (dst_h > kMaxPreviewH) {
+    dst_w = static_cast<int>(static_cast<int64_t>(dst_w) * kMaxPreviewH / dst_h);
+    dst_h = kMaxPreviewH;
+  }
+  dst_w = std::max(16, dst_w & ~1);
+  dst_h = std::max(16, dst_h & ~1);
+
+  SwsContext *prev_sws = preview_sws_ctx->release();
+  SwsContext *sws = sws_getCachedContext(
+      prev_sws, src_w, src_h, src_fmt, dst_w, dst_h, AV_PIX_FMT_RGBA,
+      SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+  preview_sws_ctx->reset(sws);
+  if (!sws) return;
+
+  const int dst_stride = dst_w * 4;
+  std::vector<uint8_t> rgba(static_cast<size_t>(dst_stride) * static_cast<size_t>(dst_h));
+  uint8_t *dst_data[4] = {rgba.data(), nullptr, nullptr, nullptr};
+  int dst_linesize[4] = {dst_stride, 0, 0, 0};
+  const int scaled = sws_scale(
+      sws, decoded_frame->data, decoded_frame->linesize, 0, src_h, dst_data, dst_linesize);
+  if (scaled != dst_h) return;
+
+  ctx->last_preview_capture_ns = now_ns;
+  std::lock_guard<std::mutex> lock(ctx->preview_mutex);
+  ctx->preview_rgba = std::move(rgba);
+  ctx->preview_width = dst_w;
+  ctx->preview_height = dst_h;
+  ++ctx->preview_generation;
+}
+
 audio_format obs_audio_format_for_sample_format(AVSampleFormat sample_format) {
   switch (sample_format) {
     case AV_SAMPLE_FMT_U8:
@@ -2706,11 +2773,18 @@ uint64_t decode_packets(OpenStreamSource *ctx,
 
   AVCodecContext *video_decoder_ctx = video_decoder_ctx_ptr->get();
   SwsContextPtr sws_ctx(nullptr);
+  SwsContextPtr preview_sws_ctx(nullptr);
   std::vector<uint8_t> bgra_buffer;
   AVStream *video_stream = format_ctx->streams[video_stream_index];
   AVStream *audio_stream = audio_stream_index >= 0
                                ? format_ctx->streams[audio_stream_index]
                                : nullptr;
+  ctx->iso_recorder.on_stream_opened(video_stream, audio_stream);
+  struct IsoStreamGuard {
+    openstream::iso::IsoRecorder &recorder;
+    ~IsoStreamGuard() { recorder.on_stream_closed(); }
+  } iso_stream_guard{ctx->iso_recorder};
+  bool skipped_hidden_video_decode = false;
   // One clock preserves the shared MPEG-TS A/V epoch. Gap observations are
   // tracked per stream inside MediaClock so interleaved audio/video frames do
   // not look like timestamp rewinds.
@@ -2924,6 +2998,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
                                out_timestamp_ns,
                                &sws_ctx,
                                &bgra_buffer)) {
+        maybe_capture_preview_thumbnail(ctx, frame_to_output, &preview_sws_ctx);
         last_video_out_ns = out_timestamp_ns;
         ++video_frames_output;
         if (video_frames_output == 1) {
@@ -3021,6 +3096,24 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     }
 
     if (packet->stream_index == video_stream_index) {
+      if ((packet->flags & AV_PKT_FLAG_CORRUPT) == 0) {
+        ctx->iso_recorder.push_packet(packet.get(), true);
+      }
+      const bool preview_wanted =
+          os_gettime_ns() <=
+          ctx->preview_requested_until_ns.load(std::memory_order_relaxed);
+      const bool skip_hidden_decode =
+          ctx->source && ctx->iso_recorder.should_skip_hidden_decode() &&
+          !obs_source_showing(ctx->source) && !preview_wanted;
+      if (skip_hidden_decode) {
+        skipped_hidden_video_decode = true;
+        av_packet_unref(packet.get());
+        continue;
+      }
+      if (skipped_hidden_video_decode) {
+        skipped_hidden_video_decode = false;
+        invalidate_video_chain("source became visible", true);
+      }
       if ((packet->flags & AV_PKT_FLAG_CORRUPT) != 0) {
         quarantine_next_video_packet = true;
         invalidate_video_chain("corrupt video packet");
@@ -3104,7 +3197,14 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         continue;
       }
       drain_video();
-    } else if (audio_decoder_ctx && packet->stream_index == audio_stream_index) {
+    } else if (audio_stream_index >= 0 && packet->stream_index == audio_stream_index) {
+      if ((packet->flags & AV_PKT_FLAG_CORRUPT) == 0) {
+        ctx->iso_recorder.push_packet(packet.get(), false);
+      }
+      if (!audio_decoder_ctx) {
+        av_packet_unref(packet.get());
+        continue;
+      }
       int result = avcodec_send_packet(audio_decoder_ctx, packet.get());
       if (result == AVERROR(EAGAIN)) {
         const int drain_result = drain_audio();
@@ -3666,6 +3766,7 @@ void openstream_destroy(void *data) {
   ctx->lifecycle_wake.notify_one();
   if (ctx->lifecycle_worker.joinable()) ctx->lifecycle_worker.join();
   openstream_stop_worker(ctx);
+  ctx->iso_recorder.shutdown();
   ctx->phone_discovery.stop();
   ctx->camera_controls->stop();
   ctx->sync_controls->stop();
@@ -4386,4 +4487,133 @@ const char *openstream_camera_sync_status(obs_source_t *source) {
     payload = QJsonDocument(obj).toJson(QJsonDocument::Compact).toStdString();
   });
   return payload.c_str();
+}
+
+bool openstream_start_iso_recording(obs_source_t *source,
+                                    const OpenStreamIsoRecordConfig &config) {
+  return forward_to_camera(
+      source, [&](const std::shared_ptr<OpenStreamSource> &owned) -> bool {
+        if (!owned) return false;
+        std::string label;
+        if (source) {
+          const char *name = obs_source_get_name(source);
+          if (name && name[0] != '\0') label = name;
+        }
+        if (label.empty()) {
+          std::lock_guard<std::mutex> lock(owned->settings_mutex);
+          label = owned->slot_label.empty() ? "Camera" : owned->slot_label;
+        }
+        const bool started = owned->iso_recorder.start(config, label);
+        if (started && owned->phone_connected.load()) {
+          maybe_request_keyframe(owned.get(), "iso recording start", true);
+        }
+        return started;
+      });
+}
+
+bool openstream_stop_iso_recording(obs_source_t *source) {
+  return forward_to_camera(
+      source, [&](const std::shared_ptr<OpenStreamSource> &owned) -> bool {
+        if (!owned) return false;
+        const bool was_recording = owned->iso_recorder.is_recording();
+        owned->iso_recorder.stop();
+        return was_recording;
+      });
+}
+
+OpenStreamIsoRecordStatus openstream_iso_recording_status(obs_source_t *source) {
+  return forward_to_camera(
+      source,
+      [&](const std::shared_ptr<OpenStreamSource> &owned)
+          -> OpenStreamIsoRecordStatus {
+        if (!owned) return {};
+        return owned->iso_recorder.status();
+      });
+}
+
+int openstream_start_all_iso_recordings(const OpenStreamIsoRecordConfig &config) {
+  std::vector<std::pair<std::string, std::shared_ptr<OpenStreamSource>>> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(g_slot_registry_mutex);
+    snapshot.reserve(g_source_contexts.size());
+    for (const auto &entry : g_source_contexts) {
+      if (entry.first && entry.second && !entry.second->destroying.load()) {
+        std::string label;
+        const char *name = obs_source_get_name(entry.first);
+        if (name && name[0] != '\0') {
+          label = name;
+        }
+        snapshot.emplace_back(std::move(label), entry.second);
+      }
+    }
+  }
+  int started_count = 0;
+  for (auto &[label, owned] : snapshot) {
+    if (owned->iso_recorder.is_recording()) {
+      ++started_count;
+      continue;
+    }
+    if (label.empty()) {
+      std::lock_guard<std::mutex> lock(owned->settings_mutex);
+      label = owned->slot_label.empty() ? "Camera" : owned->slot_label;
+    }
+    if (owned->iso_recorder.start(config, label)) {
+      if (owned->phone_connected.load()) {
+        maybe_request_keyframe(owned.get(), "iso recording start all", true);
+      }
+      ++started_count;
+    }
+  }
+  return started_count;
+}
+
+int openstream_stop_all_iso_recordings() {
+  std::vector<std::shared_ptr<OpenStreamSource>> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(g_slot_registry_mutex);
+    snapshot.reserve(g_source_contexts.size());
+    for (const auto &entry : g_source_contexts) {
+      if (entry.second) {
+        snapshot.push_back(entry.second);
+      }
+    }
+  }
+  int stopped_count = 0;
+  for (const auto &owned : snapshot) {
+    if (owned->iso_recorder.is_recording()) {
+      owned->iso_recorder.stop();
+      ++stopped_count;
+    }
+  }
+  return stopped_count;
+}
+
+bool openstream_camera_preview_frame(obs_source_t *source,
+                                     int *width,
+                                     int *height,
+                                     std::vector<uint8_t> *rgba_out,
+                                     uint64_t *generation_out) {
+  return forward_to_camera(
+      source, [&](const std::shared_ptr<OpenStreamSource> &owned) -> bool {
+        if (!owned) return false;
+        owned->preview_requested_until_ns.store(
+            os_gettime_ns() + 2'000'000'000ULL, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(owned->preview_mutex);
+        if (owned->preview_rgba.empty() || owned->preview_width <= 0 ||
+            owned->preview_height <= 0) {
+          return false;
+        }
+        if (width) *width = owned->preview_width;
+        if (height) *height = owned->preview_height;
+        if (generation_out && *generation_out == owned->preview_generation) {
+          return true;
+        }
+        if (rgba_out) {
+          *rgba_out = owned->preview_rgba;
+        }
+        if (generation_out) {
+          *generation_out = owned->preview_generation;
+        }
+        return true;
+      });
 }
