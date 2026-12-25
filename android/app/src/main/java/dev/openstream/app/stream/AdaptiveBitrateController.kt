@@ -94,6 +94,9 @@ class AdaptiveBitrateController(
     private var lowBitrateSamples = 0
     private var baselineRtt = Double.POSITIVE_INFINITY
     private var smoothedRtt = Double.NaN
+    private var shiftedRttMs = 0.0
+    private var shiftedSamples = 0
+    private var restoreUntilMs = Long.MIN_VALUE
     private var previousSendBufferMs = 0.0
     private var windowSent = 0L
     private var windowLost = 0L
@@ -130,6 +133,8 @@ class AdaptiveBitrateController(
             highResSamples = 0
             baselineRtt = sample.rttMs.takeIf { it > 0 } ?: Double.POSITIVE_INFINITY
             smoothedRtt = sample.rttMs.takeIf { it > 0 } ?: Double.NaN
+            shiftedSamples = 0
+            restoreUntilMs = Long.MIN_VALUE
             previousSendBufferMs = sample.sendBufferMs
             windowSent = 0L
             windowLost = 0L
@@ -142,6 +147,9 @@ class AdaptiveBitrateController(
         }
         if (nowMs - lastSampleMs > 4 * MIN_SAMPLE_INTERVAL_MS) {
             // No delivery evidence while the ticker was suspended.
+            shiftedSamples = 0
+            restoreUntilMs = Long.MIN_VALUE
+            highResSamples = 0
             cleanProbes = 0
             healthySinceMs = nowMs
         }
@@ -182,12 +190,45 @@ class AdaptiveBitrateController(
             windowRetrans = 0L
         }
 
-        // SRT's msSndBuf includes unacked in-flight packets (~RTT). Measure excess
-        // queueing delay ABOVE the clean RTT baseline so higher-RTT clean links
-        // never stay trapped in permanent congestion.
-        val expectedFlightMs = if (baselineRtt.isFinite()) baselineRtt * 1.15 else 0.0
-        val excessBufferMs = maxOf(0.0, sample.sendBufferMs - expectedFlightMs)
         val anyDrops = srtDropsDelta > 0 || queueDropsDelta > 0
+        val estimatedCapBps = if (sample.estimatedBandwidthMbps > 0.2) {
+            (sample.estimatedBandwidthMbps * 1_000_000.0 * 0.72).toLong()
+        } else {
+            Long.MAX_VALUE
+        }
+        // SRT includes unacknowledged flight time in msSndBuf. After roaming,
+        // a higher but stable RTT can otherwise look like congestion for minutes.
+        val headroom = estimatedCapBps != Long.MAX_VALUE && estimatedCapBps >= maxBitrate
+        val shifted = sample.rttMs > maxOf(60.0, baselineRtt * 1.6) &&
+            sent > 0 && lostDelta == 0L && retransDelta == 0L && !sample.needsKeyframe &&
+            sample.queuedBytes < currentBitrate / 80 && sample.sendBufferMs <= sample.rttMs + 15.0
+        val wasStable = nowMs - healthySinceMs >= FAST_RECOVERY_WINDOW_MS
+        if (!shifted || anyDrops) {
+            shiftedSamples = 0
+            // A lone loss still gets the normal emergency cut. Only a previously
+            // sustained full rate can be restored, after separate clean samples.
+            restoreUntilMs = if (shifted && headroom && wasStable && currentBitrate == maxBitrate &&
+                srtDropsDelta == 1L && queueDropsDelta == 0L
+            ) nowMs + PROBE_SETTLE_MS else Long.MIN_VALUE
+        } else {
+            if (shiftedSamples == 0 || kotlin.math.abs(sample.rttMs - shiftedRttMs) > 8.0) {
+                if (shiftedSamples > 0) restoreUntilMs = Long.MIN_VALUE
+                shiftedRttMs = sample.rttMs
+                shiftedSamples = 0
+            }
+            shiftedSamples++
+            if (!headroom) restoreUntilMs = Long.MIN_VALUE
+        }
+        val confirmedShift = shiftedSamples >= 3
+        if (confirmedShift) {
+            baselineRtt = minOf(shiftedRttMs, sample.rttMs)
+            smoothedRtt = baselineRtt
+        }
+        val holdRate = headroom && shiftedSamples > 0 &&
+            (wasStable || shiftedSamples > 1 || nowMs <= restoreUntilMs)
+        val flightRtt = if (holdRate) sample.rttMs else baselineRtt
+        val expectedFlightMs = if (flightRtt.isFinite()) flightRtt * 1.15 else 0.0
+        val excessBufferMs = maxOf(0.0, sample.sendBufferMs - expectedFlightMs)
         val sendBufferRising = sample.sendBufferMs > previousSendBufferMs + 15.0
         previousSendBufferMs = sample.sendBufferMs
 
@@ -197,15 +238,15 @@ class AdaptiveBitrateController(
 
         val severe = anyDrops || loss >= 0.06 || excessBufferMs >= 130.0 ||
             sample.queuedBytes >= severeQueueBytes ||
-            (!baselineRtt.isInfinite() && sample.rttMs > maxOf(150.0, baselineRtt * 3.0))
+            (!baselineRtt.isInfinite() && sample.rttMs > maxOf(150.0, flightRtt * 3.0))
 
         val moderate = loss >= 0.015 || retransmits >= 0.035 || excessBufferMs >= 70.0 ||
             sample.queuedBytes >= moderateQueueBytes ||
-            (!baselineRtt.isInfinite() && sample.rttMs > maxOf(75.0, baselineRtt * 2.0))
+            (!baselineRtt.isInfinite() && sample.rttMs > maxOf(75.0, flightRtt * 2.0))
 
         val earlyDelayWarning = (excessBufferMs >= 40.0 && sendBufferRising) ||
             (!baselineRtt.isInfinite() && !smoothedRtt.isNaN() &&
-                smoothedRtt > maxOf(45.0, baselineRtt * 1.55) && sendBufferRising)
+                smoothedRtt > maxOf(45.0, flightRtt * 1.55) && sendBufferRising)
 
         val healthy = sent > 0 && !anyDrops && !sample.needsKeyframe &&
             loss < 0.005 && retransmits < 0.01 &&
@@ -228,17 +269,16 @@ class AdaptiveBitrateController(
         }
 
         val sinceChange = if (lastChangeMs == Long.MIN_VALUE) Long.MAX_VALUE else nowMs - lastChangeMs
-        val estimatedCapBps = if (sample.estimatedBandwidthMbps > 0.2) {
-            (sample.estimatedBandwidthMbps * 1_000_000.0 * 0.72).toLong()
-        } else {
-            Long.MAX_VALUE
-        }
-
         // Undo a recent increase at the first sign of queue growth. Severe
         // congestion still takes the normal emergency cut, even mid-probe.
         val failedProbe = rateBeforeProbe > 0 && sinceChange <= PROBE_SETTLE_MS &&
             !severe && (moderate || earlyDelayWarning)
         val nextBitrate = when {
+            confirmedShift && healthy && nowMs <= restoreUntilMs && currentBitrate * 2L >= maxBitrate -> {
+                restoreUntilMs = Long.MIN_VALUE
+                congestionCeilingBitrate = maxBitrate
+                maxBitrate
+            }
             failedProbe -> {
                 congestionCeilingBitrate = rateBeforeProbe
                 retryProbeAfterMs = nowMs + PROBE_RETRY_MS

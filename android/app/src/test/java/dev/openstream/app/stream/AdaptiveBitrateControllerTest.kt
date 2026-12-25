@@ -142,4 +142,59 @@ class AdaptiveBitrateControllerTest {
         assertNull(controller.update(sample(16), 6000))
         assertEquals(5_290_000, controller.currentBitrate)
     }
+
+    private fun roamSample(n: Int, drops: Long = 0, capacity: Double = 24.0): SrtTelemetry {
+        val rtt = if (n < 16) 15.0 else 90.0 + (n % 4 - 2)
+        return sample(n, srtDrops = drops, estBwMbps = capacity).copy(rttMs = rtt, sendBufferMs = rtt)
+    }
+
+    @Test fun stableLongerRoutePreservesQualityWhenCapacityIsAvailable() {
+        val control = AdaptiveBitrateController(12_000_000, baseWidth = 1920, baseHeight = 1080)
+        for (n in 0..80) assertEquals(AdaptiveDecision(), control.evaluate(roamSample(n), n * 250L))
+    }
+
+    @Test fun singleRoamingDropNeedsThreeCleanMeasurementsToRestorePriorRate() {
+        val control = AdaptiveBitrateController(12_000_000)
+        for (n in 0..15) control.update(roamSample(n), n * 250L)
+        val cut = control.evaluate(roamSample(16, 1), 4000)
+        assertEquals(6_000_000, cut.bitrate)
+        assertTrue(cut.requestKeyframe)
+        for (n in 17..18) assertNull(control.update(roamSample(n, 1), n * 250L))
+        assertEquals(12_000_000, control.update(roamSample(19, 1), 4750))
+    }
+
+    @Test fun risingDelayOrRealQueueCannotBeMistakenForAStableLongerPath() {
+        for (mode in listOf("queue", "native", "rising", "loss", "low estimate", "gap", "session")) {
+            val control = AdaptiveBitrateController(12_000_000)
+            for (n in 0..16) control.update(roamSample(n, if (n == 16) 1 else 0), n * 250L)
+            for (n in 17..20) {
+                val sample = roamSample(n, 1)
+                val disturbed = when (mode) {
+                    "queue" -> sample.copy(sendBufferMs = 300.0)
+                    "native" -> sample.copy(queuedBytes = 500_000)
+                    "rising" -> sample.copy(rttMs = 100.0 + (n - 17) * 20)
+                    "loss" -> sample.copy(lostPackets = n.toLong(), retransmittedPackets = n.toLong())
+                    "low estimate" -> sample.copy(estimatedBandwidthMbps = 3.0)
+                    "session" -> sample.copy(sessionGeneration = 2)
+                    else -> sample
+                }
+                control.update(disturbed, n * 250L + if (mode == "gap") 1500L else 0L)
+                assertTrue(mode, control.currentBitrate < 12_000_000)
+            }
+            if (mode in listOf("queue", "native", "rising", "loss")) {
+                assertTrue(mode, control.currentBitrate < 6_000_000)
+            }
+        }
+    }
+
+    @Test fun missingEstimateRelearnsRttWithoutAnUnverifiedJump() {
+        val control = AdaptiveBitrateController(12_000_000)
+        for (n in 0..19) control.update(roamSample(n, if (n >= 16) 1 else 0, 0.0), n * 250L)
+        assertEquals(6_000_000, control.currentBitrate)
+        for (n in 20..48) {
+            control.update(roamSample(n, 1, 0.0), n * 250L)
+            assertTrue(control.currentBitrate >= 6_000_000)
+        }
+        assertEquals(12_000_000, control.currentBitrate)
+    }
 }
