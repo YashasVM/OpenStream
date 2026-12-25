@@ -17,4 +17,22 @@ class CameraLensTest {
     fun missingPhysicalMetadataStillUsesTheZoomRangeForUltrawide() {
         assertEquals(listOf(0.5f, 1f), logicalLensZoomRatios(0f, emptyList(), 0.5f..6f))
     }
+
+    @Test
+    fun logicalBackCameraPrefersPrimaryZeroOverVendorAuxLogicalIds() {
+        val chosen = selectPreferredLogicalBackCameraId(
+            listOf("21" to 4, "20" to 3, "0" to 2),
+        )
+        assertEquals("0", chosen)
+    }
+
+    @Test
+    fun normalBackCameraPrefersPrimaryZeroWhenCustomRomExposesAuxSensors() {
+        val chosen = selectNormalBackCameraId(
+            orderedIds = listOf("0", "2", "3", "4"),
+            sortedByFocal = listOf("2" to 1.8f, "3" to 2.2f, "4" to 3.5f, "0" to 4.7f),
+            hasWideFocalSpread = { s, l -> l / s > 1.5f },
+        )
+        assertEquals("0", chosen)
+    }
 }

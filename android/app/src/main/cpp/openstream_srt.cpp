@@ -230,14 +230,30 @@ std::vector<uint8_t> makeAdtsFrame(const std::vector<uint8_t> &accessUnit,
 
 class MpegTsMuxer {
  public:
-  explicit MpegTsMuxer(VideoCodec codec) : codec_(codec) {
+  explicit MpegTsMuxer(VideoCodec codec, bool audioOnly = false)
+      : codec_(codec), audioOnly_(audioOnly) {
     buildStaticTables();
   }
+
+  void setAudioOnly(bool audioOnly) {
+    if (audioOnly_ == audioOnly) {
+      return;
+    }
+    audioOnly_ = audioOnly;
+    pmtVersion_ = static_cast<uint8_t>((pmtVersion_ + 1u) & 0x1fu);
+    forceTables_ = true;
+    buildPmtPayload();
+  }
+
+  bool isAudioOnly() const { return audioOnly_; }
 
   std::vector<uint8_t> muxAccessUnit(const std::vector<uint8_t> &accessUnit,
                                      int64_t presentationTimeUs,
                                      bool keyFrame,
                                      const std::vector<uint8_t> *prefixConfig = nullptr) {
+    if (audioOnly_) {
+      setAudioOnly(false);
+    }
     const size_t prefixSize = prefixConfig ? prefixConfig->size() : 0;
     std::array<uint8_t, 64> seiBuf{};
     const size_t seiSize =
@@ -264,7 +280,6 @@ class MpegTsMuxer {
     pesHeader[7] = 0x80;
     pesHeader[8] = 0x05;
     writePtsBytes(&pesHeader[9], 0x02, pts);
-
     std::vector<uint8_t> output;
     output.reserve(estimatePacketizedSize(pesHeader.size() + elementarySize + 8) + kTableBytes);
     if (forceTables_ || keyFrame || packetIndex_ % 30 == 0) {
@@ -392,22 +407,30 @@ class MpegTsMuxer {
     append32(patSection, crc32Mpeg(patSection.data(), patSection.size()));
     patPayload_.insert(patPayload_.end(), patSection.begin(), patSection.end());
 
+    buildPmtPayload();
+  }
+
+  void buildPmtPayload() {
+    const uint16_t sectionLength = audioOnly_ ? 18 : 23;
+    const uint16_t pcrPid = audioOnly_ ? kAudioPid : kVideoPid;
     pmtPayload_.clear();
-    pmtPayload_.reserve(28);
+    pmtPayload_.reserve(static_cast<size_t>(sectionLength) + 4);
     pmtPayload_.push_back(0x00);  // pointer field
     std::vector<uint8_t> pmtSection;
-    pmtSection.reserve(27);
+    pmtSection.reserve(static_cast<size_t>(sectionLength) + 3);
     pmtSection.push_back(0x02);
-    append16(pmtSection, 0xb000 | 23);
+    append16(pmtSection, static_cast<uint16_t>(0xb000u | sectionLength));
     append16(pmtSection, kProgramNumber);
-    pmtSection.push_back(0xc1);
+    pmtSection.push_back(static_cast<uint8_t>(0xc1u | ((pmtVersion_ & 0x1fu) << 1u)));
     pmtSection.push_back(0x00);
     pmtSection.push_back(0x00);
-    append16(pmtSection, 0xe000 | kVideoPid);
+    append16(pmtSection, static_cast<uint16_t>(0xe000u | pcrPid));
     append16(pmtSection, 0xf000);
-    pmtSection.push_back(streamType());
-    append16(pmtSection, 0xe000 | kVideoPid);
-    append16(pmtSection, 0xf000);
+    if (!audioOnly_) {
+      pmtSection.push_back(streamType());
+      append16(pmtSection, 0xe000 | kVideoPid);
+      append16(pmtSection, 0xf000);
+    }
     pmtSection.push_back(0x0f);
     append16(pmtSection, 0xe000 | kAudioPid);
     append16(pmtSection, 0xf000);
@@ -520,6 +543,8 @@ class MpegTsMuxer {
   }
 
   VideoCodec codec_;
+  bool audioOnly_ = false;
+  uint8_t pmtVersion_ = 0;
   std::vector<uint8_t> patPayload_;
   std::vector<uint8_t> pmtPayload_;
   std::map<uint16_t, uint8_t> continuity_;
@@ -533,9 +558,11 @@ class MpegTsMuxer {
                                            int64_t presentationTimeUs) {
     std::vector<uint8_t> output;
     output.reserve(estimatePacketizedSize(accessUnit.size() + 32) + kTableBytes);
-    if (audioPacketIndex_ == 0 || (packetIndex_ == 0 && audioPacketIndex_ % 50 == 0)) {
+    const uint64_t tableInterval = audioOnly_ ? 25 : 50;
+    if (forceTables_ || audioPacketIndex_ % tableInterval == 0) {
       writePat(output);
       writePmt(output);
+      forceTables_ = false;
     }
 
     const std::vector<uint8_t> adtsFrame = makeAdtsFrame(accessUnit, audioSpecificConfig);
@@ -553,7 +580,8 @@ class MpegTsMuxer {
     appendPts(pes, 0x02, pts);
     pes.insert(pes.end(), adtsFrame.begin(), adtsFrame.end());
 
-    packetizePayload(output, kAudioPid, pes, true, std::nullopt);
+    const std::optional<uint64_t> pcr = audioOnly_ ? std::optional<uint64_t>(pts) : std::nullopt;
+    packetizePayload(output, kAudioPid, pes, true, pcr);
     ++audioPacketIndex_;
     return output;
   }
@@ -2154,6 +2182,7 @@ struct StreamState {
   std::mutex mediaMutex;
   uint64_t mediaSessionGeneration = 0;
   bool connected = false;
+  bool audioOnly = false;
 };
 
 StreamState g_state;
@@ -2188,11 +2217,28 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeBeginSession(
   }
   g_state.mediaSessionGeneration = generation;
   g_state.connected = false;
+  g_state.audioOnly = false;
   g_state.muxer.reset();
   g_state.codecConfig.clear();
   g_state.audioCodecConfig.clear();
   g_state.sender.advanceLifecycleGeneration(generation);
   g_state.sender.disconnect();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_openstream_app_stream_SrtNativeBridge_nativeSetAudioOnly(
+    JNIEnv *,
+    jobject,
+    jboolean audio_only,
+    jlong session_generation) {
+  std::lock_guard<std::mutex> lock(g_state.mediaMutex);
+  if (static_cast<uint64_t>(session_generation) != g_state.mediaSessionGeneration) {
+    return;
+  }
+  g_state.audioOnly = (audio_only == JNI_TRUE);
+  if (g_state.muxer) {
+    g_state.muxer->setAudioOnly(g_state.audioOnly);
+  }
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -2223,7 +2269,7 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeConnect(
     if (static_cast<uint64_t>(session_generation) != g_state.mediaSessionGeneration) {
       return JNI_FALSE;
     }
-    g_state.muxer.emplace(*codec);
+    g_state.muxer.emplace(*codec, g_state.audioOnly);
     g_state.muxer->reset();
     g_state.codecConfig.clear();
     g_state.audioCodecConfig.clear();
@@ -2299,7 +2345,7 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeListen(
     if (static_cast<uint64_t>(session_generation) != g_state.mediaSessionGeneration) {
       return JNI_FALSE;
     }
-    g_state.muxer.emplace(*codec);
+    g_state.muxer.emplace(*codec, g_state.audioOnly);
     g_state.muxer->reset();
     g_state.codecConfig.clear();
     g_state.audioCodecConfig.clear();
@@ -2381,6 +2427,7 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeDisconnect(
   g_state.codecConfig.clear();
   g_state.audioCodecConfig.clear();
   g_state.connected = false;
+  g_state.audioOnly = false;
   g_state.sender.disconnect();
   logInfo("SRT bridge disconnected");
 }

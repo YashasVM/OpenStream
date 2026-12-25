@@ -1,41 +1,58 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- OpenStream — Minimalist Glass Palette
-         Deep blacks, pure whites, and transparent overlays. -->
+    <!-- OpenStream — Exact os.yash0.in Design Tokens -->
 
-    <!-- ── Core ── -->
+    <!-- ── Core Carbon Surfaces ── -->
     <color name="os_black">#FF000000</color>
-    <color name="os_background">#FF111111</color>
+    <color name="os_background">#FF0B0B0C</color>
+    <color name="os_panel">#FF121213</color>
+    <color name="os_panel_2">#FF0F0F10</color>
+    <color name="os_raise">#FF18181A</color>
     <color name="os_white">#FFFFFFFF</color>
     <color name="os_transparent">#00000000</color>
-    
-    <!-- ── Accents ── -->
-    <color name="os_accent">#FFFFFFFF</color> <!-- Monochromatic accent -->
-    <color name="os_accent_dim">#B3FFFFFF</color>
-    <color name="os_accent_on">#FF000000</color>
 
-    <!-- ── Glassmorphism Surfaces ── -->
-    <color name="os_glass_surface">#26FFFFFF</color> <!-- 15% White -->
-    <color name="os_glass_border">#33FFFFFF</color>  <!-- 20% White -->
-    <color name="os_glass_surface_dark">#40000000</color> <!-- 25% Black -->
-    
-    <!-- ── Status Colors ── -->
-    <color name="os_live_red">#FFFF3B30</color>
-    <color name="os_success">#FF34C759</color>
-    <color name="os_warning">#FFFFCC00</color>
-    <color name="os_destructive">#FFFF3B30</color>
+    <!-- ── Warm Bone Ink & Accents ── -->
+    <color name="os_accent">#FFF2F1EC</color>
+    <color name="os_accent_dim">#FFD6D3CC</color>
+    <color name="os_accent_on">#FF0B0B0C</color>
 
-    <!-- ── Text ── -->
-    <color name="os_text_primary">#FFFFFFFF</color>
-    <color name="os_text_secondary">#99FFFFFF</color> <!-- 60% White -->
-    <color name="os_text_tertiary">#4DFFFFFF</color>  <!-- 30% White -->
+    <!-- ── Broadcast Orange (os.yash0.in Signature Accent) ── -->
+    <color name="os_brand_orange">#FFEF5A00</color>
+    <color name="os_brand_orange_hi">#FFFF8A3D</color>
+    <color name="os_brand_orange_soft">#24EF5A00</color>
+    <color name="os_brand_orange_border">#66FF8A3D</color>
 
-    <!-- ── Overlays ── -->
-    <color name="os_overlay_dark">#B3000000</color>
-    <color name="os_scrim_top">#80000000</color>
-    <color name="os_scrim_bottom">#CC000000</color>
+    <!-- ── Surfaces & Hairline Borders ── -->
+    <color name="os_dock_surface">#E8101012</color>
+    <color name="os_dock_border">#26F2F1EC</color>
+    <color name="os_glass_surface">#0FF2F1EC</color>
+    <color name="os_glass_surface_pressed">#1FF2F1EC</color>
+    <color name="os_glass_border">#14F2F1EC</color>
+    <color name="os_glass_border_strong">#26F2F1EC</color>
+    <color name="os_glass_surface_dark">#CC0B0B0C</color>
+    <color name="os_card_surface">#FF121213</color>
+    <color name="os_card_border">#1AF2F1EC</color>
+
+    <!-- ── Status Colors (Exact os.yash0.in) ── -->
+    <color name="os_live_red">#FFEF5A00</color>
+    <color name="os_live_red_surface">#26EF5A00</color>
+    <color name="os_live_red_border">#73FF8A3D</color>
+    <color name="os_success">#FF46C97D</color>
+    <color name="os_warning">#FFF2B34B</color>
+    <color name="os_info">#FF8FB8FF</color>
+    <color name="os_destructive">#FFEF5A00</color>
+
+    <!-- ── Text Hierarchy ── -->
+    <color name="os_text_primary">#FFF2F1EC</color>
+    <color name="os_text_secondary">#FFB3AEA6</color>
+    <color name="os_text_tertiary">#FF8A847B</color>
+
+    <!-- ── Overlays & Scrims ── -->
+    <color name="os_overlay_dark">#D90B0B0C</color>
+    <color name="os_scrim_top">#B30B0B0C</color>
+    <color name="os_scrim_bottom">#E60B0B0C</color>
 
     <!-- ── IRL Live ── -->
-    <color name="irl_warning_surface">#33FFCC00</color>
-    <color name="irl_warning_border">#66FFCC00</color>
+    <color name="irl_warning_surface">#26F2B34B</color>
+    <color name="irl_warning_border">#66F2B34B</color>
 </resources>

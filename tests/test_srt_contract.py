@@ -29,6 +29,7 @@ def test_kotlin_native_methods_match_jni_exports():
 
     assert kotlin_methods == {
         "nativeBeginSession",
+        "nativeSetAudioOnly",
         "nativeConnect",
         "nativeListen",
         "nativeSendVideo",

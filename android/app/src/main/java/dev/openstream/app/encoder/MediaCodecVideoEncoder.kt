@@ -68,6 +68,9 @@ class MediaCodecVideoEncoder(
         val roiSupported: Boolean,
         val optionalProfile: Int?,
         val optionalLevel: Int?,
+        val hardware: Boolean,
+        val supportsTarget: Boolean,
+        val supportsVbr: Boolean,
     )
 
     private var mimeType = preference.advertisedMimeType()
@@ -97,7 +100,7 @@ class MediaCodecVideoEncoder(
      * BEFORE SRT muxer creation and /reserve session advertisement.
      */
     fun resolvedCodecMime(): String = synchronized(lifecycleLock) {
-        val resolved = runCatching { chooseEncoder(width, height, fps, bitrate).mime }.getOrNull()
+        val resolved = runCatching { chooseEncoder(width, height, fps, bitrate).first().mime }.getOrNull()
         if (resolved != null) {
             mimeType = resolved
         }
@@ -137,7 +140,9 @@ class MediaCodecVideoEncoder(
         synchronized(lifecycleLock) {
             val pinned = mimeType
             candidates.filter { (w, h) ->
-                runCatching { chooseEncoder(w, h, fps, minOf(bitrate, 500_000), pinnedMime = pinned) }.isSuccess
+                runCatching {
+                    chooseEncoder(w, h, fps, minOf(bitrate, 500_000), pinnedMime = pinned).any { it.supportsTarget }
+                }.getOrDefault(false)
             }
         }
 
@@ -216,138 +221,161 @@ class MediaCodecVideoEncoder(
         if (codec != null || callbackThread != null) {
             stop()
         }
-        val chosen = chooseEncoder(targetWidth, targetHeight, fps, targetBitrate, pinnedMime = pinnedMime)
-        mimeType = chosen.mime
-        supportsQpBounds = chosen.qpBounds
-        supportsRoi = chosen.roiSupported
-        resolvedOptionalProfile = chosen.optionalProfile
-        resolvedOptionalLevel = chosen.optionalLevel
-        val resolvedCodecName = chosen.name
-        val resolvedBitrateMode = chosen.bitrateMode
-        val modeLabel = when {
-            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
-                resolvedBitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD -> "CBR_FD"
-            resolvedBitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR -> "CBR"
-            else -> "VBR"
+        val candidates = chooseEncoder(targetWidth, targetHeight, fps, targetBitrate, pinnedMime = pinnedMime)
+        // For every CBR-capable candidate, also include a VBR retry of the same codec so
+        // if CBR configures cleanly and then fails inside start(), we try VBR on that codec
+        // before moving on to the next hardware encoder.
+        val attempts = candidates.flatMap { candidate ->
+            if (candidate.bitrateMode != MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR && candidate.supportsVbr) {
+                listOf(
+                    candidate,
+                    candidate.copy(bitrateMode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR),
+                )
+            } else {
+                listOf(candidate)
+            }
         }
-        Log.i(
-            "shinEncoder",
-            "Using hardware encoder $resolvedCodecName ($modeLabel) for $mimeType " +
-                "${targetWidth}x${targetHeight}@${fps} (${targetBitrate / 1_000} kbps, roi=$supportsRoi)",
-        )
-        val encoder = createConfiguredEncoder(
-            resolvedCodecName,
-            resolvedBitrateMode,
-            repeatPreviousFrameAfterUs,
-        )
-        codec = encoder
+        var lastError: Throwable? = null
+        for ((index, candidate) in attempts.withIndex()) {
+            mimeType = candidate.mime
+            supportsQpBounds = candidate.qpBounds
+            supportsRoi = candidate.roiSupported
+            resolvedOptionalProfile = candidate.optionalProfile
+            resolvedOptionalLevel = candidate.optionalLevel
+            val modeLabel = when {
+                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                    candidate.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD -> "CBR_FD"
+                candidate.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR -> "CBR"
+                else -> "VBR"
+            }
+            Log.i(
+                "shinEncoder",
+                "Trying hardware encoder ${candidate.name} ($modeLabel, verifiedProfile=${candidate.supportsTarget}) " +
+                    "for $mimeType ${targetWidth}x${targetHeight}@${fps} (${targetBitrate / 1_000} kbps, roi=$supportsRoi)",
+            )
+            val encoder = try {
+                createConfiguredEncoder(candidate.name, candidate.bitrateMode, repeatPreviousFrameAfterUs)
+            } catch (error: Throwable) {
+                Log.w("shinEncoder", "Encoder candidate ${candidate.name} ($modeLabel) rejected configure; trying next", error)
+                lastError = error
+                if (index == attempts.lastIndex) throw error
+                continue
+            }
+            codec = encoder
 
-        val thread = HandlerThread("shinEncoder").apply { start() }
-        callbackThread = thread
-        val handler = Handler(thread.looper)
-        val generation = synchronized(deliveryLock) {
-            val nextGeneration = streamGeneration + 1
-            streamGeneration = nextGeneration
-            nextGeneration
-        }
-        try {
-            encoder.setCallback(object : MediaCodec.Callback() {
-                override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
+            val thread = HandlerThread("shinEncoder").apply { start() }
+            callbackThread = thread
+            val handler = Handler(thread.looper)
+            val generation = synchronized(deliveryLock) {
+                val nextGeneration = streamGeneration + 1
+                streamGeneration = nextGeneration
+                nextGeneration
+            }
+            try {
+                encoder.setCallback(object : MediaCodec.Callback() {
+                    override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
 
-                override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                    val accessUnit = synchronized(callbackLock) {
-                        if (streamGeneration != generation) {
+                    override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                        val accessUnit = synchronized(callbackLock) {
+                            if (streamGeneration != generation) {
+                                runCatching { codec.releaseOutputBuffer(index, false) }
+                                return@synchronized null
+                            }
+                            val buffer: ByteBuffer = codec.getOutputBuffer(index) ?: run {
+                                runCatching { codec.releaseOutputBuffer(index, false) }
+                                return@synchronized null
+                            }
+                            if (info.size <= 0) {
+                                runCatching { codec.releaseOutputBuffer(index, false) }
+                                return@synchronized null
+                            }
+                            val bytes = ByteArray(info.size)
+                            buffer.position(info.offset)
+                            buffer.limit(info.offset + info.size)
+                            buffer.get(bytes)
                             runCatching { codec.releaseOutputBuffer(index, false) }
-                            return@synchronized null
-                        }
-                        val buffer: ByteBuffer = codec.getOutputBuffer(index) ?: run {
-                            runCatching { codec.releaseOutputBuffer(index, false) }
-                            return@synchronized null
-                        }
-                        if (info.size <= 0) {
-                            runCatching { codec.releaseOutputBuffer(index, false) }
-                            return@synchronized null
-                        }
-                        val bytes = ByteArray(info.size)
-                        buffer.position(info.offset)
-                        buffer.limit(info.offset + info.size)
-                        buffer.get(bytes)
-                        runCatching { codec.releaseOutputBuffer(index, false) }
-                        EncodedAccessUnit(
-                            data = bytes,
-                            presentationTimeUs = info.presentationTimeUs,
-                            flags = info.flags,
-                        )
-                    } ?: return
-                    deliverIfCurrent(generation, accessUnit)
-                }
-
-                override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-                    if (streamGeneration != generation) return
-                    Log.e("shinEncoder", "MediaCodec encoder error", e)
-                    // Route a fatal asynchronous codec failure through the same generation-bound
-                    // delivery path as media. SrtStreamClient recognizes this sentinel and marks
-                    // the active session failed without attempting to mux an invalid access unit.
-                    deliverIfCurrent(
-                        generation,
-                        EncodedAccessUnit(
-                            data = ByteArray(0),
-                            presentationTimeUs = 0,
-                            flags = 0,
-                            encoderFailure = true,
-                        ),
-                    )
-                }
-
-                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-                    if (streamGeneration != generation) return
-                    if (preference == CodecPreference.HevcMain10 && !isHlgMain10Output(
-                            format.integerOrNull(MediaFormat.KEY_PROFILE),
-                            format.integerOrNull(MediaFormat.KEY_COLOR_STANDARD),
-                            format.integerOrNull(MediaFormat.KEY_COLOR_TRANSFER),
-                            format.integerOrNull(MediaFormat.KEY_COLOR_RANGE),
-                        )) {
-                        Log.e("shinEncoder", "Encoder did not confirm Main10 BT2020 HLG limited output: $format")
-                        deliverIfCurrent(generation, EncodedAccessUnit(ByteArray(0), 0, 0, encoderFailure = true))
-                        return
+                            EncodedAccessUnit(
+                                data = bytes,
+                                presentationTimeUs = info.presentationTimeUs,
+                                flags = info.flags,
+                            )
+                        } ?: return
+                        deliverIfCurrent(generation, accessUnit)
                     }
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
-                        format.containsKey(MediaFormat.KEY_LATENCY)
-                    ) {
-                        Log.i(
-                            "shinEncoder",
-                            "Encoder accepted latency=${format.getInteger(MediaFormat.KEY_LATENCY)} frame(s)",
-                        )
-                    }
-                    format.codecConfigBytes()?.let { config ->
+
+                    override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                        if (streamGeneration != generation) return
+                        Log.e("shinEncoder", "MediaCodec encoder error", e)
+                        // Route a fatal asynchronous codec failure through the same generation-bound
+                        // delivery path as media. SrtStreamClient recognizes this sentinel and marks
+                        // the active session failed without attempting to mux an invalid access unit.
                         deliverIfCurrent(
                             generation,
                             EncodedAccessUnit(
-                                data = config,
+                                data = ByteArray(0),
                                 presentationTimeUs = 0,
-                                flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
+                                flags = 0,
+                                encoderFailure = true,
                             ),
                         )
                     }
+
+                    override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+                        if (streamGeneration != generation) return
+                        if (preference == CodecPreference.HevcMain10 && !isHlgMain10Output(
+                                format.integerOrNull(MediaFormat.KEY_PROFILE),
+                                format.integerOrNull(MediaFormat.KEY_COLOR_STANDARD),
+                                format.integerOrNull(MediaFormat.KEY_COLOR_TRANSFER),
+                                format.integerOrNull(MediaFormat.KEY_COLOR_RANGE),
+                            )) {
+                            Log.e("shinEncoder", "Encoder did not confirm Main10 BT2020 HLG limited output: $format")
+                            deliverIfCurrent(generation, EncodedAccessUnit(ByteArray(0), 0, 0, encoderFailure = true))
+                            return
+                        }
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                            format.containsKey(MediaFormat.KEY_LATENCY)
+                        ) {
+                            Log.i(
+                                "shinEncoder",
+                                "Encoder accepted latency=${format.getInteger(MediaFormat.KEY_LATENCY)} frame(s)",
+                            )
+                        }
+                        format.codecConfigBytes()?.let { config ->
+                            deliverIfCurrent(
+                                generation,
+                                EncodedAccessUnit(
+                                    data = config,
+                                    presentationTimeUs = 0,
+                                    flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
+                                ),
+                            )
+                        }
+                    }
+                }, handler)
+                encoder.start()
+                return@synchronized
+            } catch (error: Throwable) {
+                synchronized(deliveryLock) {
+                    if (streamGeneration == generation) {
+                        streamGeneration += 1
+                    }
                 }
-            }, handler)
-            encoder.start()
-        } catch (error: Throwable) {
-            synchronized(deliveryLock) {
-                if (streamGeneration == generation) {
-                    streamGeneration += 1
+                codec = null
+                runCatching { surface?.release() }
+                surface = null
+                synchronized(callbackLock) {
+                    runCatching { encoder.stop() }
+                    runCatching { encoder.release() }
+                }
+                stopCallbackThread()
+                lastError = error
+                Log.w("shinEncoder", "Encoder candidate ${candidate.name} ($modeLabel) failed during start", error)
+                if (index == attempts.lastIndex) {
+                    throw error
                 }
             }
-            codec = null
-            runCatching { surface?.release() }
-            surface = null
-            synchronized(callbackLock) {
-                runCatching { encoder.stop() }
-                runCatching { encoder.release() }
-            }
-            stopCallbackThread()
-            throw error
         }
+        throw lastError ?: IllegalStateException("OpenStream needs a hardware $mimeType surface encoder")
     }
 
     fun stop() = synchronized(lifecycleLock) {
@@ -514,17 +542,26 @@ class MediaCodecVideoEncoder(
         fps: Int,
         bitrate: Int,
         pinnedMime: String? = null,
-    ): CandidateHints {
+    ): List<CandidateHints> {
         val mime = preference.advertisedMimeType()
         val effectiveMime = pinnedMime ?: mime
         val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-        fun findForMime(targetMime: String): CandidateHints? {
+        fun findForMime(targetMime: String): List<CandidateHints> {
             val candidates = infos.mapNotNull { candidate ->
                 if (!candidate.isEncoder ||
-                    !candidate.isHardwareAccelerated ||
-                    candidate.isSoftwareOnly ||
                     candidate.supportedTypes.none { it.equals(targetMime, true) }
                 ) {
+                    return@mapNotNull null
+                }
+                // Never silently fall back to software codecs (c2.android.* / OMX.google.*).
+                // Custom ROM vendor codecs occasionally omit isHardwareAccelerated while
+                // still reporting isSoftwareOnly == false; allow those for SDR while
+                // ranking explicitly hardware-accelerated codecs ahead of them.
+                if (candidate.isSoftwareOnly) {
+                    return@mapNotNull null
+                }
+                val hardware = candidate.isHardwareAccelerated && !candidate.isSoftwareOnly
+                if (preference == CodecPreference.HevcMain10 && !hardware) {
                     return@mapNotNull null
                 }
 
@@ -541,6 +578,9 @@ class MediaCodecVideoEncoder(
                     return@mapNotNull null
                 }
                 val encoderCapabilities = capabilities.encoderCapabilities ?: return@mapNotNull null
+                val supportsVbr = encoderCapabilities.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                )
                 // Prefer smooth hardware CBR for predictable cadence; fall back to
                 // CBR_FD (API 31+) or VBR when standard CBR is unsupported.
                 val bitrateMode = when {
@@ -551,9 +591,7 @@ class MediaCodecVideoEncoder(
                         encoderCapabilities.isBitrateModeSupported(
                             MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD,
                         ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD
-                    encoderCapabilities.isBitrateModeSupported(
-                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-                    ) -> {
+                    supportsVbr -> {
                         Log.i("shinEncoder", "${candidate.name}: CBR unsupported; falling back to VBR")
                         MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
                     }
@@ -568,14 +606,6 @@ class MediaCodecVideoEncoder(
                     videoCapabilities.areSizeAndRateSupported(width, height, fps.toDouble()) &&
                         videoCapabilities.bitrateRange.contains(bitrate)
                 }.getOrDefault(false)
-                if (!supportsTarget) {
-                    Log.d(
-                        "shinEncoder",
-                        "Skipping ${candidate.name}: cannot sustain ${width}x${height}@${fps} " +
-                            "at ${bitrate / 1_000_000} Mbps",
-                    )
-                    return@mapNotNull null
-                }
 
                 val qpSupported = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
                     runCatching {
@@ -608,31 +638,54 @@ class MediaCodecVideoEncoder(
                         .maxOfOrNull { it.level }
                 }
 
-                CandidateHints(targetMime, candidate.name, bitrateMode, qpSupported, roiSupported, optionalProfile, optionalLevel)
+                CandidateHints(
+                    targetMime,
+                    candidate.name,
+                    bitrateMode,
+                    qpSupported,
+                    roiSupported,
+                    optionalProfile,
+                    optionalLevel,
+                    hardware,
+                    supportsTarget,
+                    supportsVbr,
+                )
             }
 
-            return candidates.sortedByDescending {
-                it.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-            }.firstOrNull()
+            return candidates.sortedWith(
+                compareByDescending<CandidateHints> { it.supportsTarget }
+                    .thenByDescending { it.hardware }
+                    .thenByDescending { it.bitrateMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR },
+            )
         }
 
-        val chosen = findForMime(effectiveMime) ?: if (pinnedMime == null && preference == CodecPreference.HevcSdr) {
-            Log.w("shinEncoder", "Hardware HEVC SDR encoder unavailable; falling back to hardware AVC")
-            findForMime(MediaFormat.MIMETYPE_VIDEO_AVC)
-        } else {
-            null
+        val ranked = findForMime(effectiveMime).ifEmpty {
+            if (pinnedMime == null && preference == CodecPreference.HevcSdr) {
+                Log.w("shinEncoder", "Hardware HEVC SDR encoder unavailable; falling back to hardware AVC")
+                findForMime(MediaFormat.MIMETYPE_VIDEO_AVC)
+            } else {
+                emptyList()
+            }
         }
-        if (chosen != null) {
-            return chosen
+        if (ranked.isEmpty()) {
+            Log.e(
+                "shinEncoder",
+                "No hardware surface encoder can satisfy ${width}x${height}@${fps} " +
+                    "at ${bitrate / 1_000_000} Mbps",
+            )
+            throw IllegalStateException(
+                "OpenStream needs a hardware $mime surface encoder that supports the selected stream profile",
+            )
         }
-        Log.e(
-            "shinEncoder",
-            "No hardware surface encoder can satisfy ${width}x${height}@${fps} " +
-                "at ${bitrate / 1_000_000} Mbps",
-        )
-        throw IllegalStateException(
-            "OpenStream needs a hardware $mime encoder that supports the selected stream profile",
-        )
+        val primary = ranked.first()
+        if (!primary.hardware || !primary.supportsTarget) {
+            Log.w(
+                "shinEncoder",
+                "Using fallback hardware encoder ${primary.name} (hardwareAccelerated=${primary.hardware}, " +
+                    "verifiedProfile=${primary.supportsTarget}) for ${width}x${height}@${fps}",
+            )
+        }
+        return ranked
     }
 
     companion object {
