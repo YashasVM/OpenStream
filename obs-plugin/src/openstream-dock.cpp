@@ -1124,13 +1124,37 @@ class OpenStreamDock final : public QWidget {
     });
   }
 
+  static std::set<obs_source_t *> activeSources(obs_source_t *scene) {
+    std::set<obs_source_t *> sources;
+    if (scene) {
+      // OBS walks visible children recursively, including groups and nested scenes.
+      obs_source_enum_active_tree(scene, [](obs_source_t *, obs_source_t *child, void *data) {
+        static_cast<std::set<obs_source_t *> *>(data)->insert(child);
+      }, &sources);
+      obs_source_release(scene);
+    }
+    return sources;
+  }
+
+  void refreshTally() {
+    const auto program = activeSources(obs_frontend_get_current_scene());
+    const auto preview = activeSources(obs_frontend_preview_program_mode_active()
+                                           ? obs_frontend_get_current_preview_scene() : nullptr);
+    for (auto *source : sources_) {
+      openstream_set_tally(source, scene_tally(program.count(source), preview.count(source)));
+    }
+  }
+
   static void onObsFrontendEvent(enum obs_frontend_event event, void *data) {
     auto *self = static_cast<OpenStreamDock *>(data);
     if (!self) return;
     if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED) {
       // Invalidate worker jobs immediately, even for scenes without links.
       const auto ticket = self->scene_generation_.advance();
-      QMetaObject::invokeMethod(self, [self, ticket] { self->recallScene(ticket); }, Qt::QueuedConnection);
+      QMetaObject::invokeMethod(self, [self, ticket] {
+        self->refreshTally();
+        self->recallScene(ticket);
+      }, Qt::QueuedConnection);
 
       const auto at = openstream::iso::SessionClock::now();
       if (!self->capturing_cuts_.load()) return;
@@ -1140,6 +1164,10 @@ class OpenStreamDock final : public QWidget {
         cut.offset_us = self->timeline_->elapsed(at);
         self->timeline_->cuts.push_back(std::move(cut));
       });
+    } else if (event == OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED ||
+               event == OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED ||
+               event == OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED) {
+      QMetaObject::invokeMethod(self, [self] { self->refreshTally(); }, Qt::QueuedConnection);
     } else if (event == OBS_FRONTEND_EVENT_RECORDING_STARTED) {
       QMetaObject::invokeMethod(
           self,
@@ -2147,6 +2175,8 @@ class OpenStreamDock final : public QWidget {
         },
         this);
 
+    // Also reconcile visibility edits and newly added sources on the existing timer.
+    refreshTally();
     QStringList entries;
     for (obs_source_t *source : sources_) {
       const char *raw_name = obs_source_get_name(source);
