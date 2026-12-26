@@ -85,6 +85,12 @@ For remote framing, read `cameraControls.frameTransformSupported`, `orientationL
 
 For a wired connection, use a USB data cable, turn on **USB tethering** in Android Settings, and select **USB** under **Connect over** in the dock. **Auto** uses USB when available and can fall back to Wi-Fi.
 
+### 3. Export an ISO timeline (optional)
+
+In the dock’s **Recording** tab, select cameras and leave **Export FCPXML timeline** checked. When the last ISO recorder stops, the dock shows the path to a Final Cut Pro XML 1.10 file alongside the recordings. Each camera has its own lane. Markers name the OBS program scene and list its visible OpenStream cameras in the marker notes.
+
+Offsets use the arrival of each segment’s first keyframe at OBS. Different network delays can still affect sync. Keep the original media available when importing. Choose MP4 if your editor cannot read MKV. Editors that require legacy Final Cut Pro XML may need a converter.
+
 ---
 
 ## Features & Roadmap

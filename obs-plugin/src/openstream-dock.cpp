@@ -1,5 +1,13 @@
 #include "openstream-control-api.hpp"
 #include "control-json.hpp"
+#include "iso-timeline.hpp"
+
+#include <QDateTime>
+#include <QFileInfo>
+#include <QSaveFile>
+#include <QUrl>
+#include <atomic>
+#include <future>
 
 #include <obs-frontend-api.h>
 #include <util/bmem.h>
@@ -50,6 +58,66 @@
 namespace {
 constexpr int kSourceRefreshMs = 1500;
 constexpr int kFeedbackHoldMs = 4000;
+
+// The last reference may belong to a muxer thread. Publish the result through
+// a future so finalization never touches a widget or requires a running event loop.
+struct TimelineExport final : openstream::iso::IsoTimeline {
+  QString path;
+  std::promise<QString> result;
+
+  ~TimelineExport() {
+    const auto warning = failed_finalizations
+        ? QStringLiteral("Warning: %1 ISO file(s) failed to finalize and were excluded. ")
+              .arg(failed_finalizations)
+        : QString{};
+    // A storage cap can remove early segments before the session ends.
+    std::erase_if(clips, [](const auto &clip) {
+      return !QFileInfo(QString::fromStdString(clip.path)).isFile();
+    });
+    for (auto &clip : clips) {
+      const QFileInfo file(QString::fromStdString(clip.path));
+      clip.path = QUrl::fromLocalFile(file.absoluteFilePath()).toEncoded().toStdString();
+    }
+    if (clips.empty()) {
+      result.set_value(warning + "No ISO media available for FCPXML export.");
+      return;
+    }
+    const auto xml = openstream::iso::make_fcpxml(format, std::move(clips), cuts);
+    QSaveFile file(path);
+    const auto size = static_cast<qint64>(xml.size());
+    if (file.open(QIODevice::WriteOnly) && file.write(xml.data(), size) == size && file.commit())
+      result.set_value(warning + "Timeline: " + QDir::toNativeSeparators(path));
+    else
+      result.set_value(warning + "FCPXML export failed: " + file.errorString());
+  }
+};
+
+bool collectSceneCameras(obs_scene_t *, obs_sceneitem_t *item, void *data) {
+  if (!obs_sceneitem_visible(item)) return true;
+  auto *source = obs_sceneitem_get_source(item);
+  if (openstream_is_camera_source(source)) {
+    static_cast<QStringList *>(data)->append(QString::fromUtf8(obs_source_get_name(source)));
+  } else if (auto *nested = obs_sceneitem_is_group(item)
+                                ? obs_sceneitem_group_get_scene(item)
+                                : obs_scene_from_source(source)) {
+    obs_scene_enum_items(nested, collectSceneCameras, data);
+  }
+  return true;
+}
+
+openstream::iso::SceneCut currentSceneCut() {
+  openstream::iso::SceneCut cut{};
+  if (auto *source = obs_frontend_get_current_scene()) {
+    cut.scene = obs_source_get_name(source);
+    QStringList cameras;
+    if (auto *scene = obs_scene_from_source(source))
+      obs_scene_enum_items(scene, collectSceneCameras, &cameras);
+    cameras.removeDuplicates();
+    cut.cameras = cameras.join(", ").toStdString();
+    obs_source_release(source);
+  }
+  return cut;
+}
 
 void makeSecondary(QLabel *label) {
   // OBS 30+ themes style these classes; the font tweak keeps other themes tidy.
@@ -718,6 +786,15 @@ class OpenStreamDock final : public QWidget {
         "Automatically start and stop ISO recording for all checked OpenStream cameras "
         "whenever you start or stop recording in OBS");
     panel_layout->addWidget(iso_sync_obs_);
+    iso_export_ = new QCheckBox("Export FCPXML timeline", iso_panel_);
+    iso_export_->setToolTip("Save aligned camera lanes and program scene markers on stop");
+    panel_layout->addWidget(iso_export_);
+    iso_export_status_ = new QLabel(iso_panel_);
+    iso_export_status_->setTextFormat(Qt::PlainText);
+    iso_export_status_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    iso_export_status_->setWordWrap(true);
+    iso_export_status_->hide();
+    panel_layout->addWidget(iso_export_status_);
 
     auto *iso_settings_section = new Section("ISO settings", iso_panel_);
     auto *form = new QFormLayout(iso_settings_section->body());
@@ -806,6 +883,7 @@ class OpenStreamDock final : public QWidget {
       }
     });
     connect(iso_dir_edit_, &QLineEdit::editingFinished, this, [this] { saveIsoSettings(); });
+    connect(iso_export_, &QCheckBox::toggled, this, [this] { saveIsoSettings(); });
     connect(iso_sync_obs_, &QCheckBox::toggled, this, [this] { saveIsoSettings(); });
     connect(iso_container_combo_, &QComboBox::currentIndexChanged, this,
             [this] { saveIsoSettings(); });
@@ -848,7 +926,16 @@ class OpenStreamDock final : public QWidget {
   static void onObsFrontendEvent(enum obs_frontend_event event, void *data) {
     auto *self = static_cast<OpenStreamDock *>(data);
     if (!self) return;
-    if (event == OBS_FRONTEND_EVENT_RECORDING_STARTED) {
+    if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED) {
+      const auto at = openstream::iso::SessionClock::now();
+      if (!self->capturing_cuts_.load()) return;
+      auto cut = currentSceneCut();
+      QMetaObject::invokeMethod(self, [self, at, cut = std::move(cut)]() mutable {
+        if (!self->timeline_ || at < self->timeline_->origin || cut.scene.empty()) return;
+        cut.offset_us = self->timeline_->elapsed(at);
+        self->timeline_->cuts.push_back(std::move(cut));
+      });
+    } else if (event == OBS_FRONTEND_EVENT_RECORDING_STARTED) {
       QMetaObject::invokeMethod(
           self,
           [self] {
@@ -990,6 +1077,7 @@ class OpenStreamDock final : public QWidget {
     QSettings settings("OpenStream", "OpenStreamOBS");
     const QString saved_dir = settings.value("iso/outputDir").toString().trimmed();
     iso_dir_edit_->setText(saved_dir.isEmpty() ? defaultIsoOutputDir() : saved_dir);
+    iso_export_->setChecked(settings.value("iso/exportFcpxml", true).toBool());
     iso_sync_obs_->setChecked(settings.value("iso/syncWithObs", false).toBool());
     iso_skip_hidden_decode_->setChecked(settings.value("iso/skipHiddenDecode", true).toBool());
     iso_include_audio_->setChecked(settings.value("iso/includeAudio", true).toBool());
@@ -1011,6 +1099,7 @@ class OpenStreamDock final : public QWidget {
     if (!iso_dir_edit_) return;
     QSettings settings("OpenStream", "OpenStreamOBS");
     settings.setValue("iso/outputDir", iso_dir_edit_->text().trimmed());
+    settings.setValue("iso/exportFcpxml", iso_export_->isChecked());
     settings.setValue("iso/syncWithObs", iso_sync_obs_->isChecked());
     settings.setValue("iso/skipHiddenDecode", iso_skip_hidden_decode_->isChecked());
     settings.setValue("iso/includeAudio", iso_include_audio_->isChecked());
@@ -1019,10 +1108,28 @@ class OpenStreamDock final : public QWidget {
     settings.setValue("iso/segmentMinutes", iso_segment_combo_->currentData().toInt());
   }
 
-  OpenStreamIsoRecordConfig currentIsoConfig() const {
+  OpenStreamIsoRecordConfig currentIsoConfig() {
     OpenStreamIsoRecordConfig cfg;
     QString dir = iso_dir_edit_ ? iso_dir_edit_->text().trimmed() : QString();
     if (dir.isEmpty()) dir = defaultIsoOutputDir();
+    if (iso_export_->isChecked() && !timeline_) {
+      timeline_ = std::make_shared<TimelineExport>();
+      obs_video_info video{};
+      if (obs_get_video_info(&video) && video.fps_num && video.fps_den) {
+        timeline_->format = {static_cast<int>(video.output_width), static_cast<int>(video.output_height),
+                             static_cast<int>(video.fps_num), static_cast<int>(video.fps_den)};
+      }
+      const auto stamp = QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm-ss-zzz");
+      timeline_->path = QDir(dir).absoluteFilePath("OpenStream_ISO_" + stamp + ".fcpxml");
+      export_result_ = timeline_->result.get_future();
+      iso_export_status_->hide();
+      auto initial = currentSceneCut();
+      if (!initial.scene.empty()) timeline_->cuts.push_back(std::move(initial));
+      capturing_cuts_.store(true);
+    }
+    cfg.timeline = timeline_;
+    // Cameras added mid-session should land alongside the timeline.
+    if (timeline_) dir = QFileInfo(timeline_->path).absolutePath();
     cfg.output_dir = dir.toUtf8().constData();
     cfg.container =
         iso_container_combo_ ? iso_container_combo_->currentData().toString().toStdString() : "mkv";
@@ -1196,6 +1303,18 @@ class OpenStreamDock final : public QWidget {
     }
 
     const bool any_rec = recording_count > 0;
+    iso_export_->setEnabled(!any_rec);
+    if (!any_rec && timeline_) {
+      capturing_cuts_.store(false);
+      timeline_.reset();
+      iso_export_status_->setText("Finalizing FCPXML timeline...");
+      iso_export_status_->show();
+    }
+    if (export_result_.valid() &&
+        export_result_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      iso_export_status_->setText(export_result_.get());
+      iso_export_status_->show();
+    }
     iso_record_all_btn_->setEnabled(!sources_.empty() && (any_rec || selected_count > 0));
     iso_record_all_btn_->setText(
         any_rec ? QStringLiteral("\u25a0 Stop All ISO")
@@ -2019,6 +2138,11 @@ class OpenStreamDock final : public QWidget {
   QLabel *iso_status_label_ = nullptr;
   QPushButton *iso_record_all_btn_ = nullptr;
   QPushButton *iso_record_one_btn_ = nullptr;
+  std::atomic<bool> capturing_cuts_{false};
+  std::shared_ptr<TimelineExport> timeline_;
+  std::future<QString> export_result_;
+  QCheckBox *iso_export_ = nullptr;
+  QLabel *iso_export_status_ = nullptr;
   QCheckBox *iso_sync_obs_ = nullptr;
   QLineEdit *iso_dir_edit_ = nullptr;
   QComboBox *iso_container_combo_ = nullptr;
