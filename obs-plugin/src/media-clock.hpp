@@ -113,6 +113,12 @@ class MediaClock {
     return obs_now_ns;
   }
 
+  // Presentation delay never participates in gap detection or reanchoring.
+  static uint64_t present(uint64_t mapped_ns, uint64_t delay_ns) {
+    constexpr auto maximum = (std::numeric_limits<uint64_t>::max)();
+    return delay_ns > maximum - mapped_ns ? maximum : mapped_ns + delay_ns;
+  }
+
   uint64_t gap_count() const { return gap_count_; }
 
  private:

@@ -1,6 +1,7 @@
 #include "../src/async-control-client.hpp"
 #include "../src/iso-recorder-utils.hpp"
 #include "../src/media-clock.hpp"
+#include "../src/camera-sync.hpp"
 #include "contract_helpers.hpp"
 
 #include <atomic>
@@ -9,6 +10,66 @@
 #include <future>
 
 int main() {
+  {
+    using namespace openstream;
+    CameraSync sync;
+    int usb, wifi;
+    uint64_t now = 10'000 * kNsPerMs;
+    check(sync.update(&usb, now, 40, true, true, 0).delay_ns == 0);
+    check(sync.update(&wifi, now, 180, true, true, 0).delay_ns == 0);
+    for (int i = 1; i <= 30; ++i) {
+      now += 100 * kNsPerMs;
+      sync.update(&wifi, now, 180, true, true, 0);
+      const auto fast = sync.update(&usb, now, 40, true, true, 0);
+      check(fast.delay_ns == std::min(140, i * 5) * kNsPerMs);
+    }
+    check(sync.status(&usb, now).latency_ms + 140 == sync.status(&wifi, now).latency_ms);
+    for (int i = 0; i < 40; ++i) {
+      now += 10 * kNsPerMs;
+      sync.update(&wifi, now, 183, true, true, 0);
+      check(sync.update(&usb, now, 40, true, true, 0).delay_ns == 140 * kNsPerMs);
+    }
+    sync.remove(&wifi);
+    check(sync.status(&wifi, now).latency_ms == 0);
+    for (int i = 0; i < 3; ++i)
+      sync.update(&usb, now += 1000 * kNsPerMs, 40, true, true, 0);
+    check(sync.status(&usb, now).delay_ns == 0);
+    sync.remove(&usb);
+    sync.update(&wifi, now, 1800, false, true, 0);
+    check(sync.update(&usb, now, 40, true, true, 0).delay_ns == 500 * kNsPerMs);
+    now += 2000 * kNsPerMs;
+    check(sync.status(&wifi, now).latency_ms == 0);
+    check(sync.update(&usb, now, 40, true, true, 0).delay_ns == 0);
+    sync.remove(&usb);
+    sync.update(&wifi, now, 180, true, true, 0);
+    check(sync.update(&usb, now, 40, true, true, -15).delay_ns == 125 * kNsPerMs);
+    sync.remove(&usb);
+    check(sync.update(&usb, now, 40, true, false, 17).delay_ns == 17 * kNsPerMs);
+    sync.remove(&usb);
+    check(sync.update(&usb, now, 40, true, false, -1000).delay_ns == 0);
+    sync.remove(&usb);
+    check(sync.update(&usb, now, 40, true, false, 1000).delay_ns == 500 * kNsPerMs);
+  }
+
+  {
+    using Stream = MediaClock::Stream;
+    MediaClock clock;
+    const uint64_t now = 10'000'000'000ULL;
+    for (int i = 0; i < 1000; ++i) {
+      const int64_t pts = i * 20'000'000LL;
+      const uint64_t delay = std::min(i, 500) * 1'000'000ULL;
+      auto video = clock.map(pts, now + pts, nullptr, Stream::Video);
+      auto audio = clock.map(pts + 8'000'000, now + pts, nullptr, Stream::Audio);
+      check(MediaClock::present(*audio, delay) - MediaClock::present(*video, delay) == 8'000'000);
+    }
+    check(clock.gap_count() == 0);
+    const auto base = clock.reanchor(0, now, Stream::Video);
+    const auto audio = clock.map(8'000'000, now, nullptr, Stream::Audio);
+    check(MediaClock::present(*audio, 140'000'000) == base + 148'000'000);
+    check(clock.gap_count() == 1);
+    check(MediaClock::present(UINT64_MAX - 1, 2) == UINT64_MAX);
+  }
+
   {
     MediaClock clock;
     const uint64_t origin = 10'000'000'000ULL;

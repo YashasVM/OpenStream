@@ -45,6 +45,16 @@ struct OpenStreamConnectionStatus {
 
 OpenStreamConnectionStatus openstream_camera_connection_status(obs_source_t *source);
 
+struct OpenStreamSyncStatus {
+  bool automatic = true;
+  int manual_ms = 0;
+  double latency_ms = 0;
+  double delay_ms = 0;
+  bool measured = false;
+};
+OpenStreamSyncStatus openstream_camera_alignment(obs_source_t *source);
+void openstream_set_camera_alignment(obs_source_t *source, bool automatic, int manual_ms);
+
 void openstream_register_dock();
 void openstream_unregister_dock();
 

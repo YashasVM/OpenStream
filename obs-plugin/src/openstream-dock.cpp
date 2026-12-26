@@ -1,4 +1,5 @@
 #include "openstream-control-api.hpp"
+#include "camera-sync.hpp"
 
 #include <obs-frontend-api.h>
 #include <util/bmem.h>
@@ -40,6 +41,7 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QVariant>
 
 #include <algorithm>
 #include <cmath>
@@ -157,6 +159,34 @@ class OpenStreamDock final : public QWidget {
     transport_layout->addWidget(transport_label);
     transport_layout->addWidget(buildTransportRow(transport_panel_));
     layout->addWidget(transport_panel_);
+
+    alignment_ = new QWidget(content);
+    auto *sync_layout = new QVBoxLayout(alignment_);
+    sync_layout->setContentsMargins(0, 0, 0, 0);
+    auto *sync_controls = new QHBoxLayout();
+    auto_sync_ = new QCheckBox("Auto Sync", alignment_);
+    auto_sync_->setToolTip("Delay this camera to match the slowest active camera (up to 500 ms).");
+    manual_sync_ = new QSpinBox(alignment_);
+    manual_sync_->setRange(-openstream::kMaxSyncMs, openstream::kMaxSyncMs);
+    manual_sync_->setKeyboardTracking(false);
+    manual_sync_->setToolTip("Adjust this camera's audio and video together. Total delay is limited to 0–500 ms.");
+    sync_controls->addWidget(auto_sync_);
+    sync_controls->addStretch();
+    auto *offset_label = new QLabel("Manual Offset (ms)", alignment_);
+    offset_label->setBuddy(manual_sync_);
+    sync_controls->addWidget(offset_label);
+    sync_controls->addWidget(manual_sync_);
+    sync_layout->addLayout(sync_controls);
+    timing_ = new QLabel(alignment_);
+    makeSecondary(timing_);
+    sync_layout->addWidget(timing_);
+    layout->addWidget(alignment_);
+    const auto save_sync = [this] {
+      if (auto *source = currentSource())
+        openstream_set_camera_alignment(source, auto_sync_->isChecked(), manual_sync_->value());
+    };
+    connect(auto_sync_, &QCheckBox::toggled, this, save_sync);
+    connect(manual_sync_, &QSpinBox::valueChanged, this, save_sync);
     buildEmptyPage(content, layout);
     buildConnectPage(content, layout);
     buildConnectingPage(content, layout);
@@ -1403,6 +1433,19 @@ class OpenStreamDock final : public QWidget {
     }
     source_picker_->setVisible(sources_.size() > 1);
     settings_->setVisible(source != nullptr);
+    alignment_->setVisible(source != nullptr);
+    if (source) {
+      const auto sync = openstream_camera_alignment(source);
+      QSignalBlocker block_auto(auto_sync_);
+      QSignalBlocker block_manual(manual_sync_);
+      auto_sync_->setChecked(sync.automatic);
+      if (replace_name || !manual_sync_->hasFocus()) manual_sync_->setValue(sync.manual_ms);
+      timing_->setText(sync.latency_ms > 0
+          ? QStringLiteral("%1 latency %2 ms · Sync delay %3 ms")
+                .arg(sync.measured ? "Measured" : "Estimated")
+                .arg(qRound(sync.latency_ms)).arg(qRound(sync.delay_ms))
+          : QStringLiteral("Waiting for media"));
+    }
 
     if (!source) {
       disconnect_->hide();
@@ -1765,6 +1808,7 @@ class OpenStreamDock final : public QWidget {
         QString label = name;
         label.replace('&', "&&");
         auto *choice = new QRadioButton(label, source_picker_);
+        choice->setProperty("cameraLabel", label);
         choice->setMinimumWidth(1);
         choice->setToolTip(name.toHtmlEscaped());
         source_group_->addButton(choice, index);
@@ -1773,6 +1817,18 @@ class OpenStreamDock final : public QWidget {
         ++index;
       }
       if (auto *choice = source_group_->button(source_index_)) choice->setChecked(true);
+    }
+    for (int i = 0; i < static_cast<int>(sources_.size()); ++i) {
+      auto *choice = source_group_->button(i);
+      if (!choice) continue;
+      const auto sync = openstream_camera_alignment(sources_[i]);
+      QString label = choice->property("cameraLabel").toString();
+      if (sync.latency_ms > 0) {
+        label += QStringLiteral("  %1%2 ms + %3 ms")
+                     .arg(sync.measured ? "" : "~")
+                     .arg(qRound(sync.latency_ms)).arg(qRound(sync.delay_ms));
+      }
+      choice->setText(label);
     }
     updateSelectedSource(false);
     refreshExternalAudioSources();
@@ -1889,6 +1945,10 @@ class OpenStreamDock final : public QWidget {
   QWidget *camera_page_ = nullptr;
 
   // Connect page
+  QWidget *alignment_ = nullptr;
+  QCheckBox *auto_sync_ = nullptr;
+  QSpinBox *manual_sync_ = nullptr;
+  QLabel *timing_ = nullptr;
   QWidget *transport_panel_ = nullptr;
   QButtonGroup *transport_group_ = nullptr;
   QWidget *phones_box_ = nullptr;

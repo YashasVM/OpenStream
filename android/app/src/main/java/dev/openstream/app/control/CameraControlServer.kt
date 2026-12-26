@@ -83,6 +83,7 @@ class CameraControlServer(
     private val onSetMicOnly: (Boolean) -> MicOnlySwitchResult = {
         MicOnlySwitchResult(applied = true, micOnly = it)
     },
+    private val srtTiming: () -> Pair<Double, Double>? = { null },
     private val onError: ((String) -> Unit)? = null,
 ) {
     private val running = AtomicBoolean(false)
@@ -745,12 +746,15 @@ class CameraControlServer(
         val t1Us = if (json.has("t1Us")) {
             runCatching { strictLong(json, "t1Us") }.getOrElse { return malformedResponse("clock-sync") }
         } else 0L
+        val timing = srtTiming()
         val t3Us = monotonicBoottimeUs()
         return 200 to JSONObject()
             .put("ok", true)
             .put("t1Us", t1Us)
             .put("t2Us", t2Us)
             .put("t3Us", t3Us)
+            .put("srtRttMs", timing?.first)
+            .put("srtSendBufferMs", timing?.second)
             .toString()
     }
 

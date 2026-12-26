@@ -25,6 +25,8 @@
 #include "iso-recorder.hpp"
 #include "openstream-control-api.hpp"
 #include "media-clock.hpp"
+#include "camera-sync.hpp"
+#include <deque>
 #include "control-json.hpp"
 #include <QJsonArray>
 #include "socket-send.hpp"
@@ -1160,7 +1162,13 @@ class DiscoveryAdvertiser {
   std::atomic<bool> *busy_ = nullptr;
 };
 
+openstream::CameraSync camera_sync;
+
 struct OpenStreamSource {
+  std::atomic<bool> auto_sync{true};
+  std::atomic<int> manual_sync_ms{0};
+  std::atomic<double> srt_transport_ms{0};
+  std::atomic<uint64_t> applied_delay_ns{0};
   obs_source_t *source = nullptr;
   std::string srt_url;
   std::string device_name;
@@ -2256,6 +2264,7 @@ bool queue_clock_sync(OpenStreamSource *ctx, bool force = false) {
   return owned->sync_controls->post([owned, host, port, sync_gen] {
     int64_t best_rtt_us = INT64_MAX;
     int64_t best_offset_us = 0;
+    double transport_ms = 0;
     for (int i = 0; i < 5 && !owned->destroying.load(); ++i) {
       if (owned->clock_sync_generation.load(std::memory_order_acquire) != sync_gen) {
         return;
@@ -2276,12 +2285,16 @@ bool queue_clock_sync(OpenStreamSource *ctx, bool force = false) {
       const int64_t rtt_us = (t4_us - t1_us) - (t3_us - t2_us);
       if (rtt_us >= 0 && rtt_us < best_rtt_us) {
         best_rtt_us = rtt_us;
+        const double rtt = control_json_value(response, "srtRttMs").toDouble();
+        const double queued = control_json_value(response, "srtSendBufferMs").toDouble();
+        transport_ms = std::clamp(rtt / 2 + queued, 0.0, 2000.0);
         best_offset_us = ((t2_us - t1_us) + (t3_us - t4_us)) / 2;
       }
     }
     if (best_rtt_us != INT64_MAX) {
       std::lock_guard<std::mutex> lock(owned->settings_mutex);
       if (owned->clock_sync_generation.load(std::memory_order_acquire) == sync_gen) {
+        owned->srt_transport_ms.store(transport_ms);
         owned->clock_offset_ns.store(best_offset_us * 1000LL, std::memory_order_release);
         owned->clock_rtt_ms.store(static_cast<double>(best_rtt_us) / 1000.0,
                                   std::memory_order_release);
@@ -2559,8 +2572,7 @@ std::optional<int64_t> source_timestamp_ns(const AVFrame *frame,
   return av_rescale_q(timestamp, stream->time_base, AVRational{1, 1'000'000'000});
 }
 
-bool stream_timestamp_is_stale(uint64_t timestamp_ns) {
-  const uint64_t now_ns = os_gettime_ns();
+bool stream_timestamp_is_stale(uint64_t timestamp_ns, uint64_t now_ns) {
   return timestamp_ns < now_ns && now_ns - timestamp_ns > kMaximumMediaBacklogNs;
 }
 
@@ -2859,7 +2871,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
                         VideoDecoderHwState *video_hw_state,
                         int audio_stream_index,
                         AVCodecContext *audio_decoder_ctx,
-                        uint64_t *audio_frames_out = nullptr) {
+                        int buffer_ms, uint64_t *audio_frames_out = nullptr) {
   PacketPtr packet(av_packet_alloc());
   FramePtr frame(av_frame_alloc());
   FramePtr sw_frame(av_frame_alloc());
@@ -2892,8 +2904,38 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   MediaClock media_clock;
   uint64_t video_frames_output = 0;
   uint64_t audio_frames_output = 0;
-  uint64_t consecutive_stale_video = 0;
-  constexpr uint64_t kStaleVideoReanchorThreshold = 10;
+  struct Session {
+    OpenStreamSource *source;
+    ~Session() {
+      camera_sync.remove(source);
+      source->applied_delay_ns = 0;
+    }
+  } session{ctx};
+  struct Pending {
+    PacketPtr packet;
+    uint64_t arrival_ns;
+    uint64_t delay_ns;
+  };
+  std::deque<Pending> pending;
+  size_t pending_bytes = 0;
+  uint64_t arrival_ns = 0, delay_ns = 0, last_measurement_ns = 0;
+  double measured_ms = 0;
+  ctx->srt_transport_ms = 0;
+  ctx->measured_video_latency_ns = 0;
+  const auto presentation = [&](const AVFrame *decoded, AVStream *stream,
+                                MediaClock::Stream kind, uint64_t fallback) {
+    const auto pts = source_timestamp_ns(decoded, stream);
+    if (!pts || *pts < 0) return fallback;
+    bool gap = false;
+    auto mapped = media_clock.map(*pts, arrival_ns, &gap, kind);
+    if (gap) blog(LOG_WARNING, "[OpenStream] Media timestamp discontinuity");
+    if (!mapped) return fallback;
+    if (stream_timestamp_is_stale(*mapped, arrival_ns)) {
+      blog(LOG_WARNING, "[OpenStream] Reanchoring stale media clock");
+      mapped = media_clock.reanchor(*pts, arrival_ns, kind);
+    }
+    return MediaClock::present(*mapped, delay_ns);
+  };
   BufferRefPtr cached_hw_frames_ctx(nullptr);
   AVPixelFormat cached_transfer_fmt = AV_PIX_FMT_NONE;
   int consecutive_hw_errors = 0;
@@ -2908,7 +2950,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   bool quarantine_next_video_packet = false;
   uint64_t decoder_epoch = 0;
   uint64_t last_video_out_ns = 0;
-  std::map<int64_t, uint64_t> sei_capture_by_pts;
   int64_t keyframe_candidate_pts = AV_NOPTS_VALUE;
   uint64_t audio_clock_ns = 0;
 
@@ -2968,7 +3009,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     awaiting_clean_keyframe = true;
     keyframe_candidate_pending = false;
     keyframe_candidate_pts = AV_NOPTS_VALUE;
-    sei_capture_by_pts.clear();
     maybe_request_keyframe(ctx, reason, immediate_pli || newly_invalidated);
   };
 
@@ -3067,29 +3107,9 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         keyframe_candidate_pts = AV_NOPTS_VALUE;
       }
 
-      // Feature #5: Look up exact per-frame Camera2 capture SEI matched by frame PTS.
-      uint64_t frame_sei_capture_us = 0;
-      if (frame_to_output->pts != AV_NOPTS_VALUE) {
-        const auto sei_it = sei_capture_by_pts.find(frame_to_output->pts);
-        if (sei_it != sei_capture_by_pts.end()) {
-          frame_sei_capture_us = sei_it->second;
-          sei_capture_by_pts.erase(sei_capture_by_pts.begin(), std::next(sei_it));
-        }
-      }
       const uint64_t now_ns = os_gettime_ns();
-      uint64_t out_timestamp_ns = now_ns;
-      const int64_t lat_ns = ctx->measured_video_latency_ns.load(std::memory_order_acquire);
-      if (ctx->clock_synced.load(std::memory_order_acquire) &&
-          frame_sei_capture_us > 0 && lat_ns > 0) {
-        const int64_t obs_capture_ns =
-            static_cast<int64_t>(frame_sei_capture_us) * 1000LL -
-            ctx->clock_offset_ns.load(std::memory_order_acquire);
-        const int64_t aligned_ns = obs_capture_ns + lat_ns;
-        const int64_t drift_ns = aligned_ns - static_cast<int64_t>(now_ns);
-        if (drift_ns >= -35'000'000LL && drift_ns <= 35'000'000LL && aligned_ns > 0) {
-          out_timestamp_ns = static_cast<uint64_t>(aligned_ns);
-        }
-      }
+      uint64_t out_timestamp_ns = presentation(frame.get(), video_stream,
+                                              MediaClock::Stream::Video, now_ns);
       if (last_video_out_ns != 0 && out_timestamp_ns <= last_video_out_ns) {
         const uint64_t nudged = last_video_out_ns + 1'000'000ULL;
         if (nudged > now_ns + 40'000'000ULL) {
@@ -3152,17 +3172,12 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         return AVERROR(EINVAL);
       }
 
-      // Sample-continuous audio timeline prevents wireless burst clicks/crackles,
-      // re-anchoring cleanly if network stalls cause >80 ms drift from live clock.
-      const uint64_t now_ns = os_gettime_ns();
+      // Missing AAC timestamps continue from the preceding sample boundary.
       const uint64_t frame_duration_ns =
           static_cast<uint64_t>(audio_frame->nb_samples) * 1'000'000'000ULL /
           static_cast<uint64_t>(sample_rate);
-      if (audio_clock_ns == 0 ||
-          (now_ns > audio_clock_ns && now_ns - audio_clock_ns > 80'000'000ULL) ||
-          (audio_clock_ns > now_ns && audio_clock_ns - now_ns > 80'000'000ULL)) {
-        audio_clock_ns = now_ns;
-      }
+      audio_clock_ns = presentation(audio_frame.get(), audio_stream, MediaClock::Stream::Audio,
+                                    audio_clock_ns ? audio_clock_ns : arrival_ns + delay_ns);
 
       struct obs_source_audio obs_audio = {};
       obs_audio.samples_per_sec = sample_rate;
@@ -3193,26 +3208,71 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   };
 
   while (!ctx->stop_requested.load() && !ctx->renegotiate_requested.load()) {
-    const int read_result = av_read_frame(format_ctx, packet.get());
-    if (read_result == AVERROR_EXIT &&
-        (ctx->stop_requested.load() || ctx->renegotiate_requested.load())) {
-      break;
-    }
-    if (read_result == AVERROR(EAGAIN)) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      continue;
-    }
-    if (read_result < 0) {
-      blog(LOG_INFO,
-           "[OpenStream] SRT input ended or disconnected: %s",
-           av_error(read_result).c_str());
-      break;
+    // OBS async video is unbuffered. Hold compressed A/V together before
+    // decode, leaving ISO remux and latency sampling on the ingress side.
+    const uint64_t now = os_gettime_ns();
+    if (!pending.empty() && (now >= pending.front().arrival_ns + pending.front().delay_ns ||
+                             pending.size() >= 256 || pending_bytes >= 32 * 1024 * 1024)) {
+      auto &front = pending.front();
+      packet.swap(front.packet);
+      pending_bytes -= packet->size;
+      arrival_ns = front.arrival_ns;
+      delay_ns = std::min(front.delay_ns, now - arrival_ns);
+      pending.pop_front();
+    } else {
+      const int read_result = av_read_frame(format_ctx, packet.get());
+      if (read_result == AVERROR(EAGAIN)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+      if (read_result < 0) {
+        if (read_result != AVERROR_EXIT)
+          blog(LOG_INFO, "[OpenStream] SRT input ended or disconnected: %s", av_error(read_result).c_str());
+        break;
+      }
+      arrival_ns = os_gettime_ns();
+      const bool video = packet->stream_index == video_stream_index;
+      if (!video && packet->stream_index != audio_stream_index) {
+        av_packet_unref(packet.get());
+        continue;
+      }
+      if ((packet->flags & AV_PKT_FLAG_CORRUPT) == 0) {
+        if (video) ctx->iso_recorder.push_packet(packet.get(), true);
+        else ctx->iso_recorder.push_packet(packet.get(), false);
+        if (video && ctx->clock_synced.load()) {
+          const auto sei = parse_openstream_capture_sei(packet->data, static_cast<size_t>(packet->size));
+          if (sei && sei->capture_time_us > 0 && sei->capture_time_us <= INT64_MAX / 1000) {
+            const auto latency = double(arrival_ns) + double(ctx->clock_offset_ns.load()) -
+                                 double(sei->capture_time_us) * 1000;
+            if (latency >= 10'000'000 && latency <= 2'000'000'000) {
+              measured_ms = latency / 1'000'000;
+              last_measurement_ns = arrival_ns;
+            }
+          }
+        }
+      }
+      const bool measured = last_measurement_ns && arrival_ns - last_measurement_ns < 1'500'000'000;
+      const double transport = ctx->srt_transport_ms.load();
+      const double estimate = buffer_ms + (transport > 0 ? transport : ctx->clock_rtt_ms.load() / 2);
+      const auto timing = camera_sync.update(ctx, arrival_ns, measured ? measured_ms : estimate,
+                                             measured, ctx->auto_sync.load(), ctx->manual_sync_ms.load());
+      ctx->measured_video_latency_ns = measured ? int64_t(timing.latency_ms * 1'000'000) : 0;
+      delay_ns = timing.delay_ns;
+      if (delay_ns || !pending.empty()) {
+        PacketPtr next(av_packet_alloc());
+        if (!next) {
+          blog(LOG_ERROR, "[OpenStream] Cannot allocate sync packet");
+          break;
+        }
+        pending_bytes += packet->size;
+        pending.push_back({std::move(packet), arrival_ns, delay_ns});
+        packet = std::move(next);
+        continue;
+      }
     }
 
+    ctx->applied_delay_ns = delay_ns;
     if (video_decoder_ctx && packet->stream_index == video_stream_index) {
-      if ((packet->flags & AV_PKT_FLAG_CORRUPT) == 0) {
-        ctx->iso_recorder.push_packet(packet.get(), true);
-      }
       const bool preview_wanted =
           os_gettime_ns() <=
           ctx->preview_requested_until_ns.load(std::memory_order_relaxed);
@@ -3252,29 +3312,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         keyframe_candidate_pending = true;
         keyframe_candidate_pts = packet->pts;
       }
-      // Feature #5: Extract per-frame Camera2 capture timestamp from SEI NAL and
-      // bind it to packet->pts so decoded frames always read their own SEI.
-      if (const auto sei = parse_openstream_capture_sei(
-              packet->data, static_cast<size_t>(std::max(0, packet->size)))) {
-        if (packet->pts != AV_NOPTS_VALUE) {
-          if (sei_capture_by_pts.size() >= 32) {
-            sei_capture_by_pts.erase(sei_capture_by_pts.begin());
-          }
-          sei_capture_by_pts[packet->pts] = sei->capture_time_us;
-        }
-        if (ctx->clock_synced.load(std::memory_order_acquire) && sei->capture_time_us > 0) {
-          const int64_t obs_capture_ns =
-              static_cast<int64_t>(sei->capture_time_us) * 1000LL -
-              ctx->clock_offset_ns.load(std::memory_order_acquire);
-          const int64_t obs_now_ns = static_cast<int64_t>(os_gettime_ns());
-          const int64_t latency_ns = obs_now_ns - obs_capture_ns;
-          if (latency_ns >= 10'000'000LL && latency_ns <= 2'000'000'000LL) {
-            const int64_t prev = ctx->measured_video_latency_ns.load(std::memory_order_relaxed);
-            const int64_t smoothed = prev <= 0 ? latency_ns : (prev * 7 + latency_ns) / 8;
-            ctx->measured_video_latency_ns.store(smoothed, std::memory_order_release);
-          }
-        }
-      }
       const uint64_t epoch_before = decoder_epoch;
       int result = avcodec_send_packet(video_decoder_ctx, packet.get());
       if (result == AVERROR(EAGAIN)) {
@@ -3312,9 +3349,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       }
       drain_video();
     } else if (audio_stream_index >= 0 && packet->stream_index == audio_stream_index) {
-      if ((packet->flags & AV_PKT_FLAG_CORRUPT) == 0) {
-        ctx->iso_recorder.push_packet(packet.get(), false);
-      }
       if (!audio_decoder_ctx) {
         av_packet_unref(packet.get());
         continue;
@@ -3374,6 +3408,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
 
   while (!ctx->stop_requested.load()) {
     std::string srt_url = base_srt_url;
+    int buffer_ms = kDefaultLatencyMs;
     std::optional<PhoneDevice> reserved_phone;
     if (srt_url == "shin:auto") {
       std::optional<PhoneDevice> phone;
@@ -3443,6 +3478,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       // FFmpeg's libsrt protocol expects latency in MICROSECONDS, not ms!
       const int effective_latency_ms = std::clamp(
           std::max(phone->latency_ms, configured_latency_ms), kMinLatencyMs, kMaxLatencyMs);
+      buffer_ms = effective_latency_ms;
       srt_url = "srt://" + phone->host + ":" + std::to_string(phone->port) +
                 "?mode=caller&latency=" + std::to_string(static_cast<int64_t>(effective_latency_ms) * 1000LL);
       // Distinguish control-OK vs media-blocked: reserve can succeed on TCP
@@ -3467,6 +3503,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
         const std::string raw = srt_url.substr(val_start, val_end == std::string::npos ? std::string::npos : val_end - val_start);
         const auto parsed = std::from_chars(raw.data(), raw.data() + raw.size(), manual_ms);
         if (parsed.ec == std::errc{} && manual_ms > 0 && manual_ms <= kMaxLatencyMs) {
+          buffer_ms = manual_ms;
           srt_url.replace(val_start, raw.size(), std::to_string(static_cast<int64_t>(manual_ms) * 1000LL));
         }
       }
@@ -3633,7 +3670,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     const uint64_t reconnect_attempt_video_frames =
         decode_packets(ctx, format_ctx.get(), video_stream_index, &video_decoder_ctx,
                        &video_hw_state, audio_stream_index, audio_decoder_ctx.get(),
-                       &reconnect_attempt_audio_frames);
+                       buffer_ms, &reconnect_attempt_audio_frames);
     ctx->phone_connected = false;
     const bool renegotiating = ctx->renegotiate_requested.exchange(false);
     {
@@ -3796,6 +3833,9 @@ void openstream_update(void *data, obs_data_t *settings) {
       obs_data_set_int(settings, "listener_port", requested_port);
     }
     ctx->listener_port = requested_port;
+    ctx->auto_sync = obs_data_get_bool(settings, "auto_sync");
+    ctx->manual_sync_ms = static_cast<int>(std::clamp<long long>(
+        obs_data_get_int(settings, "manual_sync_ms"), -openstream::kMaxSyncMs, openstream::kMaxSyncMs));
     ctx->latency_ms = std::clamp(
         static_cast<int>(obs_data_get_int(settings, "latency_ms")), kMinLatencyMs, kMaxLatencyMs);
     ctx->bitrate_mbps = std::clamp(
@@ -4013,6 +4053,8 @@ void openstream_defaults(obs_data_t *settings) {
   obs_data_set_default_bool(settings, "show_advanced", false);
   obs_data_set_default_bool(settings, "manual_receive", false);
   obs_data_set_default_int(settings, "listener_port", kDefaultListenerPort);
+  obs_data_set_default_bool(settings, "auto_sync", true);
+  obs_data_set_default_int(settings, "manual_sync_ms", 0);
   obs_data_set_default_int(settings, "latency_ms", kDefaultLatencyMs);
   obs_data_set_default_int(settings, "bitrate_mbps", kDefaultBitrateMbps);
   obs_data_set_default_double(settings, "cam_zoom", 1.0);
@@ -4691,6 +4733,27 @@ bool openstream_calibrate_external_mic_sync(obs_source_t *source,
     }
   });
   return queued;
+}
+
+OpenStreamSyncStatus openstream_camera_alignment(obs_source_t *source) {
+  OpenStreamSyncStatus status;
+  forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) {
+    if (!owned) return;
+    const auto timing = camera_sync.status(owned.get(), os_gettime_ns());
+    status = {owned->auto_sync.load(), owned->manual_sync_ms.load(), timing.latency_ms,
+              double(owned->applied_delay_ns.load()) / openstream::kNsPerMs, timing.measured};
+  });
+  return status;
+}
+
+void openstream_set_camera_alignment(obs_source_t *source, bool automatic, int manual_ms) {
+  if (!openstream_is_camera_source(source)) return;
+  obs_data_t *settings = obs_source_get_settings(source);
+  if (!settings) return;
+  obs_data_set_bool(settings, "auto_sync", automatic);
+  obs_data_set_int(settings, "manual_sync_ms", manual_ms);
+  obs_source_update(source, settings);
+  obs_data_release(settings);
 }
 
 const char *openstream_camera_sync_status(obs_source_t *source) {
