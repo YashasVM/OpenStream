@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QJsonArray>
+#include <QStringList>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -44,4 +46,14 @@ inline bool frame_controls_supported(const QJsonObject &state) {
   const auto mode = state.value("orientationLock").toString();
   return state.value("frameTransformSupported").toBool() && state.value("mirror").isBool() &&
          (mode == "auto" || mode == "0" || mode == "90" || mode == "180" || mode == "270");
+}
+
+inline QStringList stabilization_modes(const QJsonObject &state) {
+  QStringList modes;
+  for (const auto value : state.value("stabilizationModes").toArray()) {
+    const auto mode = value.toString();
+    if ((mode == "auto" || mode == "off" || mode == "ois" || mode == "eis") && !modes.contains(mode))
+      modes.append(mode);
+  }
+  return modes;
 }
