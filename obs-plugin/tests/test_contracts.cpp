@@ -23,7 +23,7 @@ int main() {
       check(first && gate.isOpen());
       {
         Gate::RequestGuard second(gate);
-        check(second && gate.close());
+        check(second && gate.beginShutdown());
         std::promise<void> started;
         auto ready = started.get_future();
         drained = std::async(std::launch::async, [&gate, signal = std::move(started)]() mutable {
@@ -39,9 +39,19 @@ int main() {
     }
     check(drained.wait_for(5s) == std::future_status::ready);
     drained.get();
-    check(!gate.close());
+    // The first caller is still cleaning up hotkeys, with no requests left.
+    std::promise<void> starting;
+    auto concurrent = std::async(std::launch::async, [&] {
+      starting.set_value();
+      return gate.beginShutdown();
+    });
+    starting.get_future().wait();
+    check(concurrent.wait_for(50ms) == std::future_status::timeout);
     check(!Gate::RequestGuard(gate));
-    gate.drain();
+    gate.finishShutdown();
+    check(concurrent.wait_for(5s) == std::future_status::ready);
+    check(!concurrent.get());
+    check(!gate.beginShutdown());
   }
 
   {

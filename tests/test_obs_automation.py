@@ -14,9 +14,10 @@ def test_vendor_shutdown_guards_dispatch_and_drains_before_cleanup():
             < callback.index("return;") < callback.index("static_cast<const Request *>")
             < callback.index("dispatch(") < callback.index("obs_data_release(response)"))
     shutdown = API.split("void openstream_unregister_automation() {", 1)[1]
-    assert (shutdown.index("gate.close()") < shutdown.index("vendorRequests(false)")
-            < shutdown.rindex("gate.drain()") < shutdown.index("vendor = nullptr")
-            < shutdown.index("handler = nullptr"))
+    assert (shutdown.index("gate.beginShutdown()") < shutdown.index("vendorRequests(false)")
+            < shutdown.index("gate.drain()") < shutdown.index("vendor = nullptr")
+            < shutdown.index("handler = nullptr") < shutdown.index("obs_hotkey_unregister")
+            < shutdown.index("gate.finishShutdown()"))
     teardown = DOCK.split("void openstream_unregister_dock() {", 1)[1]
     assert teardown.index("openstream_unregister_automation()") < teardown.index("g_dock = nullptr")
 

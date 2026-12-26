@@ -9,7 +9,9 @@ namespace automation {
 class VendorRequestGate {
   mutable std::mutex mutex_;
   std::condition_variable drained_;
-  bool open_ = false;
+  std::condition_variable shutdownComplete_;
+  enum class State { Closed, Open, Closing };
+  State state_ = State::Closed;
   std::size_t inFlight_ = 0;
 
  public:
@@ -20,7 +22,7 @@ class VendorRequestGate {
    public:
     explicit RequestGuard(VendorRequestGate &gate) : gate_(gate) {
       std::lock_guard lock(gate_.mutex_);
-      admitted_ = gate_.open_;
+      admitted_ = gate_.state_ == State::Open;
       if (admitted_) ++gate_.inFlight_;
     }
     RequestGuard(const RequestGuard &) = delete;
@@ -36,19 +38,29 @@ class VendorRequestGate {
 
   void open() {
     std::lock_guard lock(mutex_);
-    open_ = true;
+    state_ = State::Open;
   }
 
   bool isOpen() const {
     std::lock_guard lock(mutex_);
-    return open_;
+    return state_ == State::Open;
   }
 
-  bool close() {
+  // Only the caller returning true owns cleanup and must call finishShutdown().
+  bool beginShutdown() {
+    std::unique_lock lock(mutex_);
+    if (state_ != State::Open) {
+      shutdownComplete_.wait(lock, [this] { return state_ != State::Closing; });
+      return false;
+    }
+    state_ = State::Closing;
+    return true;
+  }
+
+  void finishShutdown() {
     std::lock_guard lock(mutex_);
-    const bool wasOpen = open_;
-    open_ = false;
-    return wasOpen;
+    state_ = State::Closed;
+    shutdownComplete_.notify_all();
   }
 
   void drain() {

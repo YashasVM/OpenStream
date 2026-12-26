@@ -207,10 +207,7 @@ void obs_module_post_load(void) {
 void openstream_unregister_automation() {
   // obs-websocket can invoke an already copied callback after unregistration.
   // Close admission first and never hold the gate mutex across OBS calls.
-  if (!gate.close()) {
-    gate.drain();
-    return;
-  }
+  if (!gate.beginShutdown()) return;
   obs_frontend_remove_event_callback(frontendEvent, nullptr);
   vendorRequests(false);
   gate.drain();
@@ -220,4 +217,5 @@ void openstream_unregister_automation() {
     if (key.id != OBS_INVALID_HOTKEY_ID) obs_hotkey_unregister(key.id);
     key.id = OBS_INVALID_HOTKEY_ID;
   }
+  gate.finishShutdown();
 }
