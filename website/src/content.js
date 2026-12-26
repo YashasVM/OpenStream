@@ -1,4 +1,4 @@
-export const releaseVersion = "v1.4.0";
+export const releaseVersion = "v1.6.0";
 
 const repo = "https://github.com/YashasVM/OpenStream";
 const assets = `${repo}/releases/download/${releaseVersion}`;
@@ -24,7 +24,10 @@ export const ticker = [
   "Multi-cam",
   "Native Qt6 dock",
   "SRT 1.5.7",
-  "Live ABR",
+  "Live ABR + Scaling",
+  "Zero-tear OBS decode",
+  "1-click Mic Sync",
+  "Mic-Only background mode",
   "Camera2 Pro controls",
   "Screen share",
   "IRL Live",
@@ -121,11 +124,11 @@ export const transports = {
     label: "Wi-Fi",
     title: "Local network streaming.",
     body: "Keep both devices on the same LAN. Discovery finds your phone over UDP multicast and streams SRT straight to OBS. Use 5 GHz or Wi-Fi 6 for 1080p60.",
-    modes: ["720p30", "1080p30", "1080p60"],
+    modes: ["480p24 HEVC", "720p30 HEVC", "1080p30", "1080p60", "Mic Only"],
     stats: [
       ["Discovery", "UDP :51615"],
-      ["SRT buffer", "120 ms default"],
-      ["ABR", "Enabled (optional)"],
+      ["SRT buffer", "80 ms Balanced"],
+      ["ABR", "Bitrate + FPS + Res"],
     ],
   },
 };

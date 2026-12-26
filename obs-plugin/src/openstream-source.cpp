@@ -1176,12 +1176,14 @@ struct OpenStreamSource {
   int listener_port = 0;
   int latency_ms = 120;
   int bitrate_mbps = kDefaultBitrateMbps;
+  bool audio_only = false;
   bool listener_enabled = true;
   bool enabled = false;
   std::atomic<bool> listener_running = false;
   std::atomic<bool> phone_connected = false;
   std::atomic<bool> slot_busy = false;
   std::atomic<bool> stop_requested = false;
+  std::atomic<bool> renegotiate_requested = false;
   DiscoveryAdvertiser discovery;
   PhoneDiscoveryReceiver phone_discovery;
   std::thread worker;
@@ -1353,10 +1355,12 @@ void run_lifecycle_worker(OpenStreamSource *ctx) {
 bool send_control_request(const std::string &host, int port,
                           const std::string &method, const std::string &path,
                           const std::string &body,
-                          std::string *response_body_out = nullptr);
+                          std::string *response_body_out = nullptr,
+                          std::string *error_body_out = nullptr);
 bool send_control_command(const std::string &host, int port,
                           const std::string &path, const std::string &body,
-                          std::string *response_body_out = nullptr);
+                          std::string *response_body_out = nullptr,
+                          std::string *error_body_out = nullptr);
 std::optional<PhoneDevice> control_phone(OpenStreamSource *ctx);
 
 bool queue_control_command(OpenStreamSource *ctx, const std::string &path,
@@ -1388,7 +1392,8 @@ void set_slot_status(OpenStreamSource *ctx, std::string status) {
 bool send_control_request(const std::string &host, int port,
                           const std::string &method, const std::string &path,
                           const std::string &body,
-                          std::string *response_body_out) {
+                          std::string *response_body_out,
+                          std::string *error_body_out) {
   if (port < 1 || port > 65535 || body.size() > 8192 || path.empty() || path.front() != '/') {
     return false;
   }
@@ -1402,15 +1407,20 @@ bool send_control_request(const std::string &host, int port,
              reinterpret_cast<const char *>(&nodelay),
              sizeof(nodelay));
 
+  const int recv_timeout_ms = (path == "/mic-only") ? 3500 : 1000;
 #ifdef _WIN32
-  DWORD timeout = 1000;
-  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout), sizeof(timeout));
-  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeout), sizeof(timeout));
+  DWORD send_timeout = 1000;
+  DWORD recv_timeout = static_cast<DWORD>(recv_timeout_ms);
+  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recv_timeout), sizeof(recv_timeout));
+  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&send_timeout), sizeof(send_timeout));
 #else
-  timeval timeout = {};
-  timeout.tv_sec = 1;
-  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+  timeval send_timeout = {};
+  send_timeout.tv_sec = 1;
+  timeval recv_timeout = {};
+  recv_timeout.tv_sec = recv_timeout_ms / 1000;
+  recv_timeout.tv_usec = (recv_timeout_ms % 1000) * 1000;
+  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout, sizeof(recv_timeout));
+  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
 #endif
 
   sockaddr_in addr = {};
@@ -1480,10 +1490,11 @@ bool send_control_request(const std::string &host, int port,
   close_socket(sock);
 
   const size_t header_end = response.find("\r\n\r\n");
-  if (header_end == std::string::npos ||
-      (response.rfind("HTTP/1.1 200 ", 0) != 0 && response.rfind("HTTP/1.0 200 ", 0) != 0)) {
+  if (header_end == std::string::npos) {
     return false;
   }
+  const bool status_ok =
+      response.rfind("HTTP/1.1 200 ", 0) == 0 || response.rfind("HTTP/1.0 200 ", 0) == 0;
 
   // Control-channel hardening: HTTP header names are case-insensitive
   // (RFC 9110). Phones may send "content-length", "Content-length", etc.
@@ -1527,7 +1538,10 @@ bool send_control_request(const std::string &host, int port,
     return false;
   }
   const std::string response_body = response.substr(body_start, content_length);
-  if (method != "GET" && !json_bool_value(response_body, "ok").value_or(false)) {
+  if (!status_ok || (method != "GET" && !json_bool_value(response_body, "ok").value_or(false))) {
+    if (error_body_out != nullptr) {
+      *error_body_out = response_body;
+    }
     return false;
   }
   if (response_body_out != nullptr) {
@@ -1538,8 +1552,62 @@ bool send_control_request(const std::string &host, int port,
 
 bool send_control_command(const std::string &host, int port,
                           const std::string &path, const std::string &body,
-                          std::string *response_body_out) {
-  return send_control_request(host, port, "POST", path, body, response_body_out);
+                          std::string *response_body_out,
+                          std::string *error_body_out) {
+  return send_control_request(host, port, "POST", path, body, response_body_out, error_body_out);
+}
+
+bool apply_mic_only_profile(OpenStreamSource *ctx, const std::string &host, int port,
+                            bool audio_only, bool trigger_renegotiate) {
+  const std::string body = audio_only ? "{\"enabled\":true}" : "{\"enabled\":false}";
+  std::string response_body;
+  std::string error_body;
+  const bool ok = send_control_command(host, port, "/mic-only", body, &response_body, &error_body);
+  const bool applied =
+      ok &&
+      json_bool_value(response_body, "applied").value_or(true) &&
+      json_bool_value(response_body, "micOnly").value_or(audio_only) == audio_only;
+  if (applied) {
+    if (audio_only && ctx && ctx->source) {
+      obs_source_output_video(ctx->source, nullptr);
+    }
+    if (trigger_renegotiate && ctx) {
+      ctx->renegotiate_requested = true;
+    }
+    blog(LOG_INFO, "[OpenStream] Phone confirmed stream profile: %s",
+         audio_only ? "Audio Only" : "Camera + Audio");
+    return true;
+  }
+  const std::string &diag_body = !error_body.empty() ? error_body : response_body;
+  const std::string phone_error = json_string_value(diag_body, "error").value_or("");
+  // Older OpenStream Android builds (v1.4.0 and earlier) do not implement /mic-only
+  // and always stream Camera + Audio. Accept "not found" when video mode is requested
+  // so older phones stay compatible, while failing explicitly for Audio Only.
+  if (!audio_only && phone_error == "not found") {
+    blog(LOG_INFO, "[OpenStream] Phone does not expose /mic-only; assuming Camera + Audio");
+    return true;
+  }
+  const bool requires_foreground =
+      json_bool_value(diag_body, "requiresForeground").value_or(false);
+  std::string status_message;
+  if (audio_only && phone_error == "not found") {
+    status_message = "Update OpenStream on phone to use Audio Only";
+  } else if (requires_foreground) {
+    status_message = !phone_error.empty()
+                         ? phone_error
+                         : "Reopen OpenStream on phone to restore camera";
+  } else if (!phone_error.empty()) {
+    status_message = "Profile switch rejected: " + phone_error;
+  } else {
+    status_message = audio_only
+                         ? "Phone did not switch to Audio Only"
+                         : "Phone did not restore Camera + Audio";
+  }
+  blog(LOG_WARNING, "[OpenStream] %s", status_message.c_str());
+  if (ctx) {
+    set_slot_status(ctx, status_message);
+  }
+  return false;
 }
 
 void set_active_phone(OpenStreamSource *ctx, std::optional<PhoneDevice> phone) {
@@ -1804,6 +1872,7 @@ bool reserve_phone(OpenStreamSource *ctx, PhoneDevice &phone) {
     phone.reservation_token.clear();
     return false;
   }
+  bool send_audio_only = false;
   {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
     ctx->reservation_token = candidate_token;
@@ -1811,6 +1880,26 @@ bool reserve_phone(OpenStreamSource *ctx, PhoneDevice &phone) {
     ctx->reservation_token_host = phone.host;
     ctx->reservation_rebind_pending = false;
     ctx->reservation_token_expires_at = std::chrono::steady_clock::now() + kReconnectReservationWindow;
+    send_audio_only = ctx->audio_only;
+  }
+  // Always synchronize the desired profile (both true and false) so a phone
+  // with persisted Mic-Only mode restores Camera + Audio when connecting to a
+  // video source. If the phone rejects the switch (e.g., backgrounded or missing
+  // mic permission), release the reservation and preserve the phone's diagnostic
+  // status message instead of starting a mismatched stream.
+  if (!apply_mic_only_profile(ctx, phone.host, phone.control_port, send_audio_only,
+                              /*trigger_renegotiate=*/false)) {
+    queue_release_phone(ctx, phone);
+    phone.reservation_token.clear();
+    {
+      std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+      ctx->reservation_token.clear();
+      ctx->reservation_token_phone_id.clear();
+      ctx->reservation_token_host.clear();
+      ctx->reservation_rebind_pending = false;
+      ctx->reservation_token_expires_at = std::chrono::steady_clock::time_point{};
+    }
+    return false;
   }
   return true;
 }
@@ -1888,7 +1977,7 @@ video_trc obs_trc_for_frame(const AVFrame *frame) {
 
 int ffmpeg_interrupt_callback(void *opaque) {
   auto *ctx = static_cast<OpenStreamSource *>(opaque);
-  return ctx->stop_requested.load() ? 1 : 0;
+  return (ctx->stop_requested.load() || ctx->renegotiate_requested.load()) ? 1 : 0;
 }
 
 const char *openstream_get_name(void *) {
@@ -2305,21 +2394,28 @@ void external_mic_audio_capture_cb(void *param,
 bool open_video_decoder(AVFormatContext *format_ctx,
                         int *video_stream_index,
                         CodecContextPtr *decoder_ctx,
-                        VideoDecoderHwState *hw_state = nullptr) {
-  const int stream_result = avformat_find_stream_info(format_ctx, nullptr);
-  if (stream_result < 0) {
-    blog(LOG_WARNING,
-         "[OpenStream] Could not read stream info: %s",
-         av_error(stream_result).c_str());
-    return false;
+                        VideoDecoderHwState *hw_state = nullptr,
+                        bool stream_info_ready = false,
+                        bool audio_only_expected = false) {
+  if (!stream_info_ready) {
+    const int stream_result = avformat_find_stream_info(format_ctx, nullptr);
+    if (stream_result < 0) {
+      blog(LOG_WARNING,
+           "[OpenStream] Could not read stream info: %s",
+           av_error(stream_result).c_str());
+      return false;
+    }
   }
 
   const int best_stream = av_find_best_stream(
       format_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
   if (best_stream < 0) {
-    blog(LOG_WARNING,
-         "[OpenStream] No video stream found in SRT input: %s",
-         av_error(best_stream).c_str());
+    if (!audio_only_expected) {
+      blog(LOG_INFO,
+           "[OpenStream] No video stream found in SRT input: %s",
+           av_error(best_stream).c_str());
+    }
+    *video_stream_index = -1;
     return false;
   }
 
@@ -2506,8 +2602,9 @@ bool output_decoded_frame(OpenStreamSource *ctx,
         ctx->mic_sync_luma_baseline.store(next, std::memory_order_relaxed);
       } else if (ctx->mic_sync_video_ns.load(std::memory_order_acquire) == 0) {
         const double base = ctx->mic_sync_luma_baseline.load(std::memory_order_relaxed);
-        // Require a crisp optical flash (solid in-band white frame >= 235 or >= +30 luma jump).
-        if (base >= 0.0 && ((mean_y - base) >= 30.0 || mean_y >= 235.0)) {
+        // Require a crisp optical flash: either a +30 luma jump over baseline, or
+        // hitting solid white (>= 235) from a non-saturated baseline (< 220).
+        if (base >= 0.0 && ((mean_y - base) >= 30.0 || (base < 220.0 && mean_y >= 235.0))) {
           uint64_t expected = 0;
           ctx->mic_sync_video_ns.compare_exchange_strong(
               expected, os_gettime_ns(), std::memory_order_acq_rel);
@@ -2761,21 +2858,25 @@ uint64_t decode_packets(OpenStreamSource *ctx,
                         CodecContextPtr *video_decoder_ctx_ptr,
                         VideoDecoderHwState *video_hw_state,
                         int audio_stream_index,
-                        AVCodecContext *audio_decoder_ctx) {
+                        AVCodecContext *audio_decoder_ctx,
+                        uint64_t *audio_frames_out = nullptr) {
   PacketPtr packet(av_packet_alloc());
   FramePtr frame(av_frame_alloc());
   FramePtr sw_frame(av_frame_alloc());
   FramePtr audio_frame(av_frame_alloc());
-  if (!packet || !frame || !sw_frame || !audio_frame || !video_decoder_ctx_ptr || !*video_decoder_ctx_ptr) {
+  if (!packet || !frame || !sw_frame || !audio_frame ||
+      ((!video_decoder_ctx_ptr || !*video_decoder_ctx_ptr) && !audio_decoder_ctx)) {
     blog(LOG_WARNING, "[OpenStream] Could not allocate decode packet/frame");
     return 0;
   }
 
-  AVCodecContext *video_decoder_ctx = video_decoder_ctx_ptr->get();
+  AVCodecContext *video_decoder_ctx = video_decoder_ctx_ptr ? video_decoder_ctx_ptr->get() : nullptr;
   SwsContextPtr sws_ctx(nullptr);
   SwsContextPtr preview_sws_ctx(nullptr);
   std::vector<uint8_t> bgra_buffer;
-  AVStream *video_stream = format_ctx->streams[video_stream_index];
+  AVStream *video_stream = video_stream_index >= 0
+                               ? format_ctx->streams[video_stream_index]
+                               : nullptr;
   AVStream *audio_stream = audio_stream_index >= 0
                                ? format_ctx->streams[audio_stream_index]
                                : nullptr;
@@ -2903,7 +3004,8 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   };
 
   const auto drain_video = [&]() -> int {
-    while (!ctx->stop_requested.load()) {
+    if (!video_decoder_ctx) return 0;
+    while (!ctx->stop_requested.load() && !ctx->renegotiate_requested.load()) {
       const int result = avcodec_receive_frame(video_decoder_ctx, frame.get());
       if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
         return 0;
@@ -2990,7 +3092,14 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       }
       if (last_video_out_ns != 0 && out_timestamp_ns <= last_video_out_ns) {
         const uint64_t nudged = last_video_out_ns + 1'000'000ULL;
-        out_timestamp_ns = (nudged <= now_ns + 40'000'000ULL) ? nudged : now_ns;
+        if (nudged > now_ns + 40'000'000ULL) {
+          if (frame_to_output == sw_frame.get()) {
+            av_frame_unref(sw_frame.get());
+          }
+          av_frame_unref(frame.get());
+          continue;
+        }
+        out_timestamp_ns = nudged;
       }
       if (output_decoded_frame(ctx,
                                video_decoder_ctx,
@@ -3017,7 +3126,8 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   };
 
   const auto drain_audio = [&]() -> int {
-    while (!ctx->stop_requested.load()) {
+    if (!audio_decoder_ctx) return 0;
+    while (!ctx->stop_requested.load() && !ctx->renegotiate_requested.load()) {
       const int result = avcodec_receive_frame(audio_decoder_ctx, audio_frame.get());
       if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
         return 0;
@@ -3067,6 +3177,9 @@ uint64_t decode_packets(OpenStreamSource *ctx,
 
       obs_source_output_audio(ctx->source, &obs_audio);
       ++audio_frames_output;
+      if (!video_decoder_ctx && audio_frames_output == 1) {
+        set_slot_status(ctx, "Live (Audio Only)");
+      }
       if (audio_frames_output == 1 || audio_frames_output % 1000 == 0) {
         blog(LOG_INFO,
              "[OpenStream] Output %" PRIu64 " decoded audio frame(s) (%d Hz, %d ch)",
@@ -3079,9 +3192,10 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     return AVERROR_EXIT;
   };
 
-  while (!ctx->stop_requested.load()) {
+  while (!ctx->stop_requested.load() && !ctx->renegotiate_requested.load()) {
     const int read_result = av_read_frame(format_ctx, packet.get());
-    if (read_result == AVERROR_EXIT && ctx->stop_requested.load()) {
+    if (read_result == AVERROR_EXIT &&
+        (ctx->stop_requested.load() || ctx->renegotiate_requested.load())) {
       break;
     }
     if (read_result == AVERROR(EAGAIN)) {
@@ -3095,7 +3209,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       break;
     }
 
-    if (packet->stream_index == video_stream_index) {
+    if (video_decoder_ctx && packet->stream_index == video_stream_index) {
       if ((packet->flags & AV_PKT_FLAG_CORRUPT) == 0) {
         ctx->iso_recorder.push_packet(packet.get(), true);
       }
@@ -3222,6 +3336,9 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     } else {
       av_packet_unref(packet.get());
     }
+  }
+  if (audio_frames_out != nullptr) {
+    *audio_frames_out = audio_frames_output;
   }
   return video_frames_output;
 }
@@ -3393,6 +3510,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     av_dict_set_int(&options, "iptos", 0x88, 0);
     av_dict_set_int(&options, "rcvbuf", 4 * 1024 * 1024, 0);
 
+    ctx->renegotiate_requested = false;
     blog(LOG_INFO,
          "[OpenStream] Opening Android stream at %s",
          srt_url.c_str());
@@ -3402,21 +3520,26 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     av_dict_free(&options);
     if (result < 0) {
       if (!ctx->stop_requested.load()) {
+        const bool renegotiating = ctx->renegotiate_requested.exchange(false);
         blog(LOG_WARNING,
              "[OpenStream] Could not open SRT input: %s",
              av_error(result).c_str());
         avformat_close_input(&raw_format_ctx);
         if (reserved_phone.has_value()) {
-          if (is_usb_phone(*reserved_phone)) {
+          if (!renegotiating && is_usb_phone(*reserved_phone)) {
             fallback_for_phone_id = reserved_phone->instance_id;
           }
           hold_phone_for_reconnect(reserved_phone);
-          set_slot_status(ctx, "Reconnecting");
+          if (renegotiating) {
+            set_slot_status(ctx, "Switching stream profile");
+          } else {
+            set_slot_status(ctx, "Reconnecting");
+          }
           set_active_phone(ctx, reserved_phone);
         } else {
           set_active_phone(ctx, std::nullopt);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::this_thread::sleep_for(std::chrono::milliseconds(renegotiating ? 150 : 250));
         continue;
       }
       avformat_close_input(&raw_format_ctx);
@@ -3426,18 +3549,39 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     FormatContextPtr format_ctx(raw_format_ctx);
     raw_format_ctx = nullptr;
     ctx->phone_connected = true;
-    set_slot_status(ctx, "Receiving video");
+    bool expect_audio_only = false;
+    {
+      std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+      expect_audio_only = ctx->audio_only;
+    }
+    set_slot_status(ctx, expect_audio_only ? "Receiving audio" : "Receiving video");
     ctx->stale_video_frames = 0;
     ctx->stale_audio_frames = 0;
 
+    const int stream_info_result = avformat_find_stream_info(format_ctx.get(), nullptr);
     int video_stream_index = -1;
     // Declare VideoDecoderHwState BEFORE video_decoder_ctx so codec_ctx->opaque
     // outlives avcodec_free_context() on every scope exit.
     VideoDecoderHwState video_hw_state;
     CodecContextPtr video_decoder_ctx;
+    int audio_stream_index = -1;
+    CodecContextPtr audio_decoder_ctx;
     ctx->last_keyframe_request_at = std::chrono::steady_clock::time_point{};
-    if (!open_video_decoder(format_ctx.get(), &video_stream_index, &video_decoder_ctx, &video_hw_state)) {
+    if (stream_info_result >= 0) {
+      open_video_decoder(format_ctx.get(), &video_stream_index, &video_decoder_ctx,
+                         &video_hw_state, /*stream_info_ready=*/true, expect_audio_only);
+      open_audio_decoder(format_ctx.get(), &audio_stream_index, &audio_decoder_ctx);
+    } else {
+      blog(LOG_WARNING,
+           "[OpenStream] Could not read stream info: %s",
+           av_error(stream_info_result).c_str());
+    }
+
+    const bool has_video = video_stream_index >= 0 && video_decoder_ctx != nullptr;
+    const bool has_audio = audio_stream_index >= 0 && audio_decoder_ctx != nullptr;
+    if (!has_video && !has_audio) {
       ctx->phone_connected = false;
+      const bool renegotiating = ctx->renegotiate_requested.exchange(false);
       {
         std::lock_guard<std::mutex> lock(ctx->settings_mutex);
         ctx->reservation_token_expires_at =
@@ -3445,39 +3589,53 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       }
       if (reserved_phone.has_value()) {
         hold_phone_for_reconnect(reserved_phone);
-        set_slot_status(ctx, "Reconnecting");
+        if (renegotiating) {
+          set_slot_status(ctx, "Switching stream profile");
+        } else {
+          set_slot_status(ctx, "Reconnecting");
+        }
         set_active_phone(ctx, reserved_phone);
       } else {
         set_active_phone(ctx, std::nullopt);
       }
       if (!ctx->stop_requested.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::this_thread::sleep_for(std::chrono::milliseconds(renegotiating ? 150 : 250));
         continue;
       }
       break;
     }
 
-    // Request an immediate IDR frame on stream open/reconnect so OBS locks onto
-    // clean video right away without waiting up to 2-4 seconds for the next GOP.
-    maybe_request_keyframe(ctx, "decoder opened", true);
+    if (has_video) {
+      // Request an immediate IDR frame on stream open/reconnect so OBS locks onto
+      // clean video right away without waiting up to 2-4 seconds for the next GOP.
+      maybe_request_keyframe(ctx, "decoder opened", true);
+      const AVCodecParameters *codecpar =
+          format_ctx->streams[video_stream_index]->codecpar;
+      blog(LOG_INFO,
+           "[OpenStream] Receiving %dx%d video stream codec=%s%s",
+           codecpar->width,
+           codecpar->height,
+           avcodec_get_name(codecpar->codec_id),
+           has_audio ? " + audio" : "");
+    } else {
+      obs_source_output_video(ctx->source, nullptr);
+      set_slot_status(ctx, "Receiving audio");
+      const AVCodecParameters *audio_par =
+          format_ctx->streams[audio_stream_index]->codecpar;
+      blog(LOG_INFO,
+           "[OpenStream] Receiving audio-only stream codec=%s, %d Hz, %d ch",
+           avcodec_get_name(audio_par->codec_id),
+           audio_par->sample_rate,
+           audio_par->ch_layout.nb_channels);
+    }
 
-    int audio_stream_index = -1;
-    CodecContextPtr audio_decoder_ctx;
-    open_audio_decoder(format_ctx.get(), &audio_stream_index, &audio_decoder_ctx);
-
-    const AVCodecParameters *codecpar =
-        format_ctx->streams[video_stream_index]->codecpar;
-    blog(LOG_INFO,
-         "[OpenStream] Receiving %dx%d video stream codec=%s%s",
-         codecpar->width,
-         codecpar->height,
-         avcodec_get_name(codecpar->codec_id),
-         audio_stream_index >= 0 ? " + audio" : "");
-
+    uint64_t reconnect_attempt_audio_frames = 0;
     const uint64_t reconnect_attempt_video_frames =
         decode_packets(ctx, format_ctx.get(), video_stream_index, &video_decoder_ctx,
-                       &video_hw_state, audio_stream_index, audio_decoder_ctx.get());
+                       &video_hw_state, audio_stream_index, audio_decoder_ctx.get(),
+                       &reconnect_attempt_audio_frames);
     ctx->phone_connected = false;
+    const bool renegotiating = ctx->renegotiate_requested.exchange(false);
     {
       std::lock_guard<std::mutex> lock(ctx->settings_mutex);
       ctx->reservation_token_expires_at =
@@ -3485,13 +3643,20 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     }
     if (reconnect_attempt_video_frames >= kReconnectRecoveryVideoFrames) {
       reset_reconnect_episode();
+    } else if (!has_video && reconnect_attempt_audio_frames >= kReconnectRecoveryVideoFrames) {
+      reset_reconnect_episode();
     }
     if (!ctx->stop_requested.load()) {
       hold_phone_for_reconnect(reserved_phone);
-      set_slot_status(ctx, "Reconnecting");
-      blog(LOG_INFO, "[OpenStream] Holding %s for reconnect",
-           ctx->slot_label.c_str());
-      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      if (renegotiating) {
+        set_slot_status(ctx, "Switching stream profile");
+      } else {
+        set_slot_status(ctx, "Reconnecting");
+      }
+      blog(LOG_INFO, "[OpenStream] Holding %s for %s",
+           ctx->slot_label.c_str(),
+           renegotiating ? "profile switch" : "reconnect");
+      std::this_thread::sleep_for(std::chrono::milliseconds(renegotiating ? 150 : 250));
       continue;
     }
     if (reserved_phone.has_value()) {
@@ -3610,6 +3775,10 @@ void openstream_start_worker(OpenStreamSource *ctx) {
 void openstream_update(void *data, obs_data_t *settings) {
   auto *ctx = static_cast<OpenStreamSource *>(data);
   bool should_start = false;
+  bool audio_only_changed = false;
+  bool next_audio_only = false;
+  bool previous_audio_only = false;
+  std::optional<PhoneDevice> active_phone_for_mic;
   {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
     // Older saved scenes only have listener_enabled. An explicit enabled
@@ -3655,6 +3824,14 @@ void openstream_update(void *data, obs_data_t *settings) {
         (selected_phone && selected_phone[0] != '\0') ? selected_phone : PhoneDiscoveryReceiver::kAutoPhoneId;
     ctx->connection_transport =
         normalize_transport(obs_data_get_string(settings, "connection_transport"));
+    const char *profile_raw = obs_data_get_string(settings, "stream_profile");
+    next_audio_only = (profile_raw && std::string(profile_raw) == "audio_only");
+    if (next_audio_only != ctx->audio_only) {
+      previous_audio_only = ctx->audio_only;
+      ctx->audio_only = next_audio_only;
+      audio_only_changed = true;
+      active_phone_for_mic = ctx->active_phone;
+    }
     // Legacy phone manual-connect is an SRT caller. It needs an actual OBS
     // listener; automatic pairing instead calls the phone's SRT listener.
     ctx->srt_url = obs_data_get_bool(settings, "manual_receive")
@@ -3697,6 +3874,49 @@ void openstream_update(void *data, obs_data_t *settings) {
     obs_data_set_string(settings, "pairing_hint", ctx->pairing_hint.c_str());
     obs_data_set_string(settings, "pairing_url", ctx->pairing_url.c_str());
     should_start = ctx->enabled;
+  }
+  if (audio_only_changed && active_phone_for_mic.has_value()) {
+    const std::string host = active_phone_for_mic->host;
+    const int port = active_phone_for_mic->control_port;
+    const auto owned_ctx = lookup_source_context_by_raw(ctx);
+    const bool queued = ctx->camera_controls->post(
+        [owned_ctx, host, port, next_audio_only, previous_audio_only] {
+          if (!owned_ctx) return;
+          const bool ok = apply_mic_only_profile(
+              owned_ctx.get(), host, port, next_audio_only,
+              /*trigger_renegotiate=*/true);
+          if (!ok) {
+            bool reverted = false;
+            {
+              std::lock_guard<std::mutex> lock(owned_ctx->settings_mutex);
+              if (owned_ctx->audio_only == next_audio_only) {
+                owned_ctx->audio_only = previous_audio_only;
+                reverted = true;
+              }
+            }
+            if (reverted && owned_ctx->source && !owned_ctx->destroying.load()) {
+              obs_data_t *current_settings = obs_source_get_settings(owned_ctx->source);
+              if (current_settings) {
+                obs_data_set_string(
+                    current_settings, "stream_profile",
+                    previous_audio_only ? "audio_only" : "video");
+                obs_data_release(current_settings);
+              }
+            }
+          }
+        });
+    if (!queued) {
+      blog(LOG_WARNING, "[OpenStream] Profile switch dropped: control queue is full or stopping");
+      {
+        std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+        if (ctx->audio_only == next_audio_only) {
+          ctx->audio_only = previous_audio_only;
+        }
+        ctx->slot_status = "Profile switch busy; try again";
+      }
+      obs_data_set_string(settings, "stream_profile", previous_audio_only ? "audio_only" : "video");
+      obs_data_set_string(settings, "slot_status", "Profile switch busy; try again");
+    }
   }
   if (should_start) {
     queue_lifecycle_request(lookup_source_context_by_raw(ctx), true);
@@ -3786,6 +4006,7 @@ void openstream_defaults(obs_data_t *settings) {
   obs_data_set_default_string(settings, "srt_url", "shin:auto");
   obs_data_set_default_string(settings, "selected_phone_id", PhoneDiscoveryReceiver::kAutoPhoneId);
   obs_data_set_default_string(settings, "connection_transport", kTransportAuto);
+  obs_data_set_default_string(settings, "stream_profile", "video");
   obs_data_set_default_string(settings, "phone_target_hint", "Open OpenStream on your phone to pair");
   obs_data_set_default_string(settings, "pairing_hint", "Open OpenStream on your phone and choose this OBS computer over Wi-Fi or USB tethering.");
   obs_data_set_default_string(settings, "pairing_url", "shin://connect");
@@ -3861,6 +4082,14 @@ obs_properties_t *openstream_properties(void *data) {
       transport_list,
       "USB needs a USB data cable and USB tethering turned on in Android Settings. "
       "Automatic uses USB when the phone is plugged in and falls back to Wi-Fi.");
+
+  obs_property_t *profile_list = obs_properties_add_list(
+      slot_group, "stream_profile", "Stream profile", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+  obs_property_list_add_string(profile_list, "Camera + Audio (Video)", "video");
+  obs_property_list_add_string(profile_list, "Audio Only (Mic Only)", "audio_only");
+  obs_property_set_long_description(
+      profile_list,
+      "Audio Only turns off the phone camera and streams only the phone microphone in the background.");
 
   obs_property_t *phone_list = obs_properties_add_list(
       slot_group, "selected_phone_id", "Discovered phones", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);

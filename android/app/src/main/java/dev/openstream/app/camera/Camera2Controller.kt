@@ -52,6 +52,41 @@ internal fun previewFocusPoint(x: Float, y: Float, sensorOrientation: Int, displ
     }
 }
 
+internal fun selectPreferredLogicalBackCameraId(
+    candidates: List<Pair<String, Int>>,
+): String? {
+    if (candidates.isEmpty()) return null
+    // Camera "0" is the standard Android default back camera. Custom ROMs often
+    // expose vendor SAT/bokeh logical IDs (e.g. "20", "21") with more physical IDs
+    // that reject third-party capture sessions.
+    candidates.firstOrNull { it.first == "0" }?.let { return it.first }
+    return candidates.minWithOrNull(
+        compareBy<Pair<String, Int>> { it.first.toIntOrNull() ?: Int.MAX_VALUE }
+            .thenByDescending { it.second },
+    )?.first
+}
+
+internal fun selectNormalBackCameraId(
+    orderedIds: List<String>,
+    sortedByFocal: List<Pair<String, Float>>,
+    hasWideFocalSpread: (Float, Float) -> Boolean,
+): String? {
+    if (sortedByFocal.isEmpty()) return null
+    if (sortedByFocal.size == 1) return sortedByFocal.first().first
+    // When 3+ back cameras are exposed (common on custom ROMs that unhide macro/depth
+    // aux sensors), prefer standard primary camera "0" or the first back camera in
+    // cameraIdList order rather than blindly picking sortedByFocal[1].
+    if (sortedByFocal.size >= 3) {
+        if ("0" in orderedIds) return "0"
+        return orderedIds.firstOrNull() ?: sortedByFocal[1].first
+    }
+    return if (hasWideFocalSpread(sortedByFocal[0].second, sortedByFocal[1].second)) {
+        sortedByFocal[0].first
+    } else {
+        sortedByFocal[1].first
+    }
+}
+
 internal data class CameraCropRegion(val left: Int, val top: Int, val right: Int, val bottom: Int)
 
 /** Build a centered crop in active-array coordinates (which need not start at 0,0). */
@@ -99,6 +134,7 @@ class Camera2Controller(
     private var streamingSurface: Surface? = null
     private var streamingHdr = false
     private var exclusiveStreamingOutput = false
+    private var triedExclusiveFallback = false
     @Volatile var onStreamingFailure: ((String) -> Unit)? = null
     @Volatile var onStreamingStarted: (() -> Unit)? = null
     /** Feature #7: Throttled (~6 Hz) hero face bounding box callback for Encoder ROI QP priority. */
@@ -108,6 +144,7 @@ class Camera2Controller(
     @Volatile var streamAspectRatio: Float = 16f / 9f
     @Volatile var sensorUsesRealtimeClock: Boolean = true
         private set
+    @Volatile var onPreviewFailure: ((String) -> Unit)? = null
 
     fun selectedCameraId(): String = synchronized(lifecycleLock) { selectCameraId(lensProvider()) }
     private var activeCameraId: String? = null
@@ -119,6 +156,9 @@ class Camera2Controller(
     private var desiredRunning = false
     private var recoveryCallback: CameraManager.AvailabilityCallback? = null
     private var inUseRetries = 0
+    private var fallbackCameraId: String? = null
+    private val failedCameraIds = mutableSetOf<String>()
+    private var activeRequestTemplate: Int = CameraDevice.TEMPLATE_PREVIEW
 
     // Zoom state
     private var currentZoomRatio = 1.0f
@@ -291,15 +331,20 @@ class Camera2Controller(
             return listOf(CameraLens.Back)
         }
 
-        // Collect all back-facing cameras with their focal lengths
-        data class CamInfo(val id: String, val characteristics: CameraCharacteristics, val focalLength: Float, val facing: Int)
-        val cameras = cameraIds.mapNotNull { id ->
+        // Collect all back-facing cameras with their focal lengths.
+        // Filter out non-backward-compatible aux sensors (depth, IR, monochrome)
+        // that custom ROMs often expose in cameraIdList.
+        data class CamInfo(val id: String, val characteristics: CameraCharacteristics, val focalLength: Float, val facing: Int, val backwardCompatible: Boolean)
+        val allCameras = cameraIds.mapNotNull { id ->
             try {
                 val chars = manager.getCameraCharacteristics(id)
                 val facing = chars.get(CameraCharacteristics.LENS_FACING) ?: return@mapNotNull null
                 val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
                 val focal = focalLengths?.firstOrNull() ?: 0f
-                CamInfo(id, chars, focal, facing)
+                val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                val backwardCompatible = caps == null ||
+                    CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE in caps
+                CamInfo(id, chars, focal, facing, backwardCompatible)
             } catch (error: CameraAccessException) {
                 Log.w(TAG, "Skipping camera $id during enumeration", error)
                 null
@@ -311,9 +356,10 @@ class Camera2Controller(
                 null
             }
         }
+        val cameras = allCameras.filter { it.backwardCompatible }.ifEmpty { allCameras }
 
         val backCams = cameras.filter { it.facing == CameraCharacteristics.LENS_FACING_BACK }
-            .sortedBy { it.focalLength }
+        val backCamsByFocal = backCams.sortedBy { it.focalLength }
         val frontCams = cameras.filter { it.facing == CameraCharacteristics.LENS_FACING_FRONT }
 
         val logical = logicalBackCamera(backCams.map { it.id to it.characteristics })
@@ -334,19 +380,19 @@ class Camera2Controller(
                     CameraLens("$label camera", label, CameraLens.Back.facing, cameraId = id, zoomRatio = ratio)
                 }
             }.distinctBy { it.shortLabel }
-        } else if (backCams.size >= 3) {
+        } else if (backCamsByFocal.size >= 3) {
             result.add(CameraLens.BackUltrawide)
             result.add(CameraLens.Back)
             result.add(CameraLens.BackTelephoto)
-        } else if (backCams.size == 2) {
-            if (hasWideFocalSpread(backCams[0].focalLength, backCams[1].focalLength)) {
+        } else if (backCamsByFocal.size == 2) {
+            if (hasWideFocalSpread(backCamsByFocal[0].focalLength, backCamsByFocal[1].focalLength)) {
                 result.add(CameraLens.Back)
                 result.add(CameraLens.BackTelephoto)
             } else {
                 result.add(CameraLens.BackUltrawide)
                 result.add(CameraLens.Back)
             }
-        } else if (backCams.isNotEmpty()) {
+        } else if (backCamsByFocal.isNotEmpty()) {
             result.add(CameraLens.Back)
         }
 
@@ -361,12 +407,16 @@ class Camera2Controller(
         cameras: List<Pair<String, CameraCharacteristics>>,
     ): Triple<String, CameraCharacteristics, ClosedFloatingPointRange<Float>>? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        return cameras.mapNotNull { (id, chars) ->
+        val eligible = cameras.mapNotNull { (id, chars) ->
             if (chars.physicalCameraIds.size < 2) return@mapNotNull null
             val range = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: return@mapNotNull null
             if (range.lower > 1f || range.upper < 1f) return@mapNotNull null
             Triple(id, chars, range.lower..range.upper)
-        }.maxByOrNull { it.second.physicalCameraIds.size }
+        }
+        val preferredId = selectPreferredLogicalBackCameraId(
+            eligible.map { it.first to it.second.physicalCameraIds.size },
+        ) ?: return null
+        return eligible.firstOrNull { it.first == preferredId }
     }
 
     private fun focalScale(chars: CameraCharacteristics): Float {
@@ -392,8 +442,9 @@ class Camera2Controller(
         ensureThread()
         cancelCameraRecoveryLocked()
         val desiredLens = lensProvider()
-        val desiredId = runCatching { selectCameraId(desiredLens) }.getOrElse { error ->
+        val desiredId = fallbackCameraId ?: runCatching { selectCameraId(desiredLens) }.getOrElse { error ->
             Log.w(TAG, "No camera available for lens $desiredLens; preview deferred", error)
+            onPreviewFailure?.invoke("No camera available")
             return
         }
 
@@ -467,9 +518,13 @@ class Camera2Controller(
                         device.close()
                         val failedStreaming = streamingSurface != null
                         closeCamera()
+                        if (tryFallbackToPrimaryCameraLocked(desiredId)) return
                         if (failedStreaming && onStreamingFailure != null) onStreamingFailure?.invoke("Camera error: $error")
-                        else if (error != CameraDevice.StateCallback.ERROR_CAMERA_DISABLED) {
-                            watchForCameraAvailability(desiredId)
+                        else {
+                            onPreviewFailure?.invoke("Camera error ($error) on camera $desiredId")
+                            if (error != CameraDevice.StateCallback.ERROR_CAMERA_DISABLED) {
+                                watchForCameraAvailability(desiredId)
+                            }
                         }
                         if (error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ||
                             error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE
@@ -483,12 +538,15 @@ class Camera2Controller(
             Log.e(TAG, "Camera permission was revoked while opening $desiredId", security)
             closeCamera()
             if (streamingSurface != null) onStreamingFailure?.invoke("Camera permission revoked")
+            else onPreviewFailure?.invoke("Camera permission revoked")
         } catch (error: Exception) {
             Log.e(TAG, "Could not open camera $desiredId", error)
             closeCamera()
+            if (tryFallbackToPrimaryCameraLocked(desiredId)) return
             if (streamingSurface != null && onStreamingFailure != null) {
                 onStreamingFailure?.invoke("Could not open camera")
             } else {
+                onPreviewFailure?.invoke("Could not open camera $desiredId: ${error.message ?: error.javaClass.simpleName}")
                 watchForCameraAvailability(desiredId)
                 if (error is CameraAccessException &&
                     (error.reason == CameraAccessException.CAMERA_IN_USE ||
@@ -513,6 +571,9 @@ class Camera2Controller(
             }
 
             activeLens = lens
+            fallbackCameraId = null
+            failedCameraIds.clear()
+            triedExclusiveFallback = false
             activeCameraId = newId
             currentZoomRatio = lens.zoomRatio
             torchEnabled = false
@@ -531,6 +592,7 @@ class Camera2Controller(
             check(!hdr || Build.VERSION.SDK_INT >= 33) { "HLG capture requires Android 13" }
             streamingHdr = hdr
             exclusiveStreamingOutput = hdr || exclusiveOutput
+            triedExclusiveFallback = false
             streamingSurface = encodedSurface
             if (camera == null) {
                 startPreview()
@@ -548,6 +610,7 @@ class Camera2Controller(
             // Always restore targetFps so reconnects never inherit a reduced dynamic FPS.
             dynamicFps = targetFps
             selectFpsRange(availableFpsRanges, targetFps)?.let { captureFpsRange = it }
+            triedExclusiveFallback = false
             if (camera != null) {
                 createSession()
             }
@@ -563,6 +626,8 @@ class Camera2Controller(
             streamingSurface = null
             streamingHdr = false
             exclusiveStreamingOutput = false
+            triedExclusiveFallback = false
+            failedCameraIds.clear()
             quitCameraThreadLocked()
         }
     }
@@ -596,9 +661,12 @@ class Camera2Controller(
             if (clamped == dynamicFps) return
             dynamicFps = clamped
             val chosen = selectFpsRange(availableFpsRanges, clamped)
-            if (chosen != null && chosen != captureFpsRange) {
+            val rangeChanged = chosen != null && chosen != captureFpsRange
+            if (rangeChanged) {
                 captureFpsRange = chosen
-                Log.i(TAG, "Dynamic FPS updated to ${chosen.lower}-${chosen.upper} for ${clamped}fps target")
+                Log.i(TAG, "Dynamic FPS updated to ${chosen!!.lower}-${chosen.upper} for ${clamped}fps target")
+            }
+            if (rangeChanged || proState.exposureTimeNs != null) {
                 rebuildRepeatingRequest()
             }
         }
@@ -857,15 +925,24 @@ class Camera2Controller(
                             return
                         }
                         session = captureSession
-                        // This controller feeds a video stream even while it is
-                        // preview-only. Some multi-camera HALs do not implement
-                        // TEMPLATE_PREVIEW for every physical camera (Samsung's
-                        // telephoto camera returns -38), but do support the
-                        // record template. Keeping one template also avoids a
-                        // capture behavior change when a stream starts/stops.
-                        val template = CameraDevice.TEMPLATE_RECORD
+                        // Prefer TEMPLATE_RECORD when streaming and TEMPLATE_PREVIEW when preview-only,
+                        // falling back to TEMPLATE_PREVIEW on custom ROM HALs that reject TEMPLATE_RECORD.
                         runCatching {
-                            val request = device.createCaptureRequest(template).apply {
+                            val template = if (encoded != null) {
+                                CameraDevice.TEMPLATE_RECORD
+                            } else {
+                                CameraDevice.TEMPLATE_PREVIEW
+                            }
+                            var resolvedTemplate = template
+                            val builder = runCatching {
+                                device.createCaptureRequest(template)
+                            }.getOrElse { recordError ->
+                                Log.w(TAG, "Capture template $template unavailable on ${device.id}; falling back to TEMPLATE_PREVIEW", recordError)
+                                resolvedTemplate = CameraDevice.TEMPLATE_PREVIEW
+                                device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                            }
+                            activeRequestTemplate = resolvedTemplate
+                            val request = builder.apply {
                                 if (!exclusiveStreamingOutput) addTarget(checkNotNull(preview))
                                 if (encoded != null) {
                                     addTarget(encoded)
@@ -886,6 +963,7 @@ class Camera2Controller(
                             } else {
                                 captureSession.setRepeatingRequest(request, null, handler)
                             }
+                            failedCameraIds.clear()
                             if (encoded != null) onStreamingStarted?.invoke()
                         }.onFailure { error ->
                             if (sessionGeneration.get() == generation && camera === device) {
@@ -952,14 +1030,52 @@ class Camera2Controller(
             } else {
                 Log.e(TAG, message)
             }
+            if (streamingSurface != null && !exclusiveStreamingOutput && !triedExclusiveFallback) {
+                Log.w(TAG, "Dual preview+encoder session rejected on camera $cameraId; retrying encoder-only output")
+                triedExclusiveFallback = true
+                exclusiveStreamingOutput = true
+                createSession()
+                return
+            }
+            if (tryFallbackToPrimaryCameraLocked(cameraId)) return
             if (streamingSurface != null && onStreamingFailure != null) {
                 closeCamera()
                 onStreamingFailure?.invoke(message)
             } else {
                 closeCamera()
+                onPreviewFailure?.invoke("$message (camera $cameraId)")
                 watchForCameraAvailability(cameraId)
             }
         }
+    }
+
+    /**
+     * On custom ROMs, logical/aux camera IDs (e.g. "20", "21") can fail to open
+     * or configure a capture session. Fall back once to a primary camera that
+     * matches the requested lens facing (verifying LENS_FACING before selecting "0").
+     */
+    private fun tryFallbackToPrimaryCameraLocked(failedCameraId: String): Boolean {
+        failedCameraIds.add(failedCameraId)
+        val manager = cameraManager ?: return false
+        val expectedFacing = if (activeLens?.isFrontFacing == true) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        val candidateIds = runCatching { manager.cameraIdList.toList() }.getOrDefault(emptyList())
+        val matchingIds = candidateIds.filter { id ->
+            id !in failedCameraIds && runCatching {
+                manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == expectedFacing
+            }.getOrDefault(false)
+        }
+        val fallbackId = matchingIds.firstOrNull { it == "0" } ?: matchingIds.firstOrNull() ?: return false
+        Log.w(TAG, "Camera $failedCameraId failed; falling back to matching camera $fallbackId")
+        fallbackCameraId = fallbackId
+        triedExclusiveFallback = false
+        closeCamera()
+        startPreviewLocked()
+        return true
     }
 
     private fun applyZoom(builder: CaptureRequest.Builder) {
@@ -1097,7 +1213,9 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it))
             if (aeRegionsAvailable) builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it))
         }
-        builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, state.exposureCompensation)
+        if (caps.exposureMin < caps.exposureMax) {
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, state.exposureCompensation)
+        }
         if (caps.aeLock) builder.set(CaptureRequest.CONTROL_AE_LOCK, state.aeLocked)
         if (caps.awbLock) builder.set(CaptureRequest.CONTROL_AWB_LOCK, state.awbLocked)
         if (state.whiteBalanceMode in caps.whiteBalanceModes) builder.set(CaptureRequest.CONTROL_AWB_MODE, state.whiteBalanceMode)
@@ -1123,10 +1241,16 @@ class Camera2Controller(
             Log.w(TAG, "Deferring camera request rebuild until encoder surface is valid")
             return
         }
-        val template = if (encoded != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+        val template = if (encoded != null) activeRequestTemplate else CameraDevice.TEMPLATE_PREVIEW
 
         runCatching {
-            val request = device.createCaptureRequest(template).apply {
+            val request = runCatching {
+                device.createCaptureRequest(template)
+            }.getOrElse { recordError ->
+                Log.w(TAG, "Rebuild template $template unavailable on ${device.id}; falling back to TEMPLATE_PREVIEW", recordError)
+                activeRequestTemplate = CameraDevice.TEMPLATE_PREVIEW
+                device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            }.apply {
                 if (!exclusiveStreamingOutput) addTarget(checkNotNull(preview))
                 if (encoded != null) addTarget(encoded)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
@@ -1201,7 +1325,7 @@ class Camera2Controller(
             return activeCameraId
                 ?: throw IllegalStateException("No cameras available on this device")
         }
-        val candidates = cameraIds.filter { id ->
+        val allCandidates = cameraIds.filter { id ->
             try {
                 manager.getCameraCharacteristics(id)
                     .get(CameraCharacteristics.LENS_FACING) == lens.facing
@@ -1216,6 +1340,13 @@ class Camera2Controller(
                 false
             }
         }
+        val candidates = allCandidates.filter { id ->
+            runCatching {
+                val caps = manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                caps == null || CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE in caps
+            }.getOrDefault(true)
+        }.ifEmpty { allCandidates }
 
         if (candidates.isEmpty()) {
             Log.w(TAG, "No camera matches lens $lens; using ${cameraIds.first()}")
@@ -1224,7 +1355,7 @@ class Camera2Controller(
         if (candidates.size == 1 || lens.isFrontFacing) return candidates.first()
 
         data class CamCandidate(val id: String, val characteristics: CameraCharacteristics, val focalLength: Float)
-        val sorted = candidates.mapNotNull { id ->
+        val ordered = candidates.mapNotNull { id ->
             try {
                 val chars = manager.getCameraCharacteristics(id)
                 val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
@@ -1239,28 +1370,24 @@ class Camera2Controller(
                 Log.w(TAG, "Skipping camera $id while selecting lens $lens", error)
                 null
             }
-        }.sortedBy { it.focalLength }
+        }
+        val sorted = ordered.sortedBy { it.focalLength }
         if (sorted.isEmpty()) {
             return activeCameraId ?: candidates.first()
         }
         if (lens == CameraLens.Back) {
-            logicalBackCamera(sorted.map { it.id to it.characteristics })?.let { return it.first }
+            logicalBackCamera(ordered.map { it.id to it.characteristics })?.let { return it.first }
         }
 
         return when (lens.focalHint) {
             CameraLens.FocalHint.Ultrawide -> sorted.first().id
             CameraLens.FocalHint.Telephoto -> sorted.last().id
             CameraLens.FocalHint.Normal -> {
-                if (sorted.size >= 3) {
-                    sorted[1].id
-                } else if (sorted.size == 2) {
-                    // Mirrored with availableLenses(): a wide focal spread advertises
-                    // Back+Tele, so Normal takes the short end; a narrow spread
-                    // advertises Ultrawide+Back, so Normal takes the long end.
-                    if (hasWideFocalSpread(sorted[0].focalLength, sorted[1].focalLength)) sorted[0].id else sorted[1].id
-                } else {
-                    sorted.first().id
-                }
+                selectNormalBackCameraId(
+                    orderedIds = ordered.map { it.id },
+                    sortedByFocal = sorted.map { it.id to it.focalLength },
+                    hasWideFocalSpread = ::hasWideFocalSpread,
+                ) ?: sorted.first().id
             }
         }
     }

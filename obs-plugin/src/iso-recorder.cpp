@@ -383,6 +383,9 @@ bool IsoRecorder::open_output_file_locked_writer(
     const StreamTemplate &tmpl,
     uint64_t generation) {
   close_output_file_writer();
+  if (segment_index == 0) {
+    prior_segments_duration_ms_ = 0;
+  }
   if (!tmpl.valid || !tmpl.video_par) {
     return false;
   }

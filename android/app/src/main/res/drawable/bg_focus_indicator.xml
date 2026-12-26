@@ -1,7 +1,36 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android"
-    android:shape="rectangle">
-    <corners android:radius="12dp" />
-    <solid android:color="#26000000" />
-    <stroke android:width="2dp" android:color="#FFFFFFFF" />
-</shape>
+<!-- os.yash0.in AF corner brackets (.cam-c) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="56dp"
+    android:height="56dp"
+    android:viewportWidth="56"
+    android:viewportHeight="56">
+    <!-- Top-left -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFF8A3D"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="square"
+        android:pathData="M4,15V4H15" />
+    <!-- Top-right -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFF8A3D"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="square"
+        android:pathData="M41,4H52V15" />
+    <!-- Bottom-left -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFF8A3D"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="square"
+        android:pathData="M4,41V52H15" />
+    <!-- Bottom-right -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFF8A3D"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="square"
+        android:pathData="M41,52H52V41" />
+</vector>

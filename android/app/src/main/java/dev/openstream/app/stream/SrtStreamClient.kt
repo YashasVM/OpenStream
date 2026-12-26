@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 data class StreamStats(
     val accessUnitsSent: Long = 0,
+    val audioAccessUnitsSent: Long = 0,
     val keyframesSent: Long = 0,
     val bytesSent: Long = 0,
     val sendFailures: Long = 0,
@@ -96,6 +97,7 @@ class SrtStreamClient : EncodedMediaSink {
     val stats: StreamStats
         get() = StreamStats(
             accessUnitsSent = accessUnitsSent.get(),
+            audioAccessUnitsSent = audioAccessUnitsSent.get(),
             keyframesSent = keyframesSent.get(),
             bytesSent = bytesSent.get(),
             sendFailures = sendFailures.get(),
@@ -103,6 +105,7 @@ class SrtStreamClient : EncodedMediaSink {
         )
 
     private val accessUnitsSent = AtomicLong()
+    private val audioAccessUnitsSent = AtomicLong()
     private val keyframesSent = AtomicLong()
     private val bytesSent = AtomicLong()
     private val sendFailures = AtomicLong()
@@ -183,16 +186,32 @@ class SrtStreamClient : EncodedMediaSink {
         ).takeIf { isCurrentSessionGeneration(generation) }
     }
 
-    fun connect(url: String, codecMime: String, width: Int, height: Int, fps: Int) {
+    fun connect(
+        url: String,
+        codecMime: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        audioOnly: Boolean = false,
+    ) {
         require(url.startsWith("srt://")) { "shin V1 expects an SRT URL" }
         synchronized(operationLock) {
             establishSession("connection") { generation ->
+                SrtNativeBridge.setAudioOnly(audioOnly, generation)
                 connectToResolvedAddress(boundUrl(url), codecMime, width, height, fps, generation)
             }
         }
     }
 
-    fun listen(url: String, codecMime: String, width: Int, height: Int, fps: Int) {
+    fun listen(
+        url: String,
+        codecMime: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        audioOnly: Boolean = false,
+        shouldContinue: () -> Boolean = { true },
+    ) {
         require(url.startsWith("srt://")) { "shin expects an SRT URL" }
         synchronized(operationLock) {
             // Caller and listener share one native SRT transport. establishSession()
@@ -201,8 +220,17 @@ class SrtStreamClient : EncodedMediaSink {
             // survive into the new session. Callers must not start a second
             // listen without going through establishSession/disconnect.
             establishSession("listener") { generation ->
+                if (!shouldContinue()) return@establishSession false
+                SrtNativeBridge.setAudioOnly(audioOnly, generation)
                 SrtNativeBridge.listen(boundUrl(url), codecMime, width, height, fps, generation)
             }
+        }
+    }
+
+    fun setAudioOnly(audioOnly: Boolean) {
+        val generation = synchronized(stateLock) { sessionGeneration.get() }
+        if (generation > 0L) {
+            SrtNativeBridge.setAudioOnly(audioOnly, generation)
         }
     }
 
@@ -280,7 +308,20 @@ class SrtStreamClient : EncodedMediaSink {
             accessUnit.flags,
             generation,
         )
-        if (!sent) {
+        val isCodecConfig = (accessUnit.flags and BUFFER_FLAG_CODEC_CONFIG) != 0
+        if (sent) {
+            if (!isCodecConfig) {
+                synchronized(stateLock) {
+                    if (sessionGeneration.get() == generation) {
+                        audioAccessUnitsSent.incrementAndGet()
+                        bytesSent.addAndGet(accessUnit.data.size.toLong())
+                        lastPresentationTimeUs.updateAndGet { current ->
+                            maxOf(current, accessUnit.presentationTimeUs)
+                        }
+                    }
+                }
+            }
+        } else {
             markNativeSendFailure(generation)
         }
         return SrtSendResult(sent, generation, recoveryRequired = !sent)
@@ -379,6 +420,7 @@ class SrtStreamClient : EncodedMediaSink {
 
     private fun resetStats() {
         accessUnitsSent.set(0)
+        audioAccessUnitsSent.set(0)
         keyframesSent.set(0)
         bytesSent.set(0)
         sendFailures.set(0)
@@ -451,6 +493,9 @@ private object SrtNativeBridge {
     fun beginSession(sessionGeneration: Long) {
         guardOr(Unit) { nativeBeginSession(sessionGeneration) }
     }
+    fun setAudioOnly(audioOnly: Boolean, sessionGeneration: Long) {
+        guardOr(Unit) { nativeSetAudioOnly(audioOnly, sessionGeneration) }
+    }
     fun connect(
         url: String,
         codecMime: String,
@@ -503,6 +548,7 @@ private object SrtNativeBridge {
         guardOr(null) { nativeStats(sessionGeneration)?.takeIf { it.size == 5 } }
 
     private external fun nativeBeginSession(sessionGeneration: Long)
+    private external fun nativeSetAudioOnly(audioOnly: Boolean, sessionGeneration: Long)
     private external fun nativeConnect(
         url: String,
         codecMime: String,
