@@ -183,6 +183,7 @@ void IsoRecorder::stop() {
     return;
   }
   waiting_for_keyframe_.store(false, std::memory_order_release);
+  config_.timeline.reset();
   ++generation_;
   cv_.notify_one();
 }
@@ -193,6 +194,7 @@ void IsoRecorder::shutdown() {
     std::lock_guard<std::mutex> lock(mutex_);
     armed_.store(false, std::memory_order_release);
     waiting_for_keyframe_.store(false, std::memory_order_release);
+    config_.timeline.reset();
     shutdown_requested_ = true;
     ++generation_;
     clear_queue_locked();
@@ -241,6 +243,10 @@ void IsoRecorder::on_stream_opened(const AVStream *video_stream,
       stream_template_.audio_par = nullptr;
     }
   }
+  const auto rate = video_stream->avg_frame_rate.num > 0
+                        ? video_stream->avg_frame_rate : video_stream->r_frame_rate;
+  stream_template_.fps_num = rate.num;
+  stream_template_.fps_den = rate.den;
   stream_template_.valid = true;
   if (armed_.load(std::memory_order_acquire)) {
     ++generation_;
@@ -290,7 +296,9 @@ void IsoRecorder::push_packet(const AVPacket *packet, bool is_video) {
     dropped_packets_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  queue_.push_back(QueuedPacket{cloned, is_video, generation_});
+  const auto offset_us = config_.timeline && is_video && (packet->flags & AV_PKT_FLAG_KEY)
+                             ? config_.timeline->elapsed(SessionClock::now()) : 0;
+  queue_.push_back(QueuedPacket{cloned, is_video, generation_, offset_us});
   queued_bytes_ += pkt_size;
   cv_.notify_one();
 }
@@ -347,6 +355,8 @@ void IsoRecorder::prune_storage_if_needed(const std::string &output_dir,
 }
 
 void IsoRecorder::close_output_file_writer() {
+  int trailer_result = 0;
+  int close_result = 0;
   if (aac_bsf_) {
     av_bsf_free(&aac_bsf_);
     aac_bsf_ = nullptr;
@@ -354,15 +364,24 @@ void IsoRecorder::close_output_file_writer() {
   if (out_ctx_) {
     if (rebaser_.is_anchored()) {
       prior_segments_duration_ms_ += rebaser_.duration_ms();
-      av_write_trailer(out_ctx_);
+      trailer_result = av_write_trailer(out_ctx_);
     }
     if (out_ctx_->oformat && !(out_ctx_->oformat->flags & AVFMT_NOFILE) &&
         out_ctx_->pb) {
-      avio_closep(&out_ctx_->pb);
+      close_result = avio_closep(&out_ctx_->pb);
     }
     avformat_free_context(out_ctx_);
     out_ctx_ = nullptr;
   }
+  if (trailer_result < 0 || close_result < 0) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_error_ = "Could not finalize ISO file: " +
+                  av_err_string(trailer_result < 0 ? trailer_result : close_result);
+  }
+  if (active_timeline_)
+    active_timeline_->finish_clip(std::move(active_clip_), trailer_result, close_result);
+  active_timeline_.reset();
+  active_clip_ = {};
   if (!active_output_path_.empty()) {
     unregister_active_path(active_output_path_);
     active_output_path_.clear();
@@ -497,7 +516,7 @@ bool IsoRecorder::open_output_file_locked_writer(
   return true;
 }
 
-void IsoRecorder::write_packet_writer(AVPacket *pkt,
+void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
                                       bool is_video,
                                       const OpenStreamIsoRecordConfig &cfg,
                                       const std::string &camera_label,
@@ -546,6 +565,11 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt,
     }
   }
 
+  if (cfg.timeline && !active_timeline_) {
+    active_timeline_ = cfg.timeline;
+    active_clip_ = {camera_label, active_output_path_, offset_us, 0, out_audio_index_ >= 0,
+                    tmpl.video_par->width, tmpl.video_par->height, tmpl.fps_num, tmpl.fps_den};
+  }
   const int out_index = is_video ? out_video_index_ : out_audio_index_;
   if (out_index < 0) {
     av_packet_free(&pkt);
@@ -616,12 +640,23 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt,
     return;
   }
 
+  // av_interleaved_write_frame consumes the packet, including its duration.
+  const auto frame_us = is_video && active_timeline_
+                            ? to_microseconds(pkt->duration, out_stream->time_base) : 0;
   const int write_ret = av_interleaved_write_frame(out_ctx_, pkt);
   av_packet_free(&pkt);
   if (write_ret < 0) {
     std::lock_guard<std::mutex> lock(mutex_);
     last_error_ = "Write error: " + av_err_string(write_ret);
     return;
+  }
+  if (is_video && active_timeline_) {
+    const auto &fmt = active_timeline_->format;
+    const auto fallback = tmpl.fps_num > 0 && tmpl.fps_den > 0
+                              ? 1'000'000LL * tmpl.fps_den / tmpl.fps_num
+                              : 1'000'000LL * fmt.fps_den / fmt.fps_num;
+    active_clip_.duration_us = std::max<int64_t>(
+        active_clip_.duration_us, rebased.pts_us + (frame_us > 0 ? frame_us : fallback));
   }
   bytes_written_.fetch_add(pkt_bytes, std::memory_order_relaxed);
   duration_ms_.store(prior_segments_duration_ms_ + rebaser_.duration_ms(),
@@ -666,6 +701,8 @@ void IsoRecorder::writer_loop() {
                                       stream_template_.video_par) >= 0) {
             local_tmpl.video_tb_num = stream_template_.video_tb_num;
             local_tmpl.video_tb_den = stream_template_.video_tb_den;
+            local_tmpl.fps_num = stream_template_.fps_num;
+            local_tmpl.fps_den = stream_template_.fps_den;
             local_tmpl.valid = true;
           }
         }
@@ -717,7 +754,7 @@ void IsoRecorder::writer_loop() {
       continue;
     }
 
-    write_packet_writer(item.pkt, item.is_video, cfg_copy, label_copy,
+    write_packet_writer(item.pkt, item.offset_us, item.is_video, cfg_copy, label_copy,
                         stamp_copy, local_tmpl, current_gen);
   }
 }

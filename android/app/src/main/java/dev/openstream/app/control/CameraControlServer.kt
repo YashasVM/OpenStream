@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.util.Log
 import dev.openstream.app.camera.Camera2Controller
 import dev.openstream.app.camera.CameraLens
+import dev.openstream.app.stream.SafetyStatus
 import dev.openstream.app.stream.StreamConfig
 import org.json.JSONException
 import org.json.JSONArray
@@ -76,7 +77,7 @@ class CameraControlServer(
     private val onSyncPulse: (Int) -> Long? = { null },
     private val onReservationCommitted: () -> Unit = {},
     private val sessionProvider: () -> JSONObject = { JSONObject() },
-    private val batteryTemperatureProvider: () -> Double? = { null },
+    private val safetyProvider: () -> SafetyStatus? = { null },
     private val onRelease: (String) -> Boolean,
     private val onIdentify: (String, String) -> Unit,
     private val micOnlyProvider: () -> Boolean = { false },
@@ -297,7 +298,9 @@ class CameraControlServer(
             // the envelope {"ok":false,"error":...} plus the legacy
             // unauthorized/busy/stale flags for compatibility.
             val (statusCode, response) = when {
-                method == "GET" && path == "/status" -> 200 to handleStatus()
+                method == "GET" && path == "/status" ->
+                    if (isAuthorizedController(controllerAddress)) 200 to handleStatus()
+                    else 401 to unauthorizedControlResponse()
                 method == "POST" && path == "/camera" -> handleCamera(body, controllerAddress)
                 method == "POST" && path == "/zoom" -> handleZoom(body, controllerAddress)
                 method == "POST" && path == "/torch" -> handleTorch(body, controllerAddress)
@@ -372,8 +375,18 @@ class CameraControlServer(
             .put("micOnly", micOnlyProvider())
             .put("reservedBy", reservationProvider().orEmpty())
             .put("cameraControls", cameraControlsJson(camera))
-        batteryTemperatureProvider()?.takeIf { it.isFinite() }?.let {
-            json.put("batteryTemperatureC", it)
+        safetyProvider()?.let { safety ->
+            json.put("thermalStatus", safety.thermalStatus)
+                .put("thermalHeadroom", safety.thermalHeadroom?.toDouble())
+                .put("thermalTier", safety.tier.name.lowercase())
+                .put("batteryTemperatureC", safety.batteryTemperatureC)
+                .put("batteryPercent", safety.batteryPercent)
+                .put("charging", safety.charging)
+                .put("safetyEnabled", safety.enabled)
+                .put("autoDimmed", safety.autoDimmed)
+                .put("bitrateCapBps", safety.bitrateCapBps)
+                .put("capRejected", safety.capRejected)
+                .put("safetyWarning", safety.warning)
         }
         return json.toString()
     }

@@ -48,6 +48,7 @@ class SettingsActivity : Activity() {
     private lateinit var adaptiveSwitch: Switch
     private var audioInputKey: String? = null
     private lateinit var audioInput: TextView
+    private lateinit var safetySwitch: Switch
     private lateinit var microphoneSwitch: Switch
     private var safeZone = SafeZone.OFF
     private lateinit var safeZoneButton: TextView
@@ -102,6 +103,7 @@ class SettingsActivity : Activity() {
         adaptiveSwitch = findViewById(R.id.settingsAdaptive)
         audioInput = findViewById(R.id.settingsAudioInput)
         audioInput.setOnClickListener { chooseAudioInput() }
+        safetySwitch = findViewById(R.id.settingsSafety)
         microphoneSwitch = findViewById(R.id.settingsMicrophone)
         crosshairSwitch = findViewById(R.id.settingsCrosshair)
         safeZoneButton = findViewById(R.id.settingsSafeZone)
@@ -448,6 +450,7 @@ class SettingsActivity : Activity() {
         renderInput()
         findViewById<Switch>(R.id.settingsHighPass).isChecked = prefs.getBoolean(KEY_HIGH_PASS, false)
         findViewById<Switch>(R.id.settingsLimiter).isChecked = prefs.getBoolean(KEY_LIMITER, false)
+        safetySwitch.isChecked = prefs.getBoolean(KEY_SAFETY, true)
         microphoneSwitch.isChecked = prefs.getBoolean(KEY_MICROPHONE_ENABLED, true)
         safeZone = SafeZone.fromPreference(prefs.getString(KEY_SAFE_ZONE, null))
         safeZoneButton.text = "Safe zone · ${safeZone.label}"
@@ -504,6 +507,7 @@ class SettingsActivity : Activity() {
             .putString(KEY_AUDIO_INPUT, audioInputKey)
             .putBoolean(KEY_HIGH_PASS, findViewById<Switch>(R.id.settingsHighPass).isChecked)
             .putBoolean(KEY_LIMITER, findViewById<Switch>(R.id.settingsLimiter).isChecked)
+            .putBoolean(KEY_SAFETY, safetySwitch.isChecked)
             .putBoolean(KEY_MICROPHONE_ENABLED, microphoneSwitch.isChecked || entry.isMicOnly)
             .putBoolean(KEY_MIC_ONLY_MODE, entry.isMicOnly)
             .putString(KEY_SAFE_ZONE, safeZone.name)
@@ -574,6 +578,7 @@ class SettingsActivity : Activity() {
         const val KEY_AUDIO_INPUT = "audio_input"
         const val KEY_HIGH_PASS = "audio_high_pass"
         const val KEY_LIMITER = "audio_limiter"
+        const val KEY_SAFETY = "thermal_safety"
         const val KEY_MICROPHONE_ENABLED = "microphone_enabled"
         const val KEY_LATENCY_CUSTOM = "latency_custom"
         const val KEY_MIC_ONLY_MODE = "mic_only_mode"
