@@ -110,7 +110,7 @@ class AdaptiveBitrateController(
 
     fun update(sample: SrtTelemetry, nowMs: Long): Int? = evaluate(sample, nowMs).bitrate
 
-    fun evaluate(sample: SrtTelemetry, nowMs: Long): AdaptiveDecision {
+    fun evaluate(sample: SrtTelemetry, nowMs: Long, safetyCap: Int? = null): AdaptiveDecision {
         if (!sample.rttMs.isFinite() || sample.rttMs < 0 ||
             !sample.sendBufferMs.isFinite() || sample.sendBufferMs < 0 ||
             sample.sentPackets < 0 || sample.lostPackets < 0 ||
@@ -196,6 +196,10 @@ class AdaptiveBitrateController(
             windowRetrans = 0L
         }
 
+        // A cap alone leaves the network target intact. Back off from the actual
+        // output and avoid probing bandwidth the encoder cannot send.
+        val rateLimit = safetyCap?.coerceIn(minBitrate, maxBitrate) ?: maxBitrate
+        val effectiveRate = minOf(currentBitrate, rateLimit)
         val anyDrops = srtDropsDelta > 0 || queueDropsDelta > 0
         val estimatedCapBps = if (sample.estimatedBandwidthMbps > 0.2) {
             (sample.estimatedBandwidthMbps * 1_000_000.0 * 0.72).toLong()
@@ -207,13 +211,13 @@ class AdaptiveBitrateController(
         val headroom = estimatedCapBps != Long.MAX_VALUE && estimatedCapBps >= maxBitrate
         val shifted = sample.rttMs > maxOf(60.0, baselineRtt * 1.4) &&
             sent > 0 && lostDelta == 0L && retransDelta == 0L && !sample.needsKeyframe &&
-            sample.queuedBytes < currentBitrate / 80 && sample.sendBufferMs <= sample.rttMs + 15.0
+            sample.queuedBytes < effectiveRate / 80 && sample.sendBufferMs <= sample.rttMs + 15.0
         val wasStable = nowMs - healthySinceMs >= FAST_RECOVERY_WINDOW_MS
         if (!shifted || anyDrops) {
             shiftedSamples = 0
             // A lone loss still gets the normal emergency cut. Only a previously
             // sustained full rate can be restored, after separate clean samples.
-            restoreUntilMs = if (shifted && headroom && wasStable && currentBitrate == maxBitrate &&
+            restoreUntilMs = if (shifted && headroom && wasStable && effectiveRate == maxBitrate &&
                 srtDropsDelta == 1L && queueDropsDelta == 0L
             ) nowMs + PROBE_SETTLE_MS else Long.MIN_VALUE
         } else {
@@ -238,9 +242,9 @@ class AdaptiveBitrateController(
         val sendBufferRising = sample.sendBufferMs > previousSendBufferMs + 15.0
         previousSendBufferMs = sample.sendBufferMs
 
-        val severeQueueBytes = maxOf(64_000L, currentBitrate.toLong() / 8L / 4L)
-        val moderateQueueBytes = maxOf(32_000L, currentBitrate.toLong() / 8L / 6L)
-        val healthyQueueBytes = maxOf(16_000L, currentBitrate.toLong() / 8L / 10L)
+        val severeQueueBytes = maxOf(64_000L, effectiveRate.toLong() / 8L / 4L)
+        val moderateQueueBytes = maxOf(32_000L, effectiveRate.toLong() / 8L / 6L)
+        val healthyQueueBytes = maxOf(16_000L, effectiveRate.toLong() / 8L / 10L)
 
         val severe = anyDrops || loss >= 0.06 || excessBufferMs >= 130.0 ||
             sample.queuedBytes >= severeQueueBytes ||
@@ -277,10 +281,10 @@ class AdaptiveBitrateController(
         val sinceChange = if (lastChangeMs == Long.MIN_VALUE) Long.MAX_VALUE else nowMs - lastChangeMs
         // Undo a recent increase at the first sign of queue growth. Severe
         // congestion still takes the normal emergency cut, even mid-probe.
-        val failedProbe = rateBeforeProbe > 0 && sinceChange <= PROBE_SETTLE_MS &&
+        val failedProbe = rateBeforeProbe in 1 until effectiveRate && sinceChange <= PROBE_SETTLE_MS &&
             !severe && (moderate || earlyDelayWarning)
         val nextBitrate = when {
-            confirmedShift && healthy && nowMs <= restoreUntilMs && currentBitrate * 2L >= maxBitrate -> {
+            confirmedShift && healthy && rateLimit == maxBitrate && nowMs <= restoreUntilMs && effectiveRate * 2L >= maxBitrate -> {
                 restoreUntilMs = Long.MIN_VALUE
                 congestionCeilingBitrate = maxBitrate
                 maxBitrate
@@ -291,19 +295,19 @@ class AdaptiveBitrateController(
                 rateBeforeProbe
             }
             severe && sinceChange >= PANIC_COOLDOWN_MS -> {
-                congestionCeilingBitrate = minOf(congestionCeilingBitrate, (currentBitrate.toLong() * 85 / 100).toInt().coerceAtLeast(minBitrate))
-                val halved = currentBitrate.toLong() / 2L
+                congestionCeilingBitrate = minOf(congestionCeilingBitrate, (effectiveRate.toLong() * 85 / 100).toInt().coerceAtLeast(minBitrate))
+                val halved = effectiveRate.toLong() / 2L
                 minOf(halved, estimatedCapBps).coerceIn(minBitrate.toLong(), maxBitrate.toLong()).toInt()
             }
             moderate && badSamples >= 1 && sinceChange >= MODERATE_COOLDOWN_MS -> {
-                congestionCeilingBitrate = minOf(congestionCeilingBitrate, (currentBitrate.toLong() * 92 / 100).toInt().coerceAtLeast(minBitrate))
-                val cut = currentBitrate.toLong() * 72L / 100L
+                congestionCeilingBitrate = minOf(congestionCeilingBitrate, (effectiveRate.toLong() * 92 / 100).toInt().coerceAtLeast(minBitrate))
+                val cut = effectiveRate.toLong() * 72L / 100L
                 minOf(cut, estimatedCapBps).coerceIn(minBitrate.toLong(), maxBitrate.toLong()).toInt()
             }
             earlyDelayWarning && badSamples >= 2 && sinceChange >= EARLY_COOLDOWN_MS -> {
-                (currentBitrate.toLong() * 88L / 100L).coerceIn(minBitrate.toLong(), maxBitrate.toLong()).toInt()
+                (effectiveRate.toLong() * 88L / 100L).coerceIn(minBitrate.toLong(), maxBitrate.toLong()).toInt()
             }
-            healthy && currentBitrate < maxBitrate && nowMs >= retryProbeAfterMs -> {
+            healthy && currentBitrate < rateLimit && nowMs >= retryProbeAfterMs -> {
                 val belowCeiling = currentBitrate < (congestionCeilingBitrate.toLong() * 85L / 100L)
                 // Two clean increases give evidence the path has opened up.
                 // Accelerate only with bandwidth headroom or no estimate.
@@ -322,7 +326,7 @@ class AdaptiveBitrateController(
                     } else {
                         maxOf(75_000L, currentBitrate.toLong() * 6L / 100L)
                     }
-                    val target = (currentBitrate.toLong() + step).coerceAtMost(maxBitrate.toLong())
+                    val target = (currentBitrate.toLong() + step).coerceAtMost(rateLimit.toLong())
                     // If probing past the prior ceiling cleanly, gradually lift the ceiling.
                     if (target > congestionCeilingBitrate) {
                         congestionCeilingBitrate = target.toInt()

@@ -43,6 +43,7 @@ class SettingsActivity : Activity() {
     private lateinit var inputLatency: EditText
     private lateinit var inputListeningPort: EditText
     private lateinit var adaptiveSwitch: Switch
+    private lateinit var safetySwitch: Switch
     private lateinit var microphoneSwitch: Switch
     private var safeZone = SafeZone.OFF
     private lateinit var safeZoneButton: TextView
@@ -95,6 +96,7 @@ class SettingsActivity : Activity() {
         inputLatency = findViewById(R.id.settingsLatency)
         inputListeningPort = findViewById(R.id.settingsListeningPort)
         adaptiveSwitch = findViewById(R.id.settingsAdaptive)
+        safetySwitch = findViewById(R.id.settingsSafety)
         microphoneSwitch = findViewById(R.id.settingsMicrophone)
         crosshairSwitch = findViewById(R.id.settingsCrosshair)
         safeZoneButton = findViewById(R.id.settingsSafeZone)
@@ -413,6 +415,7 @@ class SettingsActivity : Activity() {
         }.takeIf { it >= 0 } ?: 1
         updateSelectedProfileUi()
         adaptiveSwitch.isChecked = prefs.getBoolean(KEY_ADAPTIVE_BITRATE, true)
+        safetySwitch.isChecked = prefs.getBoolean(KEY_SAFETY, true)
         microphoneSwitch.isChecked = prefs.getBoolean(KEY_MICROPHONE_ENABLED, true)
         safeZone = SafeZone.fromPreference(prefs.getString(KEY_SAFE_ZONE, null))
         safeZoneButton.text = "Safe zone · ${safeZone.label}"
@@ -466,6 +469,7 @@ class SettingsActivity : Activity() {
             .putBoolean(KEY_LATENCY_CUSTOM, inputLatency.text.toString().trim().isNotEmpty())
             .putInt(KEY_LISTENING_PORT, listenPort)
             .putBoolean(KEY_ADAPTIVE_BITRATE, adaptiveSwitch.isChecked)
+            .putBoolean(KEY_SAFETY, safetySwitch.isChecked)
             .putBoolean(KEY_MICROPHONE_ENABLED, microphoneSwitch.isChecked || entry.isMicOnly)
             .putBoolean(KEY_MIC_ONLY_MODE, entry.isMicOnly)
             .putString(KEY_SAFE_ZONE, safeZone.name)
@@ -533,6 +537,7 @@ class SettingsActivity : Activity() {
         const val KEY_LISTENING_PORT = "listening_port"
         const val KEY_VIDEO_QUALITY = "video_quality"
         const val KEY_ADAPTIVE_BITRATE = "adaptive_bitrate"
+        const val KEY_SAFETY = "thermal_safety"
         const val KEY_MICROPHONE_ENABLED = "microphone_enabled"
         const val KEY_LATENCY_CUSTOM = "latency_custom"
         const val KEY_MIC_ONLY_MODE = "mic_only_mode"
