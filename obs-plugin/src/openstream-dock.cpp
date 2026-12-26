@@ -1432,7 +1432,8 @@ class OpenStreamDock final : public QWidget {
       pending_phone_.clear();
       setDot("#3fb950", "Receiving video");
       QStringList detail;
-      detail << QStringLiteral("Live");
+      detail << (status.message.starts_with("Live") ? QString::fromStdString(status.message)
+                                                    : QStringLiteral("Live"));
       if (!status.phone.empty()) detail << QString::fromStdString(status.phone);
       if (!status.phone_transport.empty()) {
         detail << (status.phone_transport == "usb" ? QStringLiteral("USB")
