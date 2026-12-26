@@ -1,5 +1,6 @@
 package dev.openstream.app.audio
 
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.log10
@@ -16,9 +17,12 @@ internal class PcmProcessor(sampleRate: Int, private val channels: Int) {
     private val feedback = 2 * gain - 1
     @Volatile var highPass = false
     @Volatile var limiter = false
-    @Volatile var peakDb = FLOOR_DB
+    private val window = AtomicLong()
+
+    // Only the HUD thread reads these values, after polling.
+    var peakDb = FLOOR_DB
         private set
-    @Volatile var rmsDb = FLOOR_DB
+    var rmsDb = FLOOR_DB
         private set
 
     fun process(bytes: ByteArray, length: Int, muted: Boolean) {
@@ -31,8 +35,7 @@ internal class PcmProcessor(sampleRate: Int, private val channels: Int) {
         val count = length / 2
         if (muted || count == 0) {
             if (muted) bytes.fill(0, 0, length)
-            peakDb = FLOOR_DB
-            rmsDb = FLOOR_DB
+            if (count > 0) accumulate(0, 0L, count)
             return
         }
         var peak = 0
@@ -57,8 +60,30 @@ internal class PcmProcessor(sampleRate: Int, private val channels: Int) {
             peak = maxOf(peak, abs(sample))
             energy += sample.toLong() * sample
         }
-        peakDb = db(peak.toDouble())
-        rmsDb = db(sqrt(energy.toDouble() / count))
+        accumulate(peak, energy, count)
+    }
+
+    // One CAS publishes a whole frame. If the HUD drains the window concurrently,
+    // retry against the empty window so the frame belongs to exactly one poll.
+    // Layout: unsigned peak (16), sample weight (16), mean square (Float bits).
+    private fun accumulate(peak: Int, energy: Long, count: Int) {
+        while (true) {
+            val old = window.get()
+            val weight = (old ushr 32) and 0xffffL
+            val held = maxOf(old ushr 48, peak.toLong())
+            val total = weight + count
+            val mean = (Float.fromBits(old.toInt()).toDouble() * weight + energy) / total
+            // Bound RMS history if the HUD is hidden for a long time.
+            val next = (held shl 48) or (minOf(total, 0xffffL) shl 32) or
+                mean.toFloat().toRawBits().toLong()
+            if (window.compareAndSet(old, next)) return
+        }
+    }
+
+    fun pollLevels() {
+        val snapshot = window.getAndSet(0L)
+        peakDb = db((snapshot ushr 48).toDouble())
+        rmsDb = db(sqrt(Float.fromBits(snapshot.toInt()).toDouble()))
     }
 
     private fun db(amplitude: Double) =

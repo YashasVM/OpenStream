@@ -34,7 +34,7 @@ internal class AudioRouting(
     private val manager = requireNotNull(context.getSystemService(AudioManager::class.java))
     private val prefs = context.getSharedPreferences(SettingsActivity.PREFS_NAME, Context.MODE_PRIVATE)
     private var closed = false
-    private var preferredId: Int? = null
+    private val route = PreferredRoute()
 
     @Synchronized fun start() {
         prefs.registerOnSharedPreferenceChangeListener(this)
@@ -67,15 +67,9 @@ internal class AudioRouting(
         val key = prefs.getString(SettingsActivity.KEY_AUDIO_INPUT, null)
         val devices = if (key == null) emptyMap() else manager.microphones()
         val selected = selectInput(key, devices.keys.toList())
-        if (preferredId == selected?.id) return
-        val device = selected?.let { devices[it] }
-        if (device != null && runCatching { recorder.setPreferredDevice(device) }.getOrDefault(false)) {
-            preferredId = device.id
-        } else {
-            if (!runCatching { recorder.setPreferredDevice(null) }.getOrDefault(false)) {
-                Log.w("AudioRouting", "Could not reset microphone preference")
-            }
-            preferredId = null
+        val applied = route.update(selected) { input ->
+            runCatching { recorder.setPreferredDevice(input?.let { devices[it] }) }.getOrDefault(false)
         }
+        if (!applied) Log.w("AudioRouting", "Could not reset microphone preference")
     }
 }

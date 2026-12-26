@@ -163,6 +163,7 @@ class MainActivity : Activity() {
             val meter = audioEncoder.meter
             audioMeter.visibility = if (meter == null) View.GONE else View.VISIBLE
             if (meter != null && audioMeter.isShown) {
+                meter.pollLevels()
                 val rms = Math.round(meter.rmsDb).toInt()
                 val peak = Math.round(meter.peakDb).toInt()
                 audioLevels.progress = (60 + rms).coerceAtLeast(0)

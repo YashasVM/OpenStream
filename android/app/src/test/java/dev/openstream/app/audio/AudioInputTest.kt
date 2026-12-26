@@ -29,4 +29,31 @@ class AudioInputTest {
         assertNull(selectInput(phone.key, listOf(phone.copy(name = "Other"))))
         assertNull(selectInput(usb.key, listOf(usb, usb.copy(id = 22))))
     }
+
+    @Test fun failedResetRetriesUntilAndroidAcceptsDefault() {
+        val route = PreferredRoute()
+        assertTrue(route.update(usb) { it == usb })
+        assertFalse(route.update(null) { assertNull(it); false })
+        var resets = 0
+        repeat(2) {
+            assertTrue(route.update(null) {
+                assertNull(it)
+                resets++
+                true
+            })
+        }
+        assertEquals(1, resets)
+    }
+
+    @Test fun failedSelectionAndResetRetryEvenWithoutPreviousPreference() {
+        val route = PreferredRoute()
+        assertFalse(route.update(usb) { false })
+        var retried = false
+        assertTrue(route.update(null) {
+            assertNull(it)
+            retried = true
+            true
+        })
+        assertTrue(retried)
+    }
 }
