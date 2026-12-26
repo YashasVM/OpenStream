@@ -2,6 +2,8 @@
 
 #include "camera-safety.hpp"
 
+#include <QJsonArray>
+#include <QStringList>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -60,4 +62,14 @@ inline CameraSafety parse_camera_safety(const std::string &json) {
   const auto warning = json_string_value(json, "safetyWarning").value_or("");
   if (warning.size() <= 100) state.warning = warning;
   return state;
+}
+
+inline QStringList stabilization_modes(const QJsonObject &state) {
+  QStringList modes;
+  for (const auto value : state.value("stabilizationModes").toArray()) {
+    const auto mode = value.toString();
+    if ((mode == "auto" || mode == "off" || mode == "ois" || mode == "eis") && !modes.contains(mode))
+      modes.append(mode);
+  }
+  return modes;
 }

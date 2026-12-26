@@ -27,5 +27,10 @@ int main() {
       R"({"thermalTier":"unknown","batteryPercent":101,"charging":"true","bitrateCapBps":-1})");
   require(bad.tier.empty() && !bad.percent && !bad.charging && !bad.cap_bps);
   require(parse_camera_safety(R"({"batteryTemperatureC":35})").temperature == 35);
+  require(stabilization_modes({}).isEmpty());
+  require(stabilization_modes({{"stabilizationModes", "ois"}}).isEmpty());
+  const QJsonObject state{{"stabilizationModes", QJsonArray{"auto", "off", "eis", 1, "eis", "unknown"}}};
+  require(stabilization_modes(state) == QStringList{"auto", "off", "eis"});
+  require(stabilization_modes({{"stabilizationModes", QJsonArray{"ois"}}}) == QStringList{"ois"});
   std::cout << "Control JSON tests passed\n";
 }

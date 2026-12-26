@@ -127,6 +127,7 @@ class MainActivity : Activity() {
     private lateinit var proTabFocus: TextView
     private lateinit var proTabWb: TextView
     private lateinit var proTabIso: TextView
+    private lateinit var proTabStabilization: TextView
     private lateinit var proTabShutter: TextView
     private lateinit var proBtnReset: TextView
     private lateinit var proBtnDone: TextView
@@ -153,7 +154,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private enum class ProTab { Ev, Focus, Wb, Iso, Shutter }
+    private enum class ProTab { Ev, Focus, Wb, Iso, Shutter, Stabilization }
 
     // ── Core components ──
     private lateinit var camera: Camera2Controller
@@ -582,11 +583,12 @@ class MainActivity : Activity() {
         if (savedMicOnly != micOnlyMode) {
             setMicOnlyMode(savedMicOnly, fromObs = false)
         }
-        framingGrid.visibility = if (settingsPrefs.getBoolean(SettingsActivity.KEY_FRAMING_GRID, false)) {
-            View.VISIBLE
-        } else {
-            View.GONE
-        }
+        framingGrid.configure(
+            settingsPrefs.getBoolean(SettingsActivity.KEY_FRAMING_GRID, false),
+            SafeZone.fromPreference(settingsPrefs.getString(SettingsActivity.KEY_SAFE_ZONE, null)),
+            settingsPrefs.getBoolean(SettingsActivity.KEY_CROSSHAIR, false),
+        )
+        updateFramingVisibility()
         if (settingsPrefs.getBoolean(SettingsActivity.KEY_STAY_ON_DEFAULT, false) && !keepScreenOn) {
             toggleKeepScreenOn()
         }
@@ -1005,6 +1007,7 @@ class MainActivity : Activity() {
         proTabFocus = findViewById(R.id.proTabFocus)
         proTabWb = findViewById(R.id.proTabWb)
         proTabIso = findViewById(R.id.proTabIso)
+        proTabStabilization = findViewById(R.id.proTabStabilization)
         proTabShutter = findViewById(R.id.proTabShutter)
         proBtnReset = findViewById(R.id.proBtnReset)
         proBtnDone = findViewById(R.id.proBtnDone)
@@ -1056,7 +1059,7 @@ class MainActivity : Activity() {
             statusCapsule, qualityChip, btnTorch, btnSettings, btnHideHud,
             btnFlipCamera, btnStopSharingInline, btnStop,
             btnProControls, btnStreamSource, btnKeepScreenOn, btnScreenOff,
-            proTabEv, proTabFocus, proTabWb, proTabIso, proTabShutter, proBtnReset, proBtnDone, proLockPill,
+            proTabEv, proTabFocus, proTabWb, proTabIso, proTabShutter, proTabStabilization, proBtnReset, proBtnDone, proLockPill,
         ).forEach(::attachPressSpring)
 
         statusCapsule.setOnClickListener {
@@ -1076,6 +1079,7 @@ class MainActivity : Activity() {
         proTabFocus.setOnClickListener { selectProTab(ProTab.Focus) }
         proTabWb.setOnClickListener { selectProTab(ProTab.Wb) }
         proTabIso.setOnClickListener { selectProTab(ProTab.Iso) }
+        proTabStabilization.setOnClickListener { selectProTab(ProTab.Stabilization) }
         proTabShutter.setOnClickListener { selectProTab(ProTab.Shutter) }
         proBtnReset.setOnClickListener {
             camera.resetControls()
@@ -1188,6 +1192,7 @@ class MainActivity : Activity() {
             ProTab.Focus to proTabFocus,
             ProTab.Wb to proTabWb,
             ProTab.Iso to proTabIso,
+            ProTab.Stabilization to proTabStabilization,
             ProTab.Shutter to proTabShutter,
         )
         tabs.forEach { (t, view) ->
@@ -1319,6 +1324,11 @@ class MainActivity : Activity() {
                     camera.setManualExposure(null, null)
                     refreshProTabUi()
                 }
+            }
+            ProTab.Stabilization -> {
+                proSliderRow.visibility = View.GONE
+                proWbScroll.visibility = View.VISIBLE
+                proWbRow.bindStabilization(camera)
             }
             ProTab.Wb -> {
                 proSliderRow.visibility = View.GONE
@@ -2597,6 +2607,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderStreamSourceButton() {
+        updateFramingVisibility()
         if (!::btnStreamSource.isInitialized) return
         if (screenCaptureActive) {
             btnStreamSource.text = "STOP"
@@ -3901,9 +3912,18 @@ class MainActivity : Activity() {
 
     // ─────────────────────────── Display off (screen off while streaming) ───────────────────────────
 
+    private fun updateFramingVisibility() {
+        framingGrid.visibility = if (framingGrid.enabledGuides && !displayOff && !screenCaptureActive) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+    }
+
     private fun toggleDisplayOff() {
         displayOff = !displayOff
         findViewById<TextView>(R.id.safetyBadge).visibility = View.GONE
+        updateFramingVisibility()
         if (displayOff) {
             // Save current brightness and dim to minimum
             originalBrightness = window.attributes.screenBrightness
