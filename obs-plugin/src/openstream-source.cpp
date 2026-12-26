@@ -3749,8 +3749,6 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   ctx->active_slot_label = slot_label;
   ctx->active_selected_phone_id = selected_phone_id;
   ctx->active_connection_transport = connection_transport;
-  ctx->active_phone.reset();
-  ctx->camera_safety = {};
   ctx->clock_sync_generation.fetch_add(1, std::memory_order_acq_rel);
   ctx->clock_synced.store(false, std::memory_order_release);
   ctx->clock_offset_ns.store(0, std::memory_order_release);

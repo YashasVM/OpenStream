@@ -77,7 +77,7 @@ class ThermalSafety {
     }
 }
 
-/** Keep the ABR target independent so removing the cap respects network congestion. */
+/** Retain the requested rate for cooling, and expose only the accepted cap to ABR. */
 class SafetyBitrate(private var requested: Int) {
     var cap: Int? = null
         private set

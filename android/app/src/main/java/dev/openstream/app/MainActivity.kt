@@ -3678,7 +3678,7 @@ class MainActivity : Activity() {
                     }
                 }
                 val controller = adaptiveController ?: return@execute
-                val decision = controller.evaluate(sample, android.os.SystemClock.elapsedRealtime())
+                val decision = controller.evaluate(sample, android.os.SystemClock.elapsedRealtime(), encoder.safetyCap)
                 // Keep IDR loss recovery active even when ABR is disabled or setBitrate failed.
                 if (decision.requestKeyframe) {
                     requestKeyframeThrottled(sample.sessionGeneration)
