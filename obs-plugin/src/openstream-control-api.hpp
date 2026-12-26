@@ -1,11 +1,18 @@
 #pragma once
 
 #include "tally.hpp"
+#include "camera-presets.hpp"
+#include "camera-safety.hpp"
+#include <QFuture>
 #include <obs.h>
 #include <stddef.h>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
+#include <memory>
+
+namespace openstream::iso { struct IsoTimeline; }
 
 // UI-safe bridge used by the frontend dock. The source reference is used only
 // during the call; queued work copies its network target and JSON body.
@@ -52,7 +59,7 @@ void openstream_unregister_dock();
 
 const char *openstream_camera_pro_state(obs_source_t *source);
 
-double openstream_camera_temperature(obs_source_t *source);
+CameraSafety openstream_camera_safety(obs_source_t *source);
 
 // 1-Click Optical-Acoustic External Mic Auto-Sync + NTP/SEI latency status.
 // Measures exact video-vs-external-mic offset and applies obs_source_set_sync_offset().
@@ -68,6 +75,7 @@ struct OpenStreamIsoRecordConfig {
   int segment_minutes = 0;         // 0 = single file; >0 splits into N-minute chunks
   bool include_audio = true;
   bool skip_hidden_decode = true;  // Skip video decode when source is off-scene in OBS
+  std::shared_ptr<openstream::iso::IsoTimeline> timeline;
 };
 
 struct OpenStreamIsoRecordStatus {
@@ -94,3 +102,9 @@ bool openstream_camera_preview_frame(obs_source_t *source,
                                      int *height,
                                      std::vector<uint8_t> *rgba_out,
                                      uint64_t *generation_out);
+
+// Read after pending edits and apply each batch as one bounded queue item.
+QFuture<QJsonObject> openstream_capture_preset(obs_source_t *source);
+std::optional<QFuture<camera_presets::ApplyResult>> openstream_apply_preset(
+    obs_source_t *source, const QJsonObject &preset, camera_presets::Scope scope,
+    camera_presets::Generation::Ticket ticket = {});

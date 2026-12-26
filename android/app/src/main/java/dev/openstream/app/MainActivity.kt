@@ -15,6 +15,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -28,8 +29,12 @@ import android.hardware.camera2.CameraManager
 import android.util.Size
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.view.OrientationEventListener
+import android.view.Surface
+import android.view.TextureView
+import dev.openstream.app.camera.FrameTransform
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -67,6 +72,9 @@ import dev.openstream.app.encoder.advertisedMimeType
 import dev.openstream.app.irl.IrlStreamService
 import dev.openstream.app.screen.ScreenCaptureController
 import dev.openstream.app.stream.AdaptiveBitrateController
+import dev.openstream.app.stream.SafetyStatus
+import dev.openstream.app.stream.ThermalSafety
+import dev.openstream.app.stream.ThermalTier
 import dev.openstream.app.stream.ConnectionTarget
 import dev.openstream.app.stream.StreamConfig
 import dev.openstream.app.stream.SrtStreamClient
@@ -80,7 +88,22 @@ import org.json.JSONObject
 class MainActivity : Activity() {
 
     // ── Views ──
-    private lateinit var cameraPreview: SurfaceView
+    private lateinit var cameraPreview: TextureView
+    @Volatile private var previewSurface: Surface? = null
+    private var previewFrontFacing = false
+    private var deviceDegrees = 0
+    private val orientationListener by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val next = ((orientation + 45) / 90 * 90) % 360
+                // Ignore jitter near the boundary between two mount positions.
+                if (next == deviceDegrees || kotlin.math.abs((orientation - next + 540) % 360 - 180) > 35) return
+                deviceDegrees = next
+                if (camera.frameSettings.orientation.degrees == null) adjustPreviewAspectRatio()
+            }
+        }
+    }
     private lateinit var framingGrid: FramingGridView
     private lateinit var previewContainer: FrameLayout
     private lateinit var previewPaused: View
@@ -89,7 +112,8 @@ class MainActivity : Activity() {
     private lateinit var gestureLayer: View
     private lateinit var scrimTop: View
     private lateinit var scrimBottom: View
-    private var previewBufferSize: Size? = null
+    @Volatile private var previewBufferSize: Size? = null
+    @Volatile private var previewTexture: SurfaceTexture? = null
     private var previewSensorOrientation = 90
     private var stableSafeLeft = 0
     private var stableSafeTop = 0
@@ -159,6 +183,25 @@ class MainActivity : Activity() {
     // ── Core components ──
     private lateinit var camera: Camera2Controller
     private lateinit var encoder: MediaCodecVideoEncoder
+    private lateinit var audioMeter: View
+    private lateinit var audioLevels: android.widget.ProgressBar
+    private lateinit var audioLevelText: TextView
+    private val refreshAudioMeter = object : Runnable {
+        override fun run() {
+            val meter = audioEncoder.meter
+            audioMeter.visibility = if (meter == null) View.GONE else View.VISIBLE
+            if (meter != null && audioMeter.isShown) {
+                meter.pollLevels()
+                val rms = Math.round(meter.rmsDb).toInt()
+                val peak = Math.round(meter.peakDb).toInt()
+                audioLevels.progress = (60 + rms).coerceAtLeast(0)
+                audioLevels.secondaryProgress = (60 + peak).coerceAtLeast(0)
+                audioLevelText.text = "RMS $rms  PK $peak dBFS"
+            }
+            mainHandler.postDelayed(this, if (meter == null) 500L else 80L)
+        }
+    }
+
     private lateinit var audioEncoder: MediaCodecAudioEncoder
     private lateinit var streamClient: SrtStreamClient
     private lateinit var phoneAdvertiser: PhoneDiscoveryAdvertiser
@@ -203,7 +246,6 @@ class MainActivity : Activity() {
     private var releaseReservationRunnable: Runnable? = null
     private var reservationGeneration = 0L
     private var lensRestartRunnable: Runnable? = null
-    private var previewStartFallbackRunnable: Runnable? = null
     private var identifyHideRunnable: Runnable? = null
     private var activeStreamBitrate: Int = streamConfig.bitrate
     private val callerLifecycleLock = Any()
@@ -359,27 +401,34 @@ class MainActivity : Activity() {
             }
         }
 
-        cameraPreview.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
+        cameraPreview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                previewTexture = texture
+                previewSurface = Surface(texture)
                 initializeLenses()
                 startPreviewIfAllowed()
                 startPhoneServerIfAllowed()
             }
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+
+            override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
+                // TextureView resets the producer buffer to the view dimensions on resize.
+                restorePreviewBuffer(texture)
                 adjustPreviewAspectRatio()
-                startPreviewIfAllowed()
-                startPhoneServerIfAllowed()
             }
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                // Close the camera before encoder teardown tries to rebuild a
-                // preview-only session against this now-invalid surface.
-                if (screenCaptureActive || screenConsentPending) return
-                if (micOnlyMode) return
-                cancelPreviewStartFallback()
-                camera.stop()
-                stopPhoneServer(clearReservation = false, updateStatus = false)
+
+            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+
+            override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                if (!screenCaptureActive && !screenConsentPending && !micOnlyMode) {
+                    camera.stop()
+                    stopPhoneServer(clearReservation = false, updateStatus = false)
+                }
+                previewSurface?.release()
+                previewSurface = null
+                previewTexture = null
+                return true
             }
-        })
+        }
 
         setupButtons()
         setupWindowInsets()
@@ -440,9 +489,7 @@ class MainActivity : Activity() {
                 val codecMime = ui?.encoder?.resolvedCodecMime() ?: cfg.codecPreference.advertisedMimeType()
                 ReceiverCapabilities.session(cfg, codecMime)
             },
-            batteryTemperatureProvider = {
-                activeUiInstance?.readBatteryTemperatureC()
-            },
+            safetyProvider = { activeUiInstance?.safetyStatus },
             onReserve = { sourceInstanceId, slotLabel, bitrateMbps ->
                 val ui = activeUiInstance
                 if (ui != null) {
@@ -551,6 +598,8 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        orientationListener.enable()
+        mainHandler.post(refreshAudioMeter)
         activityStarted = true
         if (!lifecycleStartGate.onStart()) return
         startActivityServices()
@@ -576,6 +625,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        mainHandler.removeCallbacks(safetyTicker)
+        mainHandler.post(safetyTicker)
         // Reload listening port and video quality from settings if changed
         val settingsPrefs = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
         tallyEnabled = settingsPrefs.getBoolean(SettingsActivity.KEY_TALLY, true)
@@ -709,6 +760,8 @@ class MainActivity : Activity() {
     private val irlLiveRecheck = Runnable { startActivityServices() }
 
     override fun onStop() {
+        orientationListener.disable()
+        mainHandler.removeCallbacks(refreshAudioMeter)
         showPreviewControls()
         activityStarted = false
         mainHandler.removeCallbacks(irlLiveRecheck)
@@ -724,7 +777,6 @@ class MainActivity : Activity() {
             return
         }
         lifecycleStartGate.onStop()
-        cancelPreviewStartFallback()
         cancelLensRestart()
         stopLiveDotAnimation()
         // Never block the UI thread on network/thread joins (AGENTS.md 6).
@@ -868,6 +920,7 @@ class MainActivity : Activity() {
                     getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
                         .getBoolean(SettingsActivity.KEY_MICROPHONE_ENABLED, true)
                 screenCaptureActive = true
+                camera.onFrameSettingsChanged?.invoke()
                 renderStreamSourceButton()
                 updateObsGuideVisibility()
                 statusDetail.text = "Starting screen sharing…"
@@ -990,6 +1043,9 @@ class MainActivity : Activity() {
         statusDot = findViewById(R.id.statusDot)
         statusText = findViewById(R.id.statusText)
         connectedBanner = findViewById(R.id.connectedBanner)
+        audioMeter = findViewById(R.id.audioMeter)
+        audioLevels = findViewById(R.id.audioLevels)
+        audioLevelText = findViewById(R.id.audioLevelText)
         statusDetail = findViewById(R.id.statusDetail)
         obsSlotScroll = findViewById(R.id.obsSlotScroll)
         obsSlotList = findViewById(R.id.obsSlotList)
@@ -1216,6 +1272,7 @@ class MainActivity : Activity() {
     private fun refreshProTabUi() {
         val caps = camera.controlCapabilities
         val state = camera.controlState
+        bindFrameControls(requireViewById<LinearLayout>(R.id.frameControls), camera)
         proSeekBar.setOnSeekBarChangeListener(null)
 
         when (proActiveTab) {
@@ -1828,11 +1885,79 @@ class MainActivity : Activity() {
         return base.copy(latencyMs = effectiveLatency)
     }
 
-    private fun readBatteryTemperatureC(): Double? {
-        val battery = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            ?: return null
-        val tenths = battery.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
-        return if (tenths == Int.MIN_VALUE) null else tenths / 10.0
+    private val thermalSafety = ThermalSafety()
+    @Volatile private var safetyStatus: SafetyStatus? = null
+    private var nextHeadroomMs = 0L
+    private var headroom: Float? = null
+    private val safetyTicker = object : Runnable {
+        override fun run() {
+            if (adaptationWorker.isShutdown || (!activityStarted && !isLiveSessionActive())) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            val power = getSystemService(PowerManager::class.java)
+            val status = runCatching { power?.currentThermalStatus }.getOrNull()
+            // Android rate limits headroom reads. Unsupported devices return NaN.
+            if (Build.VERSION.SDK_INT >= 30 && now >= nextHeadroomMs) {
+                headroom = runCatching { power?.getThermalHeadroom(0) }.getOrNull()?.takeIf { it.isFinite() }
+                nextHeadroomMs = now + 12_000
+            }
+            val battery = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val temp = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?.takeUnless { it == Int.MIN_VALUE }?.div(10.0)
+            val scale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+            val percent = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                ?.takeIf { scale > 0 && it in 0..scale }?.let { (100L * it / scale).toInt() }
+            val charging = when (battery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1)) {
+                BatteryManager.BATTERY_STATUS_CHARGING, BatteryManager.BATTERY_STATUS_FULL -> true
+                BatteryManager.BATTERY_STATUS_DISCHARGING, BatteryManager.BATTERY_STATUS_NOT_CHARGING -> false
+                else -> null
+            }
+            val tier = thermalSafety.sample(status, temp, headroom, now)
+            val enabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(SettingsActivity.KEY_SAFETY, true)
+            val live = enabled && isLiveSessionActive()
+            // The black overlay would obscure MediaProjection's outgoing video.
+            val canDim = live && !screenCaptureActive && !screenConsentPending
+            if (thermalSafety.updateDim(canDim, displayOff) != displayOff) toggleDisplayOff()
+            val dimmed = thermalSafety.autoDimmed
+            val cap = thermalSafety.bitrateCap(activeStreamBitrate, live && !micOnlyMode)
+            val video = encoder
+            adaptationWorker.execute {
+                val rejected = !video.setSafetyCap(cap)
+                val snapshot = SafetyStatus(status, headroom, temp, percent, charging, tier, enabled,
+                    dimmed, video.safetyCap, rejected)
+                mainHandler.post {
+                    if (video === encoder && !isDestroyed) {
+                        safetyStatus = snapshot
+                        renderSafety(snapshot)
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, 2_000)
+        }
+    }
+
+    private fun renderSafety(state: SafetyStatus) {
+        val badge = findViewById<TextView>(R.id.safetyBadge)
+        val hidden = (displayOff && !state.autoDimmed) ||
+            (!controlsVisible && state.tier == ThermalTier.NOMINAL)
+        badge.visibility = if (hidden) View.GONE else View.VISIBLE
+        badge.setTextColor(when (state.tier) {
+            ThermalTier.NOMINAL -> getColor(R.color.os_success)
+            ThermalTier.WARM -> getColor(R.color.os_warning)
+            ThermalTier.HOT -> getColor(R.color.os_live_red)
+            ThermalTier.CRITICAL -> 0xffff5252.toInt()
+        })
+        badge.text = buildList {
+            add(state.tier.name)
+            state.batteryTemperatureC?.let { add("$it°C") }
+            state.batteryPercent?.let { add("$it%") }
+            state.charging?.let { add(if (it) "Charging" else "On battery") }
+            if (!state.enabled) add("Automation off")
+            if (state.autoDimmed) add("Dimmed · tap to wake")
+            if (state.capRejected) add("Bitrate change failed")
+            else state.bitrateCapBps?.let { add("Limit ${it / 1000} kbps") }
+            state.warning?.let { add(it) }
+        }.joinToString(" · ")
     }
 
     private fun createPhoneAdvertiser(): PhoneDiscoveryAdvertiser = PhoneDiscoveryAdvertiser(
@@ -1909,10 +2034,19 @@ class MainActivity : Activity() {
 
     private fun createCameraController(): Camera2Controller = Camera2Controller(
         context = applicationContext,
-        previewSurfaceProvider = { cameraPreview.holder.surface },
+        previewSurfaceProvider = { checkNotNull(previewSurface) },
+        preparePreviewBuffer = { previewTexture?.let(::restorePreviewBuffer) },
+        isScreenCaptureActive = { screenCaptureActive },
         lensProvider = { currentLens },
         targetFps = streamConfig.fps,
     ).apply {
+        cameraTransformsAvailable = !streamConfig.hdr
+        onFrameSettingsChanged = {
+            mainHandler.post {
+                adjustPreviewAspectRatio()
+                if (proBarOpen) bindFrameControls(requireViewById<LinearLayout>(R.id.frameControls), camera)
+            }
+        }
         // Feature #7: Feed hardware face detections into MediaCodec API 35+ ROI QP priority.
         onHeroFaceDetected = { face ->
             encoder.setHeroFaceRoi(face)
@@ -2168,12 +2302,9 @@ class MainActivity : Activity() {
                 // Rule 3: Tap inside preview -> focus ONLY (never toggles HUD).
                 val localX = event.x - cameraPreview.left
                 val localY = event.y - cameraPreview.top
-                @Suppress("DEPRECATION")
-                val rotation = windowManager.defaultDisplay.rotation * 90
                 val accepted = camera.focusAtPreview(
                     localX / cameraPreview.width.coerceAtLeast(1),
                     localY / cameraPreview.height.coerceAtLeast(1),
-                    rotation,
                     previewBufferSize?.let { it.width.toFloat() / it.height } ?: 16f / 9f,
                 )
                 if (accepted) {
@@ -2864,7 +2995,7 @@ class MainActivity : Activity() {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         } else {
             if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
-            if (!cameraPreview.holder.surface.isValid) return
+            if (previewSurface?.isValid != true) return
         }
 
         pendingListenerStart = false
@@ -3223,14 +3354,15 @@ class MainActivity : Activity() {
         if (startAudio) {
             startAudioIfAllowed()
         }
-        // Optimization #5: Use direct Camera2 -> MediaCodec zero-copy path when
-        // dynamic scaling is disabled or unavailable (USB / HDR / fixed bitrate).
-        val cameraSurface = if (abrEnabled && !streamConfig.requiresUsb && !streamConfig.hdr) {
+        // Keep live transforms available even with fixed bitrate. HLG10 needs the direct
+        // 10-bit path because this bridge uses an 8-bit recordable EGL configuration.
+        val cameraSurface = if (!streamConfig.hdr) {
             runCatching {
                 DynamicScaleSurface(
                     captureWidth = streamConfig.width,
                     captureHeight = streamConfig.height,
                     sensorUsesRealtimeClock = camera.sensorUsesRealtimeClock,
+                    frameTransform = { camera.frameTransform },
                 ).also { scaler ->
                     scaler.onFatalOutputError = { reason ->
                         Log.e("shin", "DynamicScaleSurface fatal output error: $reason")
@@ -3241,8 +3373,11 @@ class MainActivity : Activity() {
                     }
                     scaler.start(encoder.inputSurface(), streamConfig.width, streamConfig.height)
                     dynamicScaleSurface = scaler
+                    camera.cameraTransformsAvailable = true
+                    camera.onFrameSettingsChanged?.invoke()
                 }.inputSurface()
             }.getOrElse { err ->
+                camera.resetFrameTransformSupport()
                 Log.w("shin", "DynamicScaleSurface unavailable; binding direct encoder surface", err)
                 encoder.inputSurface()
             }
@@ -3564,6 +3699,7 @@ class MainActivity : Activity() {
     private fun stopScreenCapture() {
         if (screenCaptureActive) {
             screenCaptureActive = false
+            camera.onFrameSettingsChanged?.invoke()
             screenCapture.stop()
             // A projection token cannot be reused on reconnect, and camera capture needs a visible activity.
             phoneServerRunning = false
@@ -3622,7 +3758,7 @@ class MainActivity : Activity() {
                     }
                 }
                 val controller = adaptiveController ?: return@execute
-                val decision = controller.evaluate(sample, android.os.SystemClock.elapsedRealtime())
+                val decision = controller.evaluate(sample, android.os.SystemClock.elapsedRealtime(), encoder.safetyCap)
                 // Keep IDR loss recovery active even when ABR is disabled or setBitrate failed.
                 if (decision.requestKeyframe) {
                     requestKeyframeThrottled(sample.sessionGeneration)
@@ -3808,41 +3944,11 @@ class MainActivity : Activity() {
     private fun startPreviewIfAllowed() {
         if (!micOnlyMode && !screenCaptureActive && !screenConsentPending && activityStarted && lifecycleStartGate.canStart() && !IrlStreamService.isLive &&
             checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
-            cameraPreview.holder.surface.isValid
+            previewSurface?.isValid == true
         ) {
             configurePreviewBuffer()
-            val size = previewBufferSize
-            val frame = cameraPreview.holder.surfaceFrame
-            if (size == null || (frame.width() == size.width && frame.height() == size.height)) {
-                cancelPreviewStartFallback()
-                camera.startPreview()
-            } else {
-                // On some custom ROMs or with Developer Options display scaling,
-                // SurfaceHolder.setFixedSize() may not report matching surfaceFrame
-                // dimensions. Fall back to starting preview so we never stay black.
-                schedulePreviewStartFallback()
-            }
+            camera.startPreview()
         }
-    }
-
-    private fun schedulePreviewStartFallback() {
-        cancelPreviewStartFallback()
-        val fallback = Runnable {
-            previewStartFallbackRunnable = null
-            if (!screenCaptureActive && !screenConsentPending && activityStarted && lifecycleStartGate.canStart() && !IrlStreamService.isLive &&
-                checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
-                cameraPreview.holder.surface.isValid
-            ) {
-                camera.startPreview()
-            }
-        }
-        previewStartFallbackRunnable = fallback
-        mainHandler.postDelayed(fallback, PREVIEW_START_FALLBACK_MS)
-    }
-
-    private fun cancelPreviewStartFallback() {
-        previewStartFallbackRunnable?.let(mainHandler::removeCallbacks)
-        previewStartFallbackRunnable = null
     }
 
     private fun requestRuntimePermissions() {
@@ -3884,6 +3990,7 @@ class MainActivity : Activity() {
     private fun toggleDisplayOff() {
         displayOff = !displayOff
         renderTally()
+        findViewById<TextView>(R.id.safetyBadge).visibility = View.GONE
         updateFramingVisibility()
         if (displayOff) {
             // Save current brightness and dim to minimum
@@ -3950,7 +4057,7 @@ class MainActivity : Activity() {
         val characteristics = runCatching { manager.getCameraCharacteristics(camera.selectedCameraId()) }
             .getOrNull() ?: return
         val sizes = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?.getOutputSizes(SurfaceHolder::class.java).orEmpty()
+            ?.getOutputSizes(SurfaceTexture::class.java).orEmpty()
         val hwLevel = characteristics.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
         // LEGACY and LIMITED devices only guarantee PREVIEW + RECORD when PREVIEW stays
         // compact (<= 720p). Capping preview on those HALs prevents dual-surface session rejections.
@@ -3965,14 +4072,23 @@ class MainActivity : Activity() {
                 .thenBy { kotlin.math.abs(it.width.toLong() * it.height - targetArea) },
         ) ?: return
         previewSensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-        if (previewBufferSize != size) {
-            previewBufferSize = size
-            cameraPreview.holder.setFixedSize(size.width, size.height)
-        }
+        previewFrontFacing = characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+        previewBufferSize = size
+        previewTexture?.let(::restorePreviewBuffer)
         adjustPreviewAspectRatio()
     }
 
+    private fun restorePreviewBuffer(texture: SurfaceTexture) {
+        val size = previewBufferSize ?: return
+        texture.setDefaultBufferSize(size.width, size.height)
+    }
+
     private fun adjustPreviewAspectRatio() {
+        if (!::camera.isInitialized) return
+        val transform = if (camera.supportsFrameTransform) {
+            camera.frameSettings.resolve(previewSensorOrientation, deviceDegrees, previewFrontFacing)
+        } else FrameTransform(previewSensorOrientation, previewFrontFacing)
+        camera.frameTransform = transform
         val w = previewContainer.width
         val h = previewContainer.height
         if (w == 0 || h == 0) return
@@ -3984,9 +4100,7 @@ class MainActivity : Activity() {
         val availH = (h - stableSafeTop - stableSafeBottom).coerceAtLeast(1)
 
         val bufferAspect = previewBufferSize?.let { it.width.toFloat() / it.height } ?: (16f / 9f)
-        val displayRotation = (cameraPreview.display?.rotation ?: 0) * 90
-        val swapsDimensions = (previewSensorOrientation - displayRotation) % 180 != 0
-        val previewAspect = if (swapsDimensions) 1f / bufferAspect else bufferAspect
+        val previewAspect = if (transform.swapsAxes) 1f / bufferAspect else bufferAspect
 
         var previewW = availW
         var previewH = (previewW / previewAspect).toInt().coerceAtLeast(1)
@@ -4002,6 +4116,21 @@ class MainActivity : Activity() {
             stableSafeTop + (free / 2).coerceAtLeast(0)
         }
 
+        // TextureView already receives the sensor orientation and selfie reflection.
+        // Map the same three sensor corners to the requested output inside the fitted view.
+        val native = FrameTransform(previewSensorOrientation, previewFrontFacing)
+        fun corners(frame: FrameTransform): FloatArray {
+            val points = FloatArray(6)
+            for (i in 0..2) {
+                val (x, y) = frame.outputPoint((i % 2).toFloat(), (i / 2).toFloat())
+                points[2 * i] = x * previewW
+                points[2 * i + 1] = y * previewH
+            }
+            return points
+        }
+        cameraPreview.setTransform(Matrix().apply {
+            setPolyToPoly(corners(native), 0, corners(transform), 0, 3)
+        })
         val lp = cameraPreview.layoutParams as FrameLayout.LayoutParams
         if (lp.width == previewW && lp.height == previewH && lp.topMargin == topMargin && lp.gravity == (Gravity.TOP or Gravity.CENTER_HORIZONTAL)) {
             return
@@ -4121,7 +4250,6 @@ class MainActivity : Activity() {
         private const val RECONNECT_RESERVATION_MS = 45_000L
         private const val IDENTIFY_OVERLAY_MS = 3_000L
         private const val LENS_RESTART_DELAY_MS = 500L
-        private const val PREVIEW_START_FALLBACK_MS = 200L
         private const val IRL_LIVE_RECHECK_MS = 1_000L
         private const val ABR_POLL_MS = 250L
         private const val UNIFIED_KEYFRAME_COOLDOWN_NS = 250_000_000L

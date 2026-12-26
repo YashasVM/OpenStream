@@ -12,7 +12,7 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent">
 
-        <SurfaceView
+        <TextureView
             android:id="@+id/cameraPreview"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
@@ -293,6 +293,37 @@
             android:textSize="11.5sp"
             android:fontFamily="@font/geist_mono"
             android:visibility="gone" />
+
+        <LinearLayout
+            android:id="@+id/audioMeter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:background="#AA101010"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="4dp"
+            android:layout_marginBottom="4dp"
+            android:visibility="gone">
+
+            <ProgressBar
+                android:id="@+id/audioLevels"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="92dp"
+                android:layout_height="8dp"
+                android:max="60"
+                android:progressTint="@color/os_success"
+                android:secondaryProgressTint="@color/os_brand_orange_hi" />
+
+            <TextView
+                android:id="@+id/audioLevelText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:textColor="@color/os_text_primary"
+                android:textSize="10sp"
+                android:fontFamily="@font/geist_mono" />
+        </LinearLayout>
 
         <!-- Live telemetry / status line (compact, subtle) -->
         <TextView
@@ -667,6 +698,13 @@
                 android:focusable="true" />
         </LinearLayout>
 
+        <LinearLayout
+            android:id="@+id/frameControls"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal" />
+
         <!-- Dynamic Live Control Body (slider + readout + lock pill, or WB preset row) -->
         <LinearLayout
             android:id="@+id/proSliderRow"
@@ -785,5 +823,19 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:clickable="false"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/safetyBadge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="96dp"
+        android:layout_marginHorizontal="24dp"
+        android:background="@drawable/bg_hud_pill"
+        android:gravity="center"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="4dp"
+        android:textSize="12sp"
         android:visibility="gone" />
 </FrameLayout>

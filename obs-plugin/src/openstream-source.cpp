@@ -27,6 +27,7 @@
 #include "media-clock.hpp"
 #include "control-json.hpp"
 #include <QJsonArray>
+#include <QPromise>
 #include "socket-send.hpp"
 #include <util/platform.h>
 
@@ -1224,7 +1225,7 @@ struct OpenStreamSource {
   double camera_zoom = 1.0;
   double camera_zoom_min = 1.0;
   double camera_zoom_max = 10.0;
-  double battery_temperature = NAN;
+  CameraSafety camera_safety;
   std::string camera_pro_state = "{}";
   bool camera_torch_available = false;
   bool camera_torch_enabled = false;
@@ -1654,6 +1655,7 @@ void set_active_phone(OpenStreamSource *ctx, std::optional<PhoneDevice> phone) {
     ctx->available_camera_lenses.clear();
     ctx->current_camera_lens.clear();
     ctx->camera_pro_state = "{}";
+    ctx->camera_safety = {};
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
     ctx->clock_sync_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -1698,6 +1700,7 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
     ctx->available_camera_lenses.clear();
     ctx->current_camera_lens.clear();
     ctx->camera_pro_state = "{}";
+    ctx->camera_safety = {};
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
     return false;
@@ -1749,8 +1752,7 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
       const auto pro = control_json_value(response, "cameraControls");
       ctx->camera_pro_state = received && pro.isObject()
           ? QJsonDocument(pro.toObject()).toJson(QJsonDocument::Compact).toStdString() : "{}";
-      const auto temperature = control_json_value(response, "batteryTemperatureC");
-      ctx->battery_temperature = received && temperature.isDouble() ? temperature.toDouble() : NAN;
+      ctx->camera_safety = received ? parse_camera_safety(response) : CameraSafety{};
       if (received && torch_available_value.isBool()) {
         ctx->camera_torch_available = torch_available_value.toBool();
       } else if (!received) {
@@ -3800,7 +3802,6 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   ctx->active_slot_label = slot_label;
   ctx->active_selected_phone_id = selected_phone_id;
   ctx->active_connection_transport = connection_transport;
-  ctx->active_phone.reset();
   ctx->clock_sync_generation.fetch_add(1, std::memory_order_acq_rel);
   ctx->clock_synced.store(false, std::memory_order_release);
   ctx->clock_offset_ns.store(0, std::memory_order_release);
@@ -4339,6 +4340,78 @@ void openstream_set_tally(obs_source_t *source, Tally state) {
   flush_tally_locked(owned.get());
 }
 
+namespace {
+struct PresetTarget {
+  std::weak_ptr<OpenStreamSource> source;
+  PhoneDevice phone;
+
+  bool active() const {
+    auto ctx = source.lock();
+    if (!ctx || ctx->destroying) return false;
+    std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+    const auto &current = ctx->active_phone;
+    return current && current->instance_id == phone.instance_id &&
+           current->host == phone.host && current->control_port == phone.control_port;
+  }
+
+  QJsonObject status() const {
+    std::string body;
+    if (!active() || !send_control_request(phone.host, phone.control_port, "GET", "/status", "", &body) ||
+        body.size() > 8192) return {};
+    return QJsonDocument::fromJson(QByteArray::fromStdString(body)).object();
+  }
+
+  bool post(const char *path, const QJsonObject &data) const {
+    return active() && send_control_command(phone.host, phone.control_port, path,
+        QJsonDocument(data).toJson(QJsonDocument::Compact).toStdString());
+  }
+};
+
+template <typename Fn>
+bool queue_preset(obs_source_t *source, Fn work) {
+  return forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &ctx) {
+    if (!ctx || ctx->destroying) return false;
+    std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+    if (!ctx->active_phone) return false;
+    return ctx->camera_controls->post([target = PresetTarget{ctx, *ctx->active_phone}, work] {
+      work(target);
+    });
+  });
+}
+}  // namespace
+
+QFuture<QJsonObject> openstream_capture_preset(obs_source_t *source) {
+  auto promise = std::make_shared<QPromise<QJsonObject>>();
+  promise->start();
+  auto future = promise->future();
+  if (!queue_preset(source, [promise](const PresetTarget &target) {
+        promise->addResult(camera_presets::snapshot(target.status()));
+        promise->finish();
+      })) {
+    promise->finish();
+  }
+  return future;
+}
+
+std::optional<QFuture<camera_presets::ApplyResult>> openstream_apply_preset(
+    obs_source_t *source, const QJsonObject &preset, camera_presets::Scope scope,
+    camera_presets::Generation::Ticket ticket) {
+  if (!camera_presets::valid(preset)) return std::nullopt;
+  auto promise = std::make_shared<QPromise<camera_presets::ApplyResult>>();
+  promise->start();
+  auto future = promise->future();
+  if (!queue_preset(source, [preset, scope, ticket, promise](const PresetTarget &target) {
+        const auto result = camera_presets::apply(target, preset, scope, ticket, [] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        });
+        if (result == camera_presets::ApplyResult::Partial || result == camera_presets::ApplyResult::Failed)
+          blog(LOG_WARNING, "[OpenStream] Could not apply all camera settings to %s", target.phone.name.c_str());
+        promise->addResult(result);
+        promise->finish();
+      })) return std::nullopt;
+  return future;
+}
+
 bool openstream_post_camera_command(obs_source_t *source, const char *path,
                                     const char *json_body) {
   if (!path || !json_body) return false;
@@ -4606,11 +4679,11 @@ void obs_module_unload(void) {
 #endif
 }
 
-double openstream_camera_temperature(obs_source_t *source) {
-  return forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) -> double {
-    if (!owned) return NAN;
+CameraSafety openstream_camera_safety(obs_source_t *source) {
+  return forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) -> CameraSafety {
+    if (!owned) return {};
     std::lock_guard<std::mutex> lock(owned->settings_mutex);
-    return owned->battery_temperature;
+    return owned->camera_safety;
   });
 }
 
