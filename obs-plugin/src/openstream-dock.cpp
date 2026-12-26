@@ -1,6 +1,11 @@
 #include "openstream-control-api.hpp"
 
 #include <obs-frontend-api.h>
+#include <obs-module.h>
+#include <QFile>
+#include <QFileInfo>
+#include <QFutureWatcher>
+#include <QSaveFile>
 #include <util/bmem.h>
 
 #include <QAbstractButton>
@@ -174,6 +179,7 @@ class OpenStreamDock final : public QWidget {
     QWidget *lens_group = buildLensGroup(camera_page_);
     Section *controls_group = buildProControls(camera_page_);
     camera_layout->addWidget(lens_group);
+    camera_layout->addWidget(buildPresets(camera_page_));
     camera_layout->addWidget(controls_group);
     layout->addWidget(camera_page_);
 
@@ -498,6 +504,160 @@ class OpenStreamDock final : public QWidget {
     return lens_group;
   }
 
+  camera_presets::Library library_;
+  QString preset_path_;
+  QComboBox *preset_names_ = nullptr;
+  QLabel *scene_link_ = nullptr;
+
+  static QString currentScene() {
+    auto *scene = obs_frontend_get_current_scene();
+    if (!scene) return {};
+    const auto name = QString::fromUtf8(obs_source_get_name(scene));
+    obs_source_release(scene);
+    return name;
+  }
+
+  void updateSceneLink() {
+    const auto scene = currentScene();
+    const auto name = library_.lookup(scene, displayed_source_uuid_);
+    scene_link_->setText(scene.isEmpty() ? "No active scene" :
+        QString("%1: %2").arg(scene, name.isEmpty() ? "No preset linked" : name));
+  }
+
+  void recallScene() {
+    const auto scene = currentScene();
+    updateSceneLink();
+    const auto links = library_.scenes.value(scene);
+    for (auto it = links.begin(); it != links.end(); ++it) {
+      auto *source = obs_get_source_by_uuid(it.key().toUtf8().constData());
+      if (!source) continue;
+      if (openstream_is_camera_source(source) && openstream_camera_connection_status(source).receiving)
+        openstream_apply_preset(source, library_.presets.value(it.value()), camera_presets::Scope::Full);
+      obs_source_release(source);
+    }
+  }
+
+  void persist(camera_presets::Library next, const QString &name, const QString &message) {
+    QSaveFile file(preset_path_);
+    const auto bytes = next.serialize();
+    if (preset_path_.isEmpty() || !QDir().mkpath(QFileInfo(preset_path_).absolutePath()) ||
+        !file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+      flash("Could not save the camera preset file.");
+      return;
+    }
+    library_ = std::move(next);
+    preset_names_->clear();
+    preset_names_->addItems(library_.presets.keys());
+    if (!name.isEmpty()) preset_names_->setCurrentText(name);
+    updateSceneLink();
+    flash(message);
+  }
+
+  void captureSettings(const QString &name, bool match) {
+    auto *source = currentSource();
+    if (!source) return showNoSource();
+    if (!match && name.isEmpty()) return flash("Enter a preset name first.");
+    const auto uuid = displayed_source_uuid_;
+    auto *watcher = new QFutureWatcher<QJsonObject>(this);
+    connect(watcher, &QFutureWatcher<QJsonObject>::finished, this, [this, watcher, uuid, name, match] {
+      watcher->deleteLater();
+      if (watcher->future().resultCount() == 0 || !camera_presets::valid(watcher->result()))
+        return flash("Could not read camera settings.");
+      const auto settings = watcher->result();
+      if (!match) {
+        auto next = library_;
+        next.presets.insert(name, settings);
+        return persist(next, name, "Camera preset saved.");
+      }
+      int connected = 0, queued = 0;
+      for (auto *target : sources_) {
+        if (QString::fromUtf8(obs_source_get_uuid(target)) == uuid) continue;
+        const auto status = openstream_camera_connection_status(target);
+        if (!status.receiving || status.manual) continue;
+        ++connected;
+        if (openstream_apply_preset(target, settings, camera_presets::Scope::Match)) ++queued;
+      }
+      flash(connected ? QString("Match All queued for %1 of %2 cameras.").arg(queued).arg(connected)
+                      : "No other connected cameras.");
+    });
+    watcher->setFuture(openstream_capture_preset(source));
+  }
+
+  Section *buildPresets(QWidget *parent) {
+    auto *section = new Section("Camera presets", parent);
+    auto *grid = new QGridLayout(section->body());
+    grid->setContentsMargins(4, 0, 0, 0);
+    preset_names_ = new QComboBox(section);
+    preset_names_->setEditable(true);
+    preset_names_->setInsertPolicy(QComboBox::NoInsert);
+    preset_names_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    preset_names_->lineEdit()->setPlaceholderText("Preset name");
+    preset_names_->setAccessibleName("Camera preset name");
+    grid->addWidget(preset_names_, 0, 0, 1, 2);
+    auto *save = new QPushButton("Save", section);
+    save->setToolTip("Save current settings, replacing any preset with this name");
+    auto *apply = new QPushButton("Apply", section);
+    auto *remove = new QPushButton("Delete", section);
+    auto *match = new QPushButton("Match All", section);
+    match->setToolTip("Copy white balance and exposure to all other connected cameras");
+    grid->addWidget(save, 1, 0);
+    grid->addWidget(apply, 1, 1);
+    grid->addWidget(remove, 2, 0);
+    grid->addWidget(match, 2, 1);
+    scene_link_ = new QLabel(section);
+    scene_link_->setWordWrap(true);
+    scene_link_->setTextFormat(Qt::PlainText);
+    grid->addWidget(scene_link_, 3, 0, 1, 2);
+    auto *link = new QPushButton("Link scene", section);
+    link->setToolTip("Apply this preset to this camera when the current program scene goes live");
+    auto *unlink = new QPushButton("Unlink", section);
+    grid->addWidget(link, 4, 0);
+    grid->addWidget(unlink, 4, 1);
+
+    if (char *path = obs_module_config_path("camera-presets.json")) {
+      preset_path_ = QString::fromUtf8(path);
+      bfree(path);
+      QFile file(preset_path_);
+      if (file.exists() && (!file.open(QIODevice::ReadOnly) || !library_.load(file.readAll()))) {
+        preset_path_.clear();  // Preserve an unreadable or newer config.
+        scene_link_->setToolTip("Could not load camera-presets.json");
+        blog(LOG_WARNING, "[OpenStream] Cannot load camera-presets.json");
+      }
+    }
+    preset_names_->addItems(library_.presets.keys());
+    auto name = [this] { return preset_names_->currentText().trimmed(); };
+    connect(save, &QPushButton::clicked, this, [this, name] { captureSettings(name(), false); });
+    connect(match, &QPushButton::clicked, this, [this] { captureSettings({}, true); });
+    connect(apply, &QPushButton::clicked, this, [this, name] {
+      if (!library_.presets.contains(name())) return flash("Select a saved preset first.");
+      flash(openstream_apply_preset(currentSource(), library_.presets.value(name()), camera_presets::Scope::Full)
+                ? "Camera preset queued." : "Could not queue camera preset.");
+    });
+    connect(remove, &QPushButton::clicked, this, [this, name] {
+      if (!library_.presets.contains(name())) return flash("Select a saved preset first.");
+      auto next = library_;
+      next.remove(name());
+      persist(next, {}, "Preset and its scene links deleted.");
+    });
+    connect(link, &QPushButton::clicked, this, [this, name] {
+      const auto scene = currentScene();
+      if (scene.isEmpty() || displayed_source_uuid_.isEmpty()) return flash("Select a scene and camera.");
+      if (!library_.presets.contains(name())) return flash("Select a saved preset first.");
+      auto next = library_;
+      next.scenes[scene][displayed_source_uuid_] = name();
+      persist(next, name(), "Preset linked to current scene.");
+    });
+    connect(unlink, &QPushButton::clicked, this, [this, name] {
+      const auto scene = currentScene();
+      if (library_.lookup(scene, displayed_source_uuid_).isEmpty()) return flash("No preset linked.");
+      auto next = library_;
+      next.scenes[scene].remove(displayed_source_uuid_);
+      if (next.scenes[scene].isEmpty()) next.scenes.remove(scene);
+      persist(next, name(), "Scene link removed.");
+    });
+    return section;
+  }
+
   Section *buildProControls(QWidget *parent) {
     auto *controls_group = new Section("Pro controls", parent);
     auto *form = new QFormLayout(controls_group->body());
@@ -818,7 +978,9 @@ class OpenStreamDock final : public QWidget {
   static void onObsFrontendEvent(enum obs_frontend_event event, void *data) {
     auto *self = static_cast<OpenStreamDock *>(data);
     if (!self) return;
-    if (event == OBS_FRONTEND_EVENT_RECORDING_STARTED) {
+    if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED) {
+      QMetaObject::invokeMethod(self, [self] { self->recallScene(); }, Qt::QueuedConnection);
+    } else if (event == OBS_FRONTEND_EVENT_RECORDING_STARTED) {
       QMetaObject::invokeMethod(
           self,
           [self] {
@@ -1396,6 +1558,8 @@ class OpenStreamDock final : public QWidget {
     const QString source_uuid = source ? QString::fromUtf8(obs_source_get_uuid(source)) : QString();
     if (source_uuid != displayed_source_uuid_) {
       displayed_source_uuid_ = source_uuid;
+      last_manual_state_ = {};
+      updateSceneLink();
       pending_phone_.clear();
       zoom_send_timer_->stop();
       feedback_->hide();
@@ -1651,6 +1815,8 @@ class OpenStreamDock final : public QWidget {
     }
   }
 
+  QJsonObject last_manual_state_;
+
   void refreshProState(obs_source_t *source) {
     const auto state = QJsonDocument::fromJson(openstream_camera_pro_state(source)).object();
     pro_body_->setEnabled(!state.isEmpty());
@@ -1711,6 +1877,16 @@ class OpenStreamDock final : public QWidget {
     const double max_time = state.value("exposureTimeMaxNs").toDouble() / 1000000;
     shutter_->setRange(min_time, max_time);
     iso_->setRange(state.value("isoMin").toInt(), state.value("isoMax").toInt());
+    // Refresh recalled values once, preserving edits between typing and Set.
+    auto refreshManual = [&](const char *key, auto *widget, double scale) {
+      const auto value = state.value(key);
+      if (widget->hasFocus() || last_manual_state_.value(key) == value) return;
+      if (value.isDouble()) widget->setValue(value.toDouble() / scale);
+      last_manual_state_.insert(key, value);
+    };
+    refreshManual("exposureTimeNs", shutter_, 1000000);
+    refreshManual("sensitivityIso", iso_, 1);
+    refreshManual("focusDiopters", manual_focus_, 1);
     shutter_->setEnabled(min_time > 0);
     iso_->setEnabled(min_time > 0);
     manual_exposure_apply_->setEnabled(min_time > 0);

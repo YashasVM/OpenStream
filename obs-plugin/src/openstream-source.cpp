@@ -27,6 +27,7 @@
 #include "media-clock.hpp"
 #include "control-json.hpp"
 #include <QJsonArray>
+#include <QPromise>
 #include "socket-send.hpp"
 #include <util/platform.h>
 
@@ -4269,6 +4270,96 @@ auto forward_to_camera(obs_source_t *source, Fn &&fn)
     return fn(empty);
   }
   return fn(lookup_source_context(source));
+}
+
+namespace {
+struct PresetTarget {
+  std::weak_ptr<OpenStreamSource> source;
+  PhoneDevice phone;
+
+  bool active() const {
+    auto ctx = source.lock();
+    if (!ctx || ctx->destroying) return false;
+    std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+    const auto &current = ctx->active_phone;
+    return current && current->instance_id == phone.instance_id &&
+           current->host == phone.host && current->control_port == phone.control_port;
+  }
+
+  QJsonObject status() const {
+    std::string body;
+    if (!active() || !send_control_request(phone.host, phone.control_port, "GET", "/status", "", &body) ||
+        body.size() > 8192) return {};
+    return QJsonDocument::fromJson(QByteArray::fromStdString(body)).object();
+  }
+
+  bool post(const char *path, const QJsonObject &data) const {
+    return active() && send_control_command(phone.host, phone.control_port, path,
+        QJsonDocument(data).toJson(QJsonDocument::Compact).toStdString());
+  }
+
+  bool apply(const QJsonObject &preset, camera_presets::Scope scope) const {
+    auto current = status();
+    if (current.isEmpty()) return false;
+    if (scope == camera_presets::Scope::Full) {
+      const auto lens = preset.value("lens");
+      if (current.value("currentLens") != lens &&
+          current.value("availableLenses").toArray().contains(lens)) {
+        if (!post("/lens", {{"lens", lens}})) return false;
+        // Android acknowledges before the UI thread switches lenses. Re-read
+        // the new lens ranges on the serial worker, with a bounded wait.
+        for (int attempt = 0; attempt < 5; ++attempt) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(150));
+          current = status();
+          if (current.value("currentLens") == lens) break;
+        }
+        if (current.value("currentLens") != lens) return false;
+      }
+      const auto low = current.value("zoomMin").toDouble();
+      const auto high = current.value("zoomMax").toDouble();
+      if (low > 0 && high >= low &&
+          !post("/zoom", {{"value", std::clamp(preset.value("zoom").toDouble(), low, high)}}))
+        return false;
+    }
+    const auto commands = camera_presets::commands(preset, current.value("cameraControls").toObject(), scope);
+    for (const auto &command : commands)
+      if (!post("/camera", command)) return false;
+    return !commands.isEmpty();
+  }
+};
+
+template <typename Fn>
+bool queue_preset(obs_source_t *source, Fn work) {
+  return forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &ctx) {
+    if (!ctx || ctx->destroying) return false;
+    std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+    if (!ctx->active_phone) return false;
+    return ctx->camera_controls->post([target = PresetTarget{ctx, *ctx->active_phone}, work] {
+      work(target);
+    });
+  });
+}
+}  // namespace
+
+QFuture<QJsonObject> openstream_capture_preset(obs_source_t *source) {
+  auto promise = std::make_shared<QPromise<QJsonObject>>();
+  promise->start();
+  auto future = promise->future();
+  if (!queue_preset(source, [promise](const PresetTarget &target) {
+        promise->addResult(camera_presets::snapshot(target.status()));
+        promise->finish();
+      })) {
+    promise->finish();
+  }
+  return future;
+}
+
+bool openstream_apply_preset(obs_source_t *source, const QJsonObject &preset,
+                             camera_presets::Scope scope) {
+  return camera_presets::valid(preset) && queue_preset(source, [preset, scope](const PresetTarget &target) {
+    if (!target.apply(preset, scope))
+      blog(LOG_WARNING, "[OpenStream] Could not apply all camera settings to %s", target.phone.name.c_str());
+  });
 }
 
 bool openstream_post_camera_command(obs_source_t *source, const char *path,
