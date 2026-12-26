@@ -3,9 +3,11 @@
 #include "../src/async-control-client.hpp"
 #include "../src/iso-recorder-utils.hpp"
 #include "../src/media-clock.hpp"
+#include "../src/vendor-request-gate.hpp"
 #include "contract_helpers.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
@@ -30,6 +32,50 @@ int main() {
     saves[1].advance();
     check(!recreated.current());
   }
+
+  {
+    using namespace std::chrono_literals;
+    using Gate = automation::VendorRequestGate;
+    Gate gate;
+    check(!Gate::RequestGuard(gate));
+    gate.open();
+    std::future<void> drained;
+    {
+      Gate::RequestGuard first(gate);
+      check(first && gate.isOpen());
+      {
+        Gate::RequestGuard second(gate);
+        check(second && gate.beginShutdown());
+        std::promise<void> started;
+        auto ready = started.get_future();
+        drained = std::async(std::launch::async, [&gate, signal = std::move(started)]() mutable {
+          signal.set_value();
+          gate.drain();
+        });
+        ready.wait();
+        check(!gate.isOpen());
+        check(!Gate::RequestGuard(gate));
+        check(drained.wait_for(20ms) == std::future_status::timeout);
+      }
+      check(drained.wait_for(20ms) == std::future_status::timeout);
+    }
+    check(drained.wait_for(5s) == std::future_status::ready);
+    drained.get();
+    // The first caller is still cleaning up hotkeys, with no requests left.
+    std::promise<void> starting;
+    auto concurrent = std::async(std::launch::async, [&] {
+      starting.set_value();
+      return gate.beginShutdown();
+    });
+    starting.get_future().wait();
+    check(concurrent.wait_for(50ms) == std::future_status::timeout);
+    check(!Gate::RequestGuard(gate));
+    gate.finishShutdown();
+    check(concurrent.wait_for(5s) == std::future_status::ready);
+    check(!concurrent.get());
+    check(!gate.beginShutdown());
+  }
+
   {
     MediaClock clock;
     const uint64_t origin = 10'000'000'000ULL;

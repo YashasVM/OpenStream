@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -23,6 +24,8 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import dev.openstream.app.audio.microphones
+import dev.openstream.app.audio.selectInput
 import dev.openstream.app.discovery.UsbNetworkSupport
 import dev.openstream.app.network.HighQualityCapabilities
 import dev.openstream.app.stream.ConnectionTarget
@@ -43,6 +46,9 @@ class SettingsActivity : Activity() {
     private lateinit var inputLatency: EditText
     private lateinit var inputListeningPort: EditText
     private lateinit var adaptiveSwitch: Switch
+    private var audioInputKey: String? = null
+    private lateinit var audioInput: TextView
+    private lateinit var safetySwitch: Switch
     private lateinit var microphoneSwitch: Switch
     private var safeZone = SafeZone.OFF
     private lateinit var safeZoneButton: TextView
@@ -95,6 +101,9 @@ class SettingsActivity : Activity() {
         inputLatency = findViewById(R.id.settingsLatency)
         inputListeningPort = findViewById(R.id.settingsListeningPort)
         adaptiveSwitch = findViewById(R.id.settingsAdaptive)
+        audioInput = findViewById(R.id.settingsAudioInput)
+        audioInput.setOnClickListener { chooseAudioInput() }
+        safetySwitch = findViewById(R.id.settingsSafety)
         microphoneSwitch = findViewById(R.id.settingsMicrophone)
         crosshairSwitch = findViewById(R.id.settingsCrosshair)
         safeZoneButton = findViewById(R.id.settingsSafeZone)
@@ -394,6 +403,30 @@ class SettingsActivity : Activity() {
         }
     }
 
+    private fun microphones() = requireNotNull(getSystemService(AudioManager::class.java))
+        .microphones().keys.toList()
+
+    private fun renderInput() {
+        val current = selectInput(audioInputKey, microphones())
+        val label = current?.name ?: if (audioInputKey == null) "Auto" else "Auto (preferred input unavailable)"
+        audioInput.text = "Audio input · $label  ▾"
+    }
+
+    private fun chooseAudioInput() {
+        val devices = microphones()
+        val labels = listOf("Auto") + devices.map { "${it.name} (#${it.id})" }
+        val selected = devices.indexOfFirst { it.key == audioInputKey } + 1
+        AlertDialog.Builder(this)
+            .setTitle("Preferred audio input")
+            .setSingleChoiceItems(labels.toTypedArray(), selected) { dialog, index ->
+                audioInputKey = devices.getOrNull(index - 1)?.key
+                renderInput()
+                dialog.dismiss()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
     private fun loadSettings() {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val latency = prefs.getInt(KEY_LATENCY, ConnectionTarget.DEFAULT_LATENCY_MS)
@@ -413,6 +446,11 @@ class SettingsActivity : Activity() {
         }.takeIf { it >= 0 } ?: 1
         updateSelectedProfileUi()
         adaptiveSwitch.isChecked = prefs.getBoolean(KEY_ADAPTIVE_BITRATE, true)
+        audioInputKey = prefs.getString(KEY_AUDIO_INPUT, null)
+        renderInput()
+        findViewById<Switch>(R.id.settingsHighPass).isChecked = prefs.getBoolean(KEY_HIGH_PASS, false)
+        findViewById<Switch>(R.id.settingsLimiter).isChecked = prefs.getBoolean(KEY_LIMITER, false)
+        safetySwitch.isChecked = prefs.getBoolean(KEY_SAFETY, true)
         microphoneSwitch.isChecked = prefs.getBoolean(KEY_MICROPHONE_ENABLED, true)
         safeZone = SafeZone.fromPreference(prefs.getString(KEY_SAFE_ZONE, null))
         safeZoneButton.text = "Safe zone · ${safeZone.label}"
@@ -466,6 +504,10 @@ class SettingsActivity : Activity() {
             .putBoolean(KEY_LATENCY_CUSTOM, inputLatency.text.toString().trim().isNotEmpty())
             .putInt(KEY_LISTENING_PORT, listenPort)
             .putBoolean(KEY_ADAPTIVE_BITRATE, adaptiveSwitch.isChecked)
+            .putString(KEY_AUDIO_INPUT, audioInputKey)
+            .putBoolean(KEY_HIGH_PASS, findViewById<Switch>(R.id.settingsHighPass).isChecked)
+            .putBoolean(KEY_LIMITER, findViewById<Switch>(R.id.settingsLimiter).isChecked)
+            .putBoolean(KEY_SAFETY, safetySwitch.isChecked)
             .putBoolean(KEY_MICROPHONE_ENABLED, microphoneSwitch.isChecked || entry.isMicOnly)
             .putBoolean(KEY_MIC_ONLY_MODE, entry.isMicOnly)
             .putString(KEY_SAFE_ZONE, safeZone.name)
@@ -533,6 +575,10 @@ class SettingsActivity : Activity() {
         const val KEY_LISTENING_PORT = "listening_port"
         const val KEY_VIDEO_QUALITY = "video_quality"
         const val KEY_ADAPTIVE_BITRATE = "adaptive_bitrate"
+        const val KEY_AUDIO_INPUT = "audio_input"
+        const val KEY_HIGH_PASS = "audio_high_pass"
+        const val KEY_LIMITER = "audio_limiter"
+        const val KEY_SAFETY = "thermal_safety"
         const val KEY_MICROPHONE_ENABLED = "microphone_enabled"
         const val KEY_LATENCY_CUSTOM = "latency_custom"
         const val KEY_MIC_ONLY_MODE = "mic_only_mode"

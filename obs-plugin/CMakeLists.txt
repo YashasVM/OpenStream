@@ -25,6 +25,10 @@ add_library(openstream-obs MODULE
 )
 
 if (BUILD_TESTING)
+    add_executable(openstream-iso-timeline-tests tests/test_iso_timeline.cpp)
+    target_include_directories(openstream-iso-timeline-tests PRIVATE src)
+    add_test(NAME openstream-iso-timeline-tests COMMAND openstream-iso-timeline-tests)
+
     add_executable(openstream-obs-contract-tests
         tests/test_contracts.cpp
         src/async-control-client.cpp
@@ -51,12 +55,17 @@ if (BUILD_TESTING)
     target_link_libraries(openstream-camera-presets-tests PRIVATE Qt6::Core)
     add_test(NAME openstream-camera-presets-tests COMMAND openstream-camera-presets-tests)
 
+    add_executable(openstream-automation-tests tests/test_automation.cpp)
+    target_include_directories(openstream-automation-tests PRIVATE src)
+    target_link_libraries(openstream-automation-tests PRIVATE Qt6::Core)
+    add_test(NAME openstream-automation-tests COMMAND openstream-automation-tests)
+
     add_executable(openstream-control-json-tests tests/test_control_json.cpp)
     target_include_directories(openstream-control-json-tests PRIVATE src)
     target_link_libraries(openstream-control-json-tests PRIVATE Qt6::Core)
     add_test(NAME openstream-control-json-tests COMMAND openstream-control-json-tests)
     if (WIN32)
-        set_tests_properties(openstream-control-json-tests openstream-camera-presets-tests PROPERTIES
+        set_tests_properties(openstream-control-json-tests openstream-camera-presets-tests openstream-automation-tests PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     endif()
 endif()
@@ -249,7 +258,7 @@ if (WIN32 OR (UNIX AND NOT APPLE))
             REQUIRED
         )
     endif()
-    target_sources(openstream-obs PRIVATE src/openstream-dock.cpp)
+    target_sources(openstream-obs PRIVATE src/openstream-dock.cpp src/obs-automation.cpp)
     target_link_libraries(openstream-obs PRIVATE Qt6::Widgets ${OBS_FRONTEND_LIBRARY})
 endif()
 

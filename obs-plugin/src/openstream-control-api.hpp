@@ -1,6 +1,7 @@
 #pragma once
 
 #include "camera-presets.hpp"
+#include "camera-safety.hpp"
 #include <QFuture>
 #include <obs.h>
 #include <stddef.h>
@@ -8,6 +9,9 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <memory>
+
+namespace openstream::iso { struct IsoTimeline; }
 
 // UI-safe bridge used by the frontend dock. The source reference is used only
 // during the call; queued work copies its network target and JSON body.
@@ -53,7 +57,7 @@ void openstream_unregister_dock();
 
 const char *openstream_camera_pro_state(obs_source_t *source);
 
-double openstream_camera_temperature(obs_source_t *source);
+CameraSafety openstream_camera_safety(obs_source_t *source);
 
 // 1-Click Optical-Acoustic External Mic Auto-Sync + NTP/SEI latency status.
 // Measures exact video-vs-external-mic offset and applies obs_source_set_sync_offset().
@@ -69,6 +73,7 @@ struct OpenStreamIsoRecordConfig {
   int segment_minutes = 0;         // 0 = single file; >0 splits into N-minute chunks
   bool include_audio = true;
   bool skip_hidden_decode = true;  // Skip video decode when source is off-scene in OBS
+  std::shared_ptr<openstream::iso::IsoTimeline> timeline;
 };
 
 struct OpenStreamIsoRecordStatus {

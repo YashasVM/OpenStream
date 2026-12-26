@@ -1,5 +1,14 @@
+#include "obs-automation.hpp"
 #include "openstream-control-api.hpp"
 #include "control-json.hpp"
+#include "iso-timeline.hpp"
+
+#include <QDateTime>
+#include <QFileInfo>
+#include <QSaveFile>
+#include <QUrl>
+#include <atomic>
+#include <future>
 
 #include <obs-frontend-api.h>
 #include <obs-module.h>
@@ -30,6 +39,7 @@
 #include <QLineEdit>
 #include <QMetaObject>
 #include <QPixmap>
+#include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
@@ -55,6 +65,66 @@
 namespace {
 constexpr int kSourceRefreshMs = 1500;
 constexpr int kFeedbackHoldMs = 4000;
+
+// The last reference may belong to a muxer thread. Publish the result through
+// a future so finalization never touches a widget or requires a running event loop.
+struct TimelineExport final : openstream::iso::IsoTimeline {
+  QString path;
+  std::promise<QString> result;
+
+  ~TimelineExport() {
+    const auto warning = failed_finalizations
+        ? QStringLiteral("Warning: %1 ISO file(s) failed to finalize and were excluded. ")
+              .arg(failed_finalizations)
+        : QString{};
+    // A storage cap can remove early segments before the session ends.
+    std::erase_if(clips, [](const auto &clip) {
+      return !QFileInfo(QString::fromStdString(clip.path)).isFile();
+    });
+    for (auto &clip : clips) {
+      const QFileInfo file(QString::fromStdString(clip.path));
+      clip.path = QUrl::fromLocalFile(file.absoluteFilePath()).toEncoded().toStdString();
+    }
+    if (clips.empty()) {
+      result.set_value(warning + "No ISO media available for FCPXML export.");
+      return;
+    }
+    const auto xml = openstream::iso::make_fcpxml(format, std::move(clips), cuts);
+    QSaveFile file(path);
+    const auto size = static_cast<qint64>(xml.size());
+    if (file.open(QIODevice::WriteOnly) && file.write(xml.data(), size) == size && file.commit())
+      result.set_value(warning + "Timeline: " + QDir::toNativeSeparators(path));
+    else
+      result.set_value(warning + "FCPXML export failed: " + file.errorString());
+  }
+};
+
+bool collectSceneCameras(obs_scene_t *, obs_sceneitem_t *item, void *data) {
+  if (!obs_sceneitem_visible(item)) return true;
+  auto *source = obs_sceneitem_get_source(item);
+  if (openstream_is_camera_source(source)) {
+    static_cast<QStringList *>(data)->append(QString::fromUtf8(obs_source_get_name(source)));
+  } else if (auto *nested = obs_sceneitem_is_group(item)
+                                ? obs_sceneitem_group_get_scene(item)
+                                : obs_scene_from_source(source)) {
+    obs_scene_enum_items(nested, collectSceneCameras, data);
+  }
+  return true;
+}
+
+openstream::iso::SceneCut currentSceneCut() {
+  openstream::iso::SceneCut cut{};
+  if (auto *source = obs_frontend_get_current_scene()) {
+    cut.scene = obs_source_get_name(source);
+    QStringList cameras;
+    if (auto *scene = obs_scene_from_source(source))
+      obs_scene_enum_items(scene, collectSceneCameras, &cameras);
+    cameras.removeDuplicates();
+    cut.cameras = cameras.join(", ").toStdString();
+    obs_source_release(source);
+  }
+  return cut;
+}
 
 void makeSecondary(QLabel *label) {
   // OBS 30+ themes style these classes; the font tweak keeps other themes tidy.
@@ -231,6 +301,19 @@ class OpenStreamDock final : public QWidget {
     refreshSources();
   }
 
+  void runAction(automation::Action action) {
+    using automation::Action;
+    if (action == Action::ToggleIso || action == Action::StartIso || action == Action::StopIso) {
+      refreshSources();
+      if (action == Action::StopIso || (action == Action::ToggleIso && anySourceIsoRecording()))
+        stopAllIsoRecordings(false);
+      else
+        startSelectedIsoRecordings(false);
+    } else if (auto *source = currentSource()) {
+      openstream_camera_action(source, action);
+    }
+  }
+
   ~OpenStreamDock() override {
     obs_frontend_remove_event_callback(&OpenStreamDock::onObsFrontendEvent, this);
     openstream_stop_all_iso_recordings();
@@ -261,6 +344,11 @@ class OpenStreamDock final : public QWidget {
     makeSecondary(status_detail_);
     text->addWidget(status_title_);
     text->addWidget(status_detail_);
+    safety_ = new QLabel(parent);
+    safety_->setTextFormat(Qt::PlainText);
+    safety_->setWordWrap(true);
+    safety_->hide();
+    text->addWidget(safety_);
     header->addWidget(status_dot_, 0, Qt::AlignVCenter);
     header->addLayout(text, 1);
     layout->addLayout(header);
@@ -693,6 +781,23 @@ class OpenStreamDock final : public QWidget {
     form->setRowWrapPolicy(QFormLayout::WrapLongRows);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
+    orientation_lock_ = new QComboBox(controls_group);
+    orientation_lock_->setAccessibleName("Camera orientation lock");
+    orientation_lock_->addItem("Auto", "auto");
+    for (int angle : {0, 90, 180, 270}) {
+      orientation_lock_->addItem(QString::number(angle) + QChar(0x00b0), QString::number(angle));
+    }
+    mirror_ = new QCheckBox("Mirror horizontally", controls_group);
+    form->addRow("Orientation", orientation_lock_);
+    form->addRow(mirror_);
+    connect(orientation_lock_, &QComboBox::activated, this, [this](int index) {
+      sendPro({{"command", "orientationLock"},
+               {"orientationLock", orientation_lock_->itemData(index).toString()}});
+    });
+    connect(mirror_, &QCheckBox::clicked, this, [this](bool checked) {
+      sendPro({{"command", "mirror"}, {"mirror", checked}});
+    });
+
     exposure_ = new QSpinBox(controls_group);
     exposure_->setAccessibleName("Exposure compensation steps");
     ae_lock_ = new QCheckBox("Lock", controls_group);
@@ -882,6 +987,15 @@ class OpenStreamDock final : public QWidget {
         "Automatically start and stop ISO recording for all checked OpenStream cameras "
         "whenever you start or stop recording in OBS");
     panel_layout->addWidget(iso_sync_obs_);
+    iso_export_ = new QCheckBox("Export FCPXML timeline", iso_panel_);
+    iso_export_->setToolTip("Save aligned camera lanes and program scene markers on stop");
+    panel_layout->addWidget(iso_export_);
+    iso_export_status_ = new QLabel(iso_panel_);
+    iso_export_status_->setTextFormat(Qt::PlainText);
+    iso_export_status_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    iso_export_status_->setWordWrap(true);
+    iso_export_status_->hide();
+    panel_layout->addWidget(iso_export_status_);
 
     auto *iso_settings_section = new Section("ISO settings", iso_panel_);
     auto *form = new QFormLayout(iso_settings_section->body());
@@ -970,6 +1084,7 @@ class OpenStreamDock final : public QWidget {
       }
     });
     connect(iso_dir_edit_, &QLineEdit::editingFinished, this, [this] { saveIsoSettings(); });
+    connect(iso_export_, &QCheckBox::toggled, this, [this] { saveIsoSettings(); });
     connect(iso_sync_obs_, &QCheckBox::toggled, this, [this] { saveIsoSettings(); });
     connect(iso_container_combo_, &QComboBox::currentIndexChanged, this,
             [this] { saveIsoSettings(); });
@@ -1016,6 +1131,15 @@ class OpenStreamDock final : public QWidget {
       // Invalidate worker jobs immediately, even for scenes without links.
       const auto ticket = self->scene_generation_.advance();
       QMetaObject::invokeMethod(self, [self, ticket] { self->recallScene(ticket); }, Qt::QueuedConnection);
+
+      const auto at = openstream::iso::SessionClock::now();
+      if (!self->capturing_cuts_.load()) return;
+      auto cut = currentSceneCut();
+      QMetaObject::invokeMethod(self, [self, at, cut = std::move(cut)]() mutable {
+        if (!self->timeline_ || at < self->timeline_->origin || cut.scene.empty()) return;
+        cut.offset_us = self->timeline_->elapsed(at);
+        self->timeline_->cuts.push_back(std::move(cut));
+      });
     } else if (event == OBS_FRONTEND_EVENT_RECORDING_STARTED) {
       QMetaObject::invokeMethod(
           self,
@@ -1076,7 +1200,8 @@ class OpenStreamDock final : public QWidget {
     } else {
       for (obs_source_t *source : sources_) {
         if (!isSourceSelectedForIso(source)) continue;
-        if (openstream_start_iso_recording(source, cfg)) ++started;
+        if (openstream_iso_recording_status(source).recording ||
+            openstream_start_iso_recording(source, cfg)) ++started;
       }
     }
     if (started > 0) {
@@ -1158,6 +1283,7 @@ class OpenStreamDock final : public QWidget {
     QSettings settings("OpenStream", "OpenStreamOBS");
     const QString saved_dir = settings.value("iso/outputDir").toString().trimmed();
     iso_dir_edit_->setText(saved_dir.isEmpty() ? defaultIsoOutputDir() : saved_dir);
+    iso_export_->setChecked(settings.value("iso/exportFcpxml", true).toBool());
     iso_sync_obs_->setChecked(settings.value("iso/syncWithObs", false).toBool());
     iso_skip_hidden_decode_->setChecked(settings.value("iso/skipHiddenDecode", true).toBool());
     iso_include_audio_->setChecked(settings.value("iso/includeAudio", true).toBool());
@@ -1179,6 +1305,7 @@ class OpenStreamDock final : public QWidget {
     if (!iso_dir_edit_) return;
     QSettings settings("OpenStream", "OpenStreamOBS");
     settings.setValue("iso/outputDir", iso_dir_edit_->text().trimmed());
+    settings.setValue("iso/exportFcpxml", iso_export_->isChecked());
     settings.setValue("iso/syncWithObs", iso_sync_obs_->isChecked());
     settings.setValue("iso/skipHiddenDecode", iso_skip_hidden_decode_->isChecked());
     settings.setValue("iso/includeAudio", iso_include_audio_->isChecked());
@@ -1187,10 +1314,28 @@ class OpenStreamDock final : public QWidget {
     settings.setValue("iso/segmentMinutes", iso_segment_combo_->currentData().toInt());
   }
 
-  OpenStreamIsoRecordConfig currentIsoConfig() const {
+  OpenStreamIsoRecordConfig currentIsoConfig() {
     OpenStreamIsoRecordConfig cfg;
     QString dir = iso_dir_edit_ ? iso_dir_edit_->text().trimmed() : QString();
     if (dir.isEmpty()) dir = defaultIsoOutputDir();
+    if (iso_export_->isChecked() && !timeline_) {
+      timeline_ = std::make_shared<TimelineExport>();
+      obs_video_info video{};
+      if (obs_get_video_info(&video) && video.fps_num && video.fps_den) {
+        timeline_->format = {static_cast<int>(video.output_width), static_cast<int>(video.output_height),
+                             static_cast<int>(video.fps_num), static_cast<int>(video.fps_den)};
+      }
+      const auto stamp = QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm-ss-zzz");
+      timeline_->path = QDir(dir).absoluteFilePath("OpenStream_ISO_" + stamp + ".fcpxml");
+      export_result_ = timeline_->result.get_future();
+      iso_export_status_->hide();
+      auto initial = currentSceneCut();
+      if (!initial.scene.empty()) timeline_->cuts.push_back(std::move(initial));
+      capturing_cuts_.store(true);
+    }
+    cfg.timeline = timeline_;
+    // Cameras added mid-session should land alongside the timeline.
+    if (timeline_) dir = QFileInfo(timeline_->path).absolutePath();
     cfg.output_dir = dir.toUtf8().constData();
     cfg.container =
         iso_container_combo_ ? iso_container_combo_->currentData().toString().toStdString() : "mkv";
@@ -1364,6 +1509,18 @@ class OpenStreamDock final : public QWidget {
     }
 
     const bool any_rec = recording_count > 0;
+    iso_export_->setEnabled(!any_rec);
+    if (!any_rec && timeline_) {
+      capturing_cuts_.store(false);
+      timeline_.reset();
+      iso_export_status_->setText("Finalizing FCPXML timeline...");
+      iso_export_status_->show();
+    }
+    if (export_result_.valid() &&
+        export_result_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      iso_export_status_->setText(export_result_.get());
+      iso_export_status_->show();
+    }
     iso_record_all_btn_->setEnabled(!sources_.empty() && (any_rec || selected_count > 0));
     iso_record_all_btn_->setText(
         any_rec ? QStringLiteral("\u25a0 Stop All ISO")
@@ -1589,6 +1746,27 @@ class OpenStreamDock final : public QWidget {
     }
   }
 
+  void showSafety(const CameraSafety &state) {
+    QStringList parts;
+    if (!state.tier.empty()) parts << QString::fromStdString(state.tier).toUpper();
+    if (state.temperature) parts << QString::number(*state.temperature, 'f', 1) + QChar(0x00b0) + "C";
+    if (state.percent) parts << QString::number(*state.percent) + "%";
+    if (state.charging) parts << (*state.charging ? "Charging" : "On battery");
+    if (!state.enabled) parts << "Automation off";
+    if (state.dimmed) parts << "Dimmed";
+    if (state.cap_bps) parts << QString("Limit %1 kbps").arg(*state.cap_bps / 1000);
+    if (state.rejected) parts << "Bitrate change failed";
+    if (!state.warning.empty()) parts << QString::fromStdString(state.warning);
+    else if (state.tier == "hot" || state.tier == "critical") parts << "Cool the phone now";
+    const QString color = state.tier == "critical" || state.rejected ? "#ff6262" :
+                          state.tier == "hot" ? "#ff9147" :
+                          state.tier == "warm" ? "#eeb843" :
+                          state.tier == "nominal" ? "#46c97d" : "#aab3bd";
+    safety_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(color));
+    safety_->setText(parts.join(QStringLiteral(" \u00b7 ")));
+    safety_->setVisible(!parts.isEmpty());
+  }
+
   void updateSelectedSource(bool replace_name) {
     obs_source_t *source = currentSource();
     const QString source_uuid = source ? QString::fromUtf8(obs_source_get_uuid(source)) : QString();
@@ -1603,6 +1781,7 @@ class OpenStreamDock final : public QWidget {
     }
     source_picker_->setVisible(sources_.size() > 1);
     settings_->setVisible(source != nullptr);
+    if (!source) safety_->hide();
 
     if (!source) {
       disconnect_->hide();
@@ -1621,6 +1800,7 @@ class OpenStreamDock final : public QWidget {
       name_->setText(QString::fromUtf8(obs_source_get_name(source)));
     }
     const auto status = openstream_camera_connection_status(source);
+    if (!status.receiving || status.manual) safety_->hide();
     const QString transport = QString::fromStdString(status.transport);
     syncTransportButtons(transport);
     transport_panel_->setVisible(!status.manual);
@@ -1641,10 +1821,7 @@ class OpenStreamDock final : public QWidget {
       } else if (status.manual) {
         detail << QStringLiteral("Manual SRT");
       }
-      const double temperature = openstream_camera_temperature(source);
-      if (std::isfinite(temperature)) {
-        detail << QString::number(temperature, 'f', 0) + QChar(0x00b0) + "C";
-      }
+      if (!status.manual) showSafety(openstream_camera_safety(source));
       status_detail_->setText(detail.join(QStringLiteral(" \u00b7 ")));
       disconnect_->show();
       showPage(status.manual ? nullptr : camera_page_);
@@ -1857,6 +2034,13 @@ class OpenStreamDock final : public QWidget {
   void refreshProState(obs_source_t *source) {
     const auto state = QJsonDocument::fromJson(openstream_camera_pro_state(source)).object();
     pro_body_->setEnabled(!state.isEmpty());
+    const bool can_transform = frame_controls_supported(state);
+    orientation_lock_->setEnabled(can_transform);
+    mirror_->setEnabled(can_transform);
+    // activated/clicked only fire for user input, so polling never echoes a command.
+    orientation_lock_->setCurrentIndex(
+        can_transform ? orientation_lock_->findData(state.value("orientationLock").toString()) : -1);
+    mirror_->setChecked(can_transform && state.value("mirror").toBool());
     {
       QSignalBlocker block(exposure_);
       exposure_->setRange(state.value("exposureMin").toInt(), state.value("exposureMax").toInt());
@@ -2095,6 +2279,7 @@ class OpenStreamDock final : public QWidget {
   QLabel *status_dot_ = nullptr;
   QLabel *status_title_ = nullptr;
   QLabel *status_detail_ = nullptr;
+  QLabel *safety_ = nullptr;
   QPushButton *disconnect_ = nullptr;
   QWidget *source_picker_ = nullptr;
   QVBoxLayout *source_options_ = nullptr;
@@ -2144,6 +2329,8 @@ class OpenStreamDock final : public QWidget {
   QSpinBox *exposure_ = nullptr;
   QCheckBox *ae_lock_ = nullptr;
   QCheckBox *awb_lock_ = nullptr;
+  QComboBox *orientation_lock_ = nullptr;
+  QCheckBox *mirror_ = nullptr;
   QCheckBox *focus_lock_ = nullptr;
   QComboBox *stabilization_ = nullptr;
   QStringList stabilization_modes_;
@@ -2171,6 +2358,11 @@ class OpenStreamDock final : public QWidget {
   QLabel *iso_status_label_ = nullptr;
   QPushButton *iso_record_all_btn_ = nullptr;
   QPushButton *iso_record_one_btn_ = nullptr;
+  std::atomic<bool> capturing_cuts_{false};
+  std::shared_ptr<TimelineExport> timeline_;
+  std::future<QString> export_result_;
+  QCheckBox *iso_export_ = nullptr;
+  QLabel *iso_export_status_ = nullptr;
   QCheckBox *iso_sync_obs_ = nullptr;
   QLineEdit *iso_dir_edit_ = nullptr;
   QComboBox *iso_container_combo_ = nullptr;
@@ -2193,8 +2385,12 @@ class OpenStreamDock final : public QWidget {
   std::vector<obs_source_t *> sources_;
 };
 
-OpenStreamDock *g_dock = nullptr;
+QPointer<OpenStreamDock> g_dock;
 }  // namespace
+
+void openstream_dock_action(automation::Action action) {
+  if (g_dock) g_dock->runAction(action);
+}
 
 void openstream_register_dock() {
   if (g_dock) return;
@@ -2202,12 +2398,15 @@ void openstream_register_dock() {
   // OBS 30+ owns the dock wrapper and the widget after registration.
   if (!obs_frontend_add_dock_by_id("openstream-camera-control",
                                    "OpenStream Camera Control", g_dock)) {
-    delete g_dock;
+    delete g_dock.data();
     g_dock = nullptr;
+  } else {
+    openstream_register_automation();
   }
 }
 
 void openstream_unregister_dock() {
+  openstream_unregister_automation();
   if (!g_dock) return;
   // OBS owns the QDockWidget wrapper and destroys the child widget when the
   // dock is removed. Clear our non-owning pointer before triggering teardown.
