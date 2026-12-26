@@ -1,9 +1,12 @@
 #pragma once
 
+#include "camera-presets.hpp"
 #include "camera-safety.hpp"
+#include <QFuture>
 #include <obs.h>
 #include <stddef.h>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 #include <memory>
@@ -97,3 +100,9 @@ bool openstream_camera_preview_frame(obs_source_t *source,
                                      int *height,
                                      std::vector<uint8_t> *rgba_out,
                                      uint64_t *generation_out);
+
+// Read after pending edits and apply each batch as one bounded queue item.
+QFuture<QJsonObject> openstream_capture_preset(obs_source_t *source);
+std::optional<QFuture<camera_presets::ApplyResult>> openstream_apply_preset(
+    obs_source_t *source, const QJsonObject &preset, camera_presets::Scope scope,
+    camera_presets::Generation::Ticket ticket = {});

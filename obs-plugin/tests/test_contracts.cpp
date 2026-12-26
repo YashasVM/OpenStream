@@ -1,3 +1,5 @@
+#include "../src/preset-generation.hpp"
+#include <map>
 #include "../src/async-control-client.hpp"
 #include "../src/iso-recorder-utils.hpp"
 #include "../src/media-clock.hpp"
@@ -11,6 +13,26 @@
 #include <future>
 
 int main() {
+  {
+    using camera_presets::Generation;
+    Generation scene;
+    const auto first = scene.advance();
+    check(first.current());
+    const auto second = scene.advance();
+    check(!first.current() && second.current());
+    scene.advance();  // Unlinked scene, no replacement job.
+    check(!second.current() && Generation::Ticket{}.current());
+
+    std::map<int, Generation> saves;
+    const auto pending = saves[1].advance();
+    const auto unrelated = saves[2].advance();
+    saves.erase(1);
+    const auto recreated = saves[1].advance();
+    check(!pending.current() && recreated.current() && unrelated.current());
+    saves[1].advance();
+    check(!recreated.current());
+  }
+
   {
     using namespace std::chrono_literals;
     using Gate = automation::VendorRequestGate;

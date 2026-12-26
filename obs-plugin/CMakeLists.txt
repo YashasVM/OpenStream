@@ -50,6 +50,11 @@ endif()
 find_package(Qt6 6.2 COMPONENTS Core REQUIRED)
 
 if (BUILD_TESTING)
+    add_executable(openstream-camera-presets-tests tests/test_camera_presets.cpp)
+    target_include_directories(openstream-camera-presets-tests PRIVATE src)
+    target_link_libraries(openstream-camera-presets-tests PRIVATE Qt6::Core)
+    add_test(NAME openstream-camera-presets-tests COMMAND openstream-camera-presets-tests)
+
     add_executable(openstream-automation-tests tests/test_automation.cpp)
     target_include_directories(openstream-automation-tests PRIVATE src)
     target_link_libraries(openstream-automation-tests PRIVATE Qt6::Core)
@@ -60,7 +65,7 @@ if (BUILD_TESTING)
     target_link_libraries(openstream-control-json-tests PRIVATE Qt6::Core)
     add_test(NAME openstream-control-json-tests COMMAND openstream-control-json-tests)
     if (WIN32)
-        set_tests_properties(openstream-control-json-tests openstream-automation-tests PROPERTIES
+        set_tests_properties(openstream-control-json-tests openstream-camera-presets-tests openstream-automation-tests PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     endif()
 endif()
