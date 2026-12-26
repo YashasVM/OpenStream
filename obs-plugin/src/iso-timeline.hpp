@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -54,15 +55,19 @@ struct IsoTimeline {
   TimelineFormat format;
   std::vector<SceneCut> cuts;  // frontend thread only
   std::vector<IsoClip> clips;
+  int failed_finalizations = 0;
   std::mutex clips_mutex;
 
   int64_t elapsed(SessionClock::time_point at) const {
     return std::chrono::duration_cast<std::chrono::microseconds>(at - origin).count();
   }
 
-  void append(IsoClip clip) {
+  void finish_clip(IsoClip clip, int trailer_result, int close_result) {
     std::lock_guard<std::mutex> lock(clips_mutex);
-    clips.push_back(std::move(clip));
+    if (trailer_result < 0 || close_result < 0)
+      ++failed_finalizations;
+    else if (clip.duration_us > 0)
+      clips.push_back(std::move(clip));
   }
 };
 
@@ -107,9 +112,6 @@ inline std::string make_fcpxml(TimelineFormat fmt, std::vector<IsoClip> clips,
     if (!lane.number) lane.number = lanes.size();
     // Arrival jitter at a segment boundary must not overlap the preceding part.
     const auto offset = std::max(lane.end, fmt.frames(clip.offset_us));
-    const auto duration = std::max<int64_t>(1, fmt.frames(clip.duration_us));
-    lane.end = offset + duration;
-    end = std::max(end, lane.end);
     TimelineFormat source = fmt;
     if (clip.width > 0 && clip.height > 0) {
       source.width = clip.width;
@@ -119,16 +121,28 @@ inline std::string make_fcpxml(TimelineFormat fmt, std::vector<IsoClip> clips,
       source.fps_num = clip.fps_num;
       source.fps_den = clip.fps_den;
     }
+    const auto asset_frames = std::max<int64_t>(1, source.frames(clip.duration_us));
+    // Floor the declared media length in sequence frames before trimming.
+    const int64_t num = int64_t(source.fps_den) * fmt.fps_num;
+    const int64_t den = int64_t(source.fps_num) * fmt.fps_den;
+    const auto divisor = std::gcd(num, den);
+    const auto available = asset_frames * (num / divisor) / (den / divisor);
+    const auto duration = std::min(available, std::max<int64_t>(1, fmt.frames(clip.duration_us)));
+    // Preserve sub-frame media at its exact length and reserve its whole lane frame.
+    const auto asset_time = source.time(asset_frames);
+    lane.end = offset + std::max<int64_t>(1, duration);
+    end = std::max(end, lane.end);
     write_format("f" + id, source);
     resources << "<asset id=\"a" << id << "\" name=\"" << name
               << "\" start=\"0s\" duration=\""
-              << source.time(std::max<int64_t>(1, source.frames(clip.duration_us)))
+              << asset_time
               << "\" format=\"f" << id << "\" hasVideo=\"1\" hasAudio=\""
               << (clip.audio ? 1 : 0) << "\"><media-rep kind=\"original-media\" src=\""
               << xml_attribute(clip.path) << "\"/></asset>\n";
     story << "<asset-clip ref=\"a" << id << "\" name=\"" << name
           << "\" lane=\"" << lane.number << "\" start=\"0s\" offset=\""
-          << fmt.time(offset) << "\" duration=\"" << fmt.time(duration) << "\"/>\n";
+          << fmt.time(offset) << "\" duration=\""
+          << (duration ? fmt.time(duration) : asset_time) << "\"/>\n";
   }
   for (const auto &cut : cuts) {
     const auto frame = fmt.frames(cut.offset_us);

@@ -355,6 +355,8 @@ void IsoRecorder::prune_storage_if_needed(const std::string &output_dir,
 }
 
 void IsoRecorder::close_output_file_writer() {
+  int trailer_result = 0;
+  int close_result = 0;
   if (aac_bsf_) {
     av_bsf_free(&aac_bsf_);
     aac_bsf_ = nullptr;
@@ -362,17 +364,22 @@ void IsoRecorder::close_output_file_writer() {
   if (out_ctx_) {
     if (rebaser_.is_anchored()) {
       prior_segments_duration_ms_ += rebaser_.duration_ms();
-      av_write_trailer(out_ctx_);
+      trailer_result = av_write_trailer(out_ctx_);
     }
     if (out_ctx_->oformat && !(out_ctx_->oformat->flags & AVFMT_NOFILE) &&
         out_ctx_->pb) {
-      avio_closep(&out_ctx_->pb);
+      close_result = avio_closep(&out_ctx_->pb);
     }
     avformat_free_context(out_ctx_);
     out_ctx_ = nullptr;
   }
-  if (active_timeline_ && active_clip_.duration_us > 0)
-    active_timeline_->append(std::move(active_clip_));
+  if (trailer_result < 0 || close_result < 0) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_error_ = "Could not finalize ISO file: " +
+                  av_err_string(trailer_result < 0 ? trailer_result : close_result);
+  }
+  if (active_timeline_)
+    active_timeline_->finish_clip(std::move(active_clip_), trailer_result, close_result);
   active_timeline_.reset();
   active_clip_ = {};
   if (!active_output_path_.empty()) {

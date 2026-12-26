@@ -29,7 +29,10 @@ class TimelineTests(unittest.TestCase):
         ):
             self.assertIn(token, dock)
         self.assertIn("config_.timeline->elapsed(SessionClock::now())", recorder)
-        self.assertLess(recorder.index("av_write_trailer"), recorder.index("active_timeline_->append"))
+        finish = recorder.index("active_timeline_->finish_clip")
+        self.assertLess(recorder.index("trailer_result = av_write_trailer"), finish)
+        self.assertLess(recorder.index("close_result = avio_closep"), finish)
+        self.assertIn("failed_finalizations", dock)
 
     def test_generated_document(self):
         binary = os.environ.get("OPENSTREAM_TIMELINE_TEST")
@@ -51,6 +54,10 @@ class TimelineTests(unittest.TestCase):
         clips = gap.findall("asset-clip")
         self.assertEqual([c.get("lane") for c in clips], ["1", "2", "2"])
         self.assertEqual({c.get("ref") for c in clips}, set(assets))
+        for clip in clips:
+            media = assets[clip.get("ref")]
+            end = Fraction(clip.get("start")[:-1]) + Fraction(clip.get("duration")[:-1])
+            self.assertLessEqual(end, Fraction(media.get("duration")[:-1]))
         self.assertEqual(assets["a1"].find("media-rep").get("src"), "file:///D:/a%20&%20b.mp4")
         self.assertEqual(Fraction(clips[1].get("offset")[:-1]), Fraction(1001, 2000))
         self.assertEqual(Fraction(gap.get("duration")[:-1]), Fraction(1001, 500))

@@ -66,6 +66,10 @@ struct TimelineExport final : openstream::iso::IsoTimeline {
   std::promise<QString> result;
 
   ~TimelineExport() {
+    const auto warning = failed_finalizations
+        ? QStringLiteral("Warning: %1 ISO file(s) failed to finalize and were excluded. ")
+              .arg(failed_finalizations)
+        : QString{};
     // A storage cap can remove early segments before the session ends.
     std::erase_if(clips, [](const auto &clip) {
       return !QFileInfo(QString::fromStdString(clip.path)).isFile();
@@ -75,16 +79,16 @@ struct TimelineExport final : openstream::iso::IsoTimeline {
       clip.path = QUrl::fromLocalFile(file.absoluteFilePath()).toEncoded().toStdString();
     }
     if (clips.empty()) {
-      result.set_value("No ISO media available for FCPXML export.");
+      result.set_value(warning + "No ISO media available for FCPXML export.");
       return;
     }
     const auto xml = openstream::iso::make_fcpxml(format, std::move(clips), cuts);
     QSaveFile file(path);
     const auto size = static_cast<qint64>(xml.size());
     if (file.open(QIODevice::WriteOnly) && file.write(xml.data(), size) == size && file.commit())
-      result.set_value("Timeline: " + QDir::toNativeSeparators(path));
+      result.set_value(warning + "Timeline: " + QDir::toNativeSeparators(path));
     else
-      result.set_value("FCPXML export failed: " + file.errorString());
+      result.set_value(warning + "FCPXML export failed: " + file.errorString());
   }
 };
 
