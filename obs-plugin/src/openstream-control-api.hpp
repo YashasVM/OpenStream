@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <memory>
+
+namespace openstream::iso { struct IsoTimeline; }
 
 // UI-safe bridge used by the frontend dock. The source reference is used only
 // during the call; queued work copies its network target and JSON body.
@@ -67,6 +70,7 @@ struct OpenStreamIsoRecordConfig {
   int segment_minutes = 0;         // 0 = single file; >0 splits into N-minute chunks
   bool include_audio = true;
   bool skip_hidden_decode = true;  // Skip video decode when source is off-scene in OBS
+  std::shared_ptr<openstream::iso::IsoTimeline> timeline;
 };
 
 struct OpenStreamIsoRecordStatus {
