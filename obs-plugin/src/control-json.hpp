@@ -39,3 +39,9 @@ inline std::optional<bool> json_bool_value(const std::string &json, const std::s
   if (!value.isBool()) return std::nullopt;
   return value.toBool();
 }
+
+inline bool frame_controls_supported(const QJsonObject &state) {
+  const auto mode = state.value("orientationLock").toString();
+  return state.value("frameTransformSupported").toBool() && state.value("mirror").isBool() &&
+         (mode == "auto" || mode == "0" || mode == "90" || mode == "180" || mode == "270");
+}

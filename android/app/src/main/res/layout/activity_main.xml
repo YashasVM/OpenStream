@@ -12,7 +12,7 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent">
 
-        <SurfaceView
+        <TextureView
             android:id="@+id/cameraPreview"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
@@ -640,6 +640,13 @@
                 android:clickable="true"
                 android:focusable="true" />
         </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/frameControls"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal" />
 
         <!-- Dynamic Live Control Body (slider + readout + lock pill, or WB preset row) -->
         <LinearLayout

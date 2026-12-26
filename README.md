@@ -81,6 +81,8 @@ Most Android phone-camera tools cap free users at 480p, charge $40/year for manu
 2. In **OBS Studio**, add an **OpenStream Camera** source per phone and open **Docks → OpenStream Camera Control**.
 3. Click **Connect** beside your phone. Lens, zoom, and torch controls appear once video is live. Exposure and other advanced camera controls are under **Pro controls**.
 
+For remote framing, read `cameraControls.frameTransformSupported`, `orientationLock` and `mirror` from `GET /status`. The authorized controller can send `{"command":"orientationLock","orientationLock":"90"}` or `{"command":"mirror","mirror":true}` to `POST /camera`. Angles are strings (`"auto"`, `"0"`, `"90"`, `"180"`, `"270"`). Each command preserves the other setting. Reset restores Auto with mirror off.
+
 For a wired connection, use a USB data cable, turn on **USB tethering** in Android Settings, and select **USB** under **Connect over** in the dock. **Auto** uses USB when available and can fall back to Wi-Fi.
 
 ---
@@ -103,6 +105,7 @@ For a wired connection, use a USB data cable, turn on **USB tethering** in Andro
 - [x] Manual EV compensation, ISO, shutter speed, and focus distance
 - [x] AE, AWB, and AF locks, white balance presets, and one-tap reset
 - [x] Preview tap-to-focus with orientation, mirror, and crop coordinate mapping
+- [x] **Orientation and mirror** in phone and OBS Pro controls. Auto follows the phone. Lock at 0°, 90°, 180° or 270° clockwise from the sensor, then optionally mirror horizontally. Portrait frames fit inside the negotiated video size with black side bars. Crop those bars in OBS for a vertical canvas. HLG10 and direct encoder fallback disable these controls.
 - [x] Synced capability and state reporting between the phone UI and the authenticated OBS HTTP control API
 - [x] Screen dim mode to cut battery drain and heat on long shoots
 - [x] Dedicated AAC audio stream arriving in its own OBS Audio Mixer channel

@@ -18,5 +18,19 @@ int main() {
   require(!json_bool_value(R"({"busy":trueBAD})", "busy"));
   require(!json_int_value(R"({"port":9000} garbage)", "port"));
   require(!json_int_value(std::string(8193, ' '), "port"));
+  QJsonObject frame{{"frameTransformSupported", true}, {"mirror", false}};
+  require(!frame_controls_supported(frame));
+  for (const char *mode : {"auto", "0", "90", "180", "270"}) {
+    frame["orientationLock"] = mode;
+    require(frame_controls_supported(frame));
+  }
+  frame["orientationLock"] = 90;
+  require(!frame_controls_supported(frame));
+  frame["orientationLock"] = "90";
+  frame["mirror"] = "true";
+  require(!frame_controls_supported(frame));
+  frame["mirror"] = true;
+  frame["frameTransformSupported"] = false;
+  require(!frame_controls_supported(frame));
   std::cout << "Control JSON tests passed\n";
 }
