@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
+import dev.openstream.app.stream.SafetyBitrate
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 
@@ -84,6 +85,7 @@ class MediaCodecVideoEncoder(
     private var activeWidth: Int = width
     private var activeHeight: Int = height
     private var activeBitrate: Int = bitrate
+    private val safetyRate = SafetyBitrate(bitrate)
     @Volatile private var lastHeroFace: NormalizedFaceRect? = null
     @Volatile private var sessionPinnedMime: String? = null
     @Volatile private var streamGeneration = 0L
@@ -109,11 +111,21 @@ class MediaCodecVideoEncoder(
 
     fun inputSurface(): Surface = checkNotNull(surface) { "Encoder input surface is not ready" }
 
+    fun setSafetyCap(cap: Int?): Boolean = synchronized(lifecycleLock) {
+        safetyRate.limit(cap) { codec == null || applyRate(it) }
+    }
+
+    val safetyCap: Int? get() = synchronized(lifecycleLock) { if (codec == null) null else safetyRate.cap }
+
     /** Changes rate without replacing the input surface or media timestamps. */
     fun setBitrate(bitsPerSecond: Int): Boolean = synchronized(lifecycleLock) {
         require(bitsPerSecond > 0)
+        safetyRate.request(bitsPerSecond, ::applyRate)
+    }
+
+    private fun applyRate(bitsPerSecond: Int): Boolean {
         val encoder = codec ?: return false
-        runCatching {
+        return runCatching {
             encoder.setParameters(Bundle().apply {
                 putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitsPerSecond)
             })
@@ -172,7 +184,7 @@ class MediaCodecVideoEncoder(
      */
     fun canReconfigureResolution(newWidth: Int, newHeight: Int, newBitrate: Int): Boolean =
         synchronized(lifecycleLock) {
-            runCatching { chooseEncoder(newWidth, newHeight, fps, newBitrate, pinnedMime = mimeType) }.isSuccess
+            runCatching { chooseEncoder(newWidth, newHeight, fps, safetyRate.effective(newBitrate), pinnedMime = mimeType) }.isSuccess
         }
 
     /**
@@ -188,11 +200,11 @@ class MediaCodecVideoEncoder(
     ): Surface = synchronized(lifecycleLock) {
         val pinned = mimeType
         // Preflight before destroying the working encoder.
-        chooseEncoder(newWidth, newHeight, fps, newBitrate, pinnedMime = pinned)
+        chooseEncoder(newWidth, newHeight, fps, safetyRate.effective(newBitrate), pinnedMime = pinned)
         activeWidth = newWidth
         activeHeight = newHeight
-        activeBitrate = newBitrate
-        startWithDimensions(newWidth, newHeight, newBitrate, repeatPreviousFrameAfterUs, pinnedMime = pinned)
+        safetyRate.request(newBitrate) { activeBitrate = it; true }
+        startWithDimensions(newWidth, newHeight, activeBitrate, repeatPreviousFrameAfterUs, pinnedMime = pinned)
         lastHeroFace?.let { setHeroFaceRoi(it) }
         checkNotNull(surface) { "Reconfigured encoder surface is not ready" }
     }
@@ -205,8 +217,8 @@ class MediaCodecVideoEncoder(
     fun start(repeatPreviousFrameAfterUs: Long? = null) = synchronized(lifecycleLock) {
         activeWidth = width
         activeHeight = height
-        activeBitrate = bitrate
-        startWithDimensions(width, height, bitrate, repeatPreviousFrameAfterUs, pinnedMime = sessionPinnedMime)
+        safetyRate.request(bitrate) { activeBitrate = it; true }
+        startWithDimensions(width, height, activeBitrate, repeatPreviousFrameAfterUs, pinnedMime = sessionPinnedMime)
         lastHeroFace?.let { setHeroFaceRoi(it) }
     }
 

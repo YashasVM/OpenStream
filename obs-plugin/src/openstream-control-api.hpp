@@ -1,5 +1,6 @@
 #pragma once
 
+#include "camera-safety.hpp"
 #include <obs.h>
 #include <stddef.h>
 #include <cstdint>
@@ -50,7 +51,7 @@ void openstream_unregister_dock();
 
 const char *openstream_camera_pro_state(obs_source_t *source);
 
-double openstream_camera_temperature(obs_source_t *source);
+CameraSafety openstream_camera_safety(obs_source_t *source);
 
 // 1-Click Optical-Acoustic External Mic Auto-Sync + NTP/SEI latency status.
 // Measures exact video-vs-external-mic offset and applies obs_source_set_sync_offset().

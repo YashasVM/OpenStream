@@ -1220,7 +1220,7 @@ struct OpenStreamSource {
   double camera_zoom = 1.0;
   double camera_zoom_min = 1.0;
   double camera_zoom_max = 10.0;
-  double battery_temperature = NAN;
+  CameraSafety camera_safety;
   std::string camera_pro_state = "{}";
   bool camera_torch_available = false;
   bool camera_torch_enabled = false;
@@ -1623,6 +1623,7 @@ void set_active_phone(OpenStreamSource *ctx, std::optional<PhoneDevice> phone) {
     ctx->available_camera_lenses.clear();
     ctx->current_camera_lens.clear();
     ctx->camera_pro_state = "{}";
+    ctx->camera_safety = {};
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
     ctx->clock_sync_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -1667,6 +1668,7 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
     ctx->available_camera_lenses.clear();
     ctx->current_camera_lens.clear();
     ctx->camera_pro_state = "{}";
+    ctx->camera_safety = {};
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
     return false;
@@ -1718,8 +1720,7 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
       const auto pro = control_json_value(response, "cameraControls");
       ctx->camera_pro_state = received && pro.isObject()
           ? QJsonDocument(pro.toObject()).toJson(QJsonDocument::Compact).toStdString() : "{}";
-      const auto temperature = control_json_value(response, "batteryTemperatureC");
-      ctx->battery_temperature = received && temperature.isDouble() ? temperature.toDouble() : NAN;
+      ctx->camera_safety = received ? parse_camera_safety(response) : CameraSafety{};
       if (received && torch_available_value.isBool()) {
         ctx->camera_torch_available = torch_available_value.toBool();
       } else if (!received) {
@@ -3748,7 +3749,6 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   ctx->active_slot_label = slot_label;
   ctx->active_selected_phone_id = selected_phone_id;
   ctx->active_connection_transport = connection_transport;
-  ctx->active_phone.reset();
   ctx->clock_sync_generation.fetch_add(1, std::memory_order_acq_rel);
   ctx->clock_synced.store(false, std::memory_order_release);
   ctx->clock_offset_ns.store(0, std::memory_order_release);
@@ -4546,11 +4546,11 @@ void obs_module_unload(void) {
 #endif
 }
 
-double openstream_camera_temperature(obs_source_t *source) {
-  return forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) -> double {
-    if (!owned) return NAN;
+CameraSafety openstream_camera_safety(obs_source_t *source) {
+  return forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) -> CameraSafety {
+    if (!owned) return {};
     std::lock_guard<std::mutex> lock(owned->settings_mutex);
-    return owned->battery_temperature;
+    return owned->camera_safety;
   });
 }
 
