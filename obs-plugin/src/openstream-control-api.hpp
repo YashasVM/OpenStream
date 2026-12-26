@@ -2,7 +2,9 @@
 
 #include <obs.h>
 #include <stddef.h>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 // UI-safe bridge used by the frontend dock. The source reference is used only
 // during the call; queued work copies its network target and JSON body.
@@ -55,3 +57,38 @@ double openstream_camera_temperature(obs_source_t *source);
 bool openstream_calibrate_external_mic_sync(obs_source_t *source,
                                             const char *audio_source_name);
 const char *openstream_camera_sync_status(obs_source_t *source);
+
+// Zero-CPU Multi-Cam ISO Recording (direct SRT stream-copy remux).
+struct OpenStreamIsoRecordConfig {
+  std::string output_dir;
+  std::string container = "mkv";   // "mkv" (crash-safe) or "mp4" (fragmented)
+  int max_storage_gb = 0;          // 0 = unlimited; >0 auto-prunes oldest ISO files
+  int segment_minutes = 0;         // 0 = single file; >0 splits into N-minute chunks
+  bool include_audio = true;
+  bool skip_hidden_decode = true;  // Skip video decode when source is off-scene in OBS
+};
+
+struct OpenStreamIsoRecordStatus {
+  bool recording = false;
+  bool waiting_for_keyframe = false;
+  uint64_t bytes_written = 0;
+  uint64_t duration_ms = 0;
+  uint64_t dropped_packets = 0;
+  std::string current_file;
+  std::string last_error;
+};
+
+bool openstream_start_iso_recording(obs_source_t *source,
+                                    const OpenStreamIsoRecordConfig &config);
+bool openstream_stop_iso_recording(obs_source_t *source);
+OpenStreamIsoRecordStatus openstream_iso_recording_status(obs_source_t *source);
+int openstream_start_all_iso_recordings(const OpenStreamIsoRecordConfig &config);
+int openstream_stop_all_iso_recordings();
+
+// On-demand lightweight RGBA thumbnail preview (~5 FPS) for the Recording tab.
+// Costs 0% CPU when the Recording tab is not active.
+bool openstream_camera_preview_frame(obs_source_t *source,
+                                     int *width,
+                                     int *height,
+                                     std::vector<uint8_t> *rgba_out,
+                                     uint64_t *generation_out);
