@@ -1,3 +1,4 @@
+#include "obs-automation.hpp"
 #include "openstream-control-api.hpp"
 #include "control-json.hpp"
 #include "iso-timeline.hpp"
@@ -33,6 +34,7 @@
 #include <QLineEdit>
 #include <QMetaObject>
 #include <QPixmap>
+#include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
@@ -291,6 +293,19 @@ class OpenStreamDock final : public QWidget {
     connect(refresh_, &QTimer::timeout, this, [this] { refreshSources(); });
     refresh_->start();
     refreshSources();
+  }
+
+  void runAction(automation::Action action) {
+    using automation::Action;
+    if (action == Action::ToggleIso || action == Action::StartIso || action == Action::StopIso) {
+      refreshSources();
+      if (action == Action::StopIso || (action == Action::ToggleIso && anySourceIsoRecording()))
+        stopAllIsoRecordings(false);
+      else
+        startSelectedIsoRecordings(false);
+    } else if (auto *source = currentSource()) {
+      openstream_camera_action(source, action);
+    }
   }
 
   ~OpenStreamDock() override {
@@ -995,7 +1010,8 @@ class OpenStreamDock final : public QWidget {
     } else {
       for (obs_source_t *source : sources_) {
         if (!isSourceSelectedForIso(source)) continue;
-        if (openstream_start_iso_recording(source, cfg)) ++started;
+        if (openstream_iso_recording_status(source).recording ||
+            openstream_start_iso_recording(source, cfg)) ++started;
       }
     }
     if (started > 0) {
@@ -2165,8 +2181,12 @@ class OpenStreamDock final : public QWidget {
   std::vector<obs_source_t *> sources_;
 };
 
-OpenStreamDock *g_dock = nullptr;
+QPointer<OpenStreamDock> g_dock;
 }  // namespace
+
+void openstream_dock_action(automation::Action action) {
+  if (g_dock) g_dock->runAction(action);
+}
 
 void openstream_register_dock() {
   if (g_dock) return;
@@ -2174,12 +2194,15 @@ void openstream_register_dock() {
   // OBS 30+ owns the dock wrapper and the widget after registration.
   if (!obs_frontend_add_dock_by_id("openstream-camera-control",
                                    "OpenStream Camera Control", g_dock)) {
-    delete g_dock;
+    delete g_dock.data();
     g_dock = nullptr;
+  } else {
+    openstream_register_automation();
   }
 }
 
 void openstream_unregister_dock() {
+  openstream_unregister_automation();
   if (!g_dock) return;
   // OBS owns the QDockWidget wrapper and destroys the child widget when the
   // dock is removed. Clear our non-owning pointer before triggering teardown.

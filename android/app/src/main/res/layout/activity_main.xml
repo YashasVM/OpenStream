@@ -294,6 +294,37 @@
             android:fontFamily="@font/geist_mono"
             android:visibility="gone" />
 
+        <LinearLayout
+            android:id="@+id/audioMeter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:background="#AA101010"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="4dp"
+            android:layout_marginBottom="4dp"
+            android:visibility="gone">
+
+            <ProgressBar
+                android:id="@+id/audioLevels"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="92dp"
+                android:layout_height="8dp"
+                android:max="60"
+                android:progressTint="@color/os_success"
+                android:secondaryProgressTint="@color/os_brand_orange_hi" />
+
+            <TextView
+                android:id="@+id/audioLevelText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:textColor="@color/os_text_primary"
+                android:textSize="10sp"
+                android:fontFamily="@font/geist_mono" />
+        </LinearLayout>
+
         <!-- Live telemetry / status line (compact, subtle) -->
         <TextView
             android:id="@+id/statusDetail"
