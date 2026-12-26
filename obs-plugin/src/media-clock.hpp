@@ -17,7 +17,8 @@
 //   re-anchored to (source_ns, obs_now_ns). Forward source gaps are surfaced
 //   but retain their source-derived mapping. The caller logs every event.
 // - Re-anchoring preserves subsequent source offsets instead of freezing a
-//   stale origin forever. Stale/backlog drops remain the caller's job.
+//   stale origin forever. A/V streams require three consecutive outliers
+//   before changing the shared origin. Generic mappings retain immediate resets.
 // - This header stays OBS-free so obs-plugin/tests/test_contracts.cpp can
 //   build without libobs; logging lives with the caller. gap_count() exposes
 //   the event count for tests and telemetry.
@@ -56,17 +57,7 @@ class MediaClock {
       mapped = obs_origin_ns_ + offset;
     }
 
-    // Discontinuity detector: compare the mapped timestamp against the OBS
-    // arrival clock. A large divergence means the phone clock restarted,
-    // the encoder re-based timestamps, or a multi-second gap occurred.
-    // Stale (mapped far behind now) is left to the caller's backlog drop;
-    // only re-anchor when the jump would otherwise freeze or teleport the
-    // timeline by more than kMaxJumpNs.
     const uint64_t mapped_ns = *mapped;
-    // Re-anchor on large forward jumps (mapped far ahead of arrival) and on
-    // large source-clock rewinds (delta < 0 with magnitude > threshold).
-    // Backward mapped-behind-now is the normal stale/backlog case and is not
-    // re-anchored here so the caller's stale-frame drop still surfaces it.
     bool source_rewound = false;
     const bool mapped_ahead = mapped_ns > obs_now_ns &&
                               mapped_ns - obs_now_ns >
@@ -83,22 +74,22 @@ class MediaClock {
                                static_cast<uint64_t>(source_ns) >
                            static_cast<uint64_t>(kMaxJumpNs);
     }
-    if (source_rewound || mapped_ahead || source_gap) {
+    // Reject outliers before they can alter the last accepted PTS or the
+    // shared origin, including a single rewind larger than kMaxJumpNs.
+    constexpr uint64_t kMaximumMediaBacklogNs = 250'000'000;
+    const bool stale = mapped_ns < obs_now_ns &&
+                       obs_now_ns - mapped_ns > kMaximumMediaBacklogNs;
+    auto &run = outliers_[stream_index];
+    if (source_rewound || mapped_ahead || (stream != Stream::Generic && stale)) {
+      if (stream != Stream::Generic && ++run < 3) return std::nullopt;
+      if (discontinuity_out) *discontinuity_out = true;
+      return reanchor(source_ns, obs_now_ns, stream);
+    }
+    run = 0;
+    if (source_gap) {
       ++gap_count_;
       if (discontinuity_out) *discontinuity_out = true;
-
-      // A rewind or timestamp that would land far in the future indicates an
-      // epoch reset. A real-time forward gap is already correctly represented
-      // by the source timestamp, so surface it without replacing the epoch.
-      if (source_rewound || mapped_ahead) {
-        source_origin_ns_ = source_ns;
-        obs_origin_ns_ = obs_now_ns;
-        last_source_ns_.fill(std::nullopt);
-        last_source_ns_[stream_index] = source_ns;
-        return obs_now_ns;
-      }
     }
-
     last_source_ns_[stream_index] = source_ns;
     return mapped;
   }
@@ -107,6 +98,7 @@ class MediaClock {
                     Stream stream = Stream::Generic) {
     source_origin_ns_ = source_ns;
     obs_origin_ns_ = obs_now_ns;
+    outliers_.fill(0);
     last_source_ns_.fill(std::nullopt);
     last_source_ns_[static_cast<std::size_t>(stream)] = source_ns;
     ++gap_count_;
@@ -125,5 +117,6 @@ class MediaClock {
   std::optional<int64_t> source_origin_ns_;
   uint64_t obs_origin_ns_ = 0;
   std::array<std::optional<int64_t>, 3> last_source_ns_{};
+  std::array<unsigned, 3> outliers_{};
   uint64_t gap_count_ = 0;
 };

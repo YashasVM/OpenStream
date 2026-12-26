@@ -9,7 +9,7 @@ DOCK = (SRC / "openstream-dock.cpp").read_text(encoding="utf-8")
 
 def test_ingress_timing_and_iso_precede_shared_decode_queue():
     decoder = SOURCE.split("uint64_t decode_packets(", 1)[1].split("void openstream_worker", 1)[0]
-    enqueue = decoder.index("pending.push_back")
+    enqueue = decoder.index("pending.push(")
     for marker in ("iso_recorder.push_packet(packet.get(), true)",
                    "iso_recorder.push_packet(packet.get(), false)",
                    "parse_openstream_capture_sei", "camera_sync.update"):
@@ -17,14 +17,22 @@ def test_ingress_timing_and_iso_precede_shared_decode_queue():
     assert enqueue < decoder.index("avcodec_send_packet(video_decoder_ctx")
     assert enqueue < decoder.index("avcodec_send_packet(audio_decoder_ctx")
     assert "camera_sync.remove(source)" in decoder
-    assert "pending_bytes >=" in decoder and "pending.size() >=" in decoder
+    queue = (SRC / "playback-queue.hpp").read_text(encoding="utf-8")
+    assert "bytes_ >=" in queue and "items_.size() >=" in queue
+
+
+def test_ingress_can_block_while_decoder_drains_until_eof():
+    ingress, playback = SOURCE.split("std::thread ingress(", 1)[1].split("pending.close();", 1)
+    assert "av_read_frame(" in ingress and "pending.push(" in ingress
+    assert playback.index("pending.take(") < playback.index("drain_video();") < playback.index("ingress.join()")
 
 
 def test_both_streams_share_mapping_before_delay():
-    assert "presentation(frame.get(), video_stream" in SOURCE
-    assert "presentation(audio_frame.get(), audio_stream" in SOURCE
+    assert "presentation(frame.get(), video_time_base" in SOURCE
+    assert "presentation(audio_frame.get(), audio_time_base" in SOURCE
     assert "media_clock.map(*pts, arrival_ns" in SOURCE
-    assert "media_clock.reanchor(*pts, arrival_ns" in SOURCE
+    assert "if (!mapped) return std::nullopt;" in SOURCE
+    assert SOURCE.count("if (!timestamp) {") >= 2
     assert "MediaClock::present(*mapped, delay_ns)" in SOURCE
 
 

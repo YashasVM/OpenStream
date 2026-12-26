@@ -2,14 +2,62 @@
 #include "../src/iso-recorder-utils.hpp"
 #include "../src/media-clock.hpp"
 #include "../src/camera-sync.hpp"
+#include "../src/playback-queue.hpp"
 #include "contract_helpers.hpp"
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <memory>
 
 int main() {
+  {
+    using namespace std::chrono;
+    const auto now = [] {
+      return uint64_t(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+    };
+    const auto running = [] { return false; };
+    openstream::PlaybackQueue<std::unique_ptr<int>> queue;
+    const auto start = now();
+    check(queue.push({std::make_unique<int>(1), start, 30'000'000, 1}, running));
+    check(queue.push({std::make_unique<int>(2), start, 80'000'000, 1}, running));
+    // No subsequent ingress or EOF notification can wake the first packet.
+    auto playback = std::async(std::launch::async, [&] { return queue.take(now, running); });
+    check(playback.wait_for(seconds(1)) == std::future_status::ready);
+    const auto first = playback.get();
+    check(first && *first->packet == 1);
+    check(now() >= start + 30'000'000);
+    queue.close();
+    const auto second = queue.take(now, running);
+    check(second && *second->packet == 2);
+    check(now() >= start + 80'000'000);
+    check(!queue.take(now, running));
+  }
+
+  for (auto stream : {MediaClock::Stream::Video, MediaClock::Stream::Audio}) {
+    using Stream = MediaClock::Stream;
+    const auto other = stream == Stream::Video ? Stream::Audio : Stream::Video;
+    MediaClock clock;
+    constexpr uint64_t ms = 1'000'000;
+    constexpr uint64_t origin = 10'000 * ms;
+    check(clock.map(3000 * ms, origin, nullptr, stream) == origin);
+    // Even a multi-second rewind must not bypass stale-frame rejection.
+    for (int pts : {2700, 100, 2700}) {
+      check(!clock.map(pts * ms, origin + 10 * ms, nullptr, stream));
+      check(clock.map(3020 * ms, origin + 25 * ms, nullptr, other) == origin + 20 * ms);
+      check(clock.map(3030 * ms, origin + 35 * ms, nullptr, stream) == origin + 30 * ms);
+    }
+    check(clock.gap_count() == 0);
+    check(!clock.map(2800 * ms, origin + 100 * ms, nullptr, stream));
+    check(!clock.map(2820 * ms, origin + 120 * ms, nullptr, stream));
+    check(clock.map(3130 * ms, origin + 135 * ms, nullptr, other) == origin + 130 * ms);
+    bool gap = false;
+    check(clock.map(2840 * ms, origin + 140 * ms, &gap, stream) == origin + 140 * ms);
+    check(gap && clock.gap_count() == 1);
+    check(clock.map(2850 * ms, origin + 155 * ms, nullptr, other) == origin + 150 * ms);
+  }
+
   {
     using namespace openstream;
     CameraSync sync;
