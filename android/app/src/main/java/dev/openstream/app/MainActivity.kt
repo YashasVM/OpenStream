@@ -159,6 +159,25 @@ class MainActivity : Activity() {
     // ── Core components ──
     private lateinit var camera: Camera2Controller
     private lateinit var encoder: MediaCodecVideoEncoder
+    private lateinit var audioMeter: View
+    private lateinit var audioLevels: android.widget.ProgressBar
+    private lateinit var audioLevelText: TextView
+    private val refreshAudioMeter = object : Runnable {
+        override fun run() {
+            val meter = audioEncoder.meter
+            audioMeter.visibility = if (meter == null) View.GONE else View.VISIBLE
+            if (meter != null && audioMeter.isShown) {
+                meter.pollLevels()
+                val rms = Math.round(meter.rmsDb).toInt()
+                val peak = Math.round(meter.peakDb).toInt()
+                audioLevels.progress = (60 + rms).coerceAtLeast(0)
+                audioLevels.secondaryProgress = (60 + peak).coerceAtLeast(0)
+                audioLevelText.text = "RMS $rms  PK $peak dBFS"
+            }
+            mainHandler.postDelayed(this, if (meter == null) 500L else 80L)
+        }
+    }
+
     private lateinit var audioEncoder: MediaCodecAudioEncoder
     private lateinit var streamClient: SrtStreamClient
     private lateinit var phoneAdvertiser: PhoneDiscoveryAdvertiser
@@ -542,6 +561,7 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        mainHandler.post(refreshAudioMeter)
         activityStarted = true
         if (!lifecycleStartGate.onStart()) return
         startActivityServices()
@@ -700,6 +720,7 @@ class MainActivity : Activity() {
     private val irlLiveRecheck = Runnable { startActivityServices() }
 
     override fun onStop() {
+        mainHandler.removeCallbacks(refreshAudioMeter)
         showPreviewControls()
         activityStarted = false
         mainHandler.removeCallbacks(irlLiveRecheck)
@@ -981,6 +1002,9 @@ class MainActivity : Activity() {
         statusDot = findViewById(R.id.statusDot)
         statusText = findViewById(R.id.statusText)
         connectedBanner = findViewById(R.id.connectedBanner)
+        audioMeter = findViewById(R.id.audioMeter)
+        audioLevels = findViewById(R.id.audioLevels)
+        audioLevelText = findViewById(R.id.audioLevelText)
         statusDetail = findViewById(R.id.statusDetail)
         obsSlotScroll = findViewById(R.id.obsSlotScroll)
         obsSlotList = findViewById(R.id.obsSlotList)
