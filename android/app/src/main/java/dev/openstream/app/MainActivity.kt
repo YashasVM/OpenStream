@@ -399,6 +399,7 @@ class MainActivity : Activity() {
             )
         }
         return CameraControlServer(
+            srtTiming = { streamClient.telemetry()?.let { it.rttMs to it.sendBufferMs } },
             cameraProvider = { activeUiInstance?.camera ?: backgroundCameraStub },
             lensListProvider = { activeUiInstance?.availableLenses ?: emptyList() },
             currentLensProvider = { activeUiInstance?.currentLens ?: CameraLens.Back },
