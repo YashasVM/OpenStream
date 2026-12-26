@@ -30,6 +30,7 @@ data class CameraControlCapabilities(
     val focusLock: Boolean = false, val tapFocus: Boolean = false,
     val exposureTimeMinNs: Long = 0, val exposureTimeMaxNs: Long = 0,
     val isoMin: Int = 0, val isoMax: Int = 0, val focusMaxDiopters: Float = 0f,
+    val stabilizationModes: List<String> = emptyList(),
     val whiteBalanceModes: List<Int> = emptyList(),
 )
 
@@ -37,6 +38,7 @@ data class CameraControlState(
     val exposureCompensation: Int = 0, val aeLocked: Boolean = false,
     val awbLocked: Boolean = false, val focusLocked: Boolean = false,
     val exposureTimeNs: Long? = null, val sensitivityIso: Int? = null,
+    val stabilizationMode: String = "auto",
     val focusDiopters: Float? = null, val whiteBalanceMode: Int = CaptureRequest.CONTROL_AWB_MODE_AUTO,
 )
 
@@ -175,10 +177,10 @@ class Camera2Controller(
     private var flashAvailable = false
 
     // Perceptual quality & compression-efficiency ISP capabilities (probed per camera open)
-    private var supportsOis = false
+    private val allowPreviewStabilization get() = !streamingHdr && !exclusiveStreamingOutput
+    private var stabilization = StabilizationPolicy()
     private var supportsOisOff = false
     private var supportsVideoStabOff = false
-    private var supportsPreviewStabilization = false
     private var supportsNoiseReductionFast = false
     private var supportsEdgeFast = false
     private var supportsHotPixelFast = false
@@ -278,6 +280,13 @@ class Camera2Controller(
         proState = proState.copy(focusDiopters = diopters, focusLocked = false)
         meteringRegion = null
         rebuildRepeatingRequest(CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+        true
+    }
+
+    fun setStabilization(mode: String): Boolean = synchronized(lifecycleLock) {
+        if (mode !in proCapabilities.stabilizationModes) return@synchronized false
+        proState = proState.copy(stabilizationMode = mode)
+        rebuildRepeatingRequest()
         true
     }
 
@@ -829,7 +838,18 @@ class Camera2Controller(
         val iso = if (manualSensor) chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) else null
         val ev = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
         aeRegionsAvailable = (chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0
+        val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toSet().orEmpty()
+        val videoModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toSet().orEmpty()
+        supportsOisOff = CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF in oisModes
+        supportsVideoStabOff = CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF in videoModes
+        stabilization = StabilizationPolicy(
+            optical = CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON in oisModes,
+            electronic = CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON in videoModes,
+            preview = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION in videoModes,
+        )
         proCapabilities = CameraControlCapabilities(
+            stabilizationModes = stabilization.modes(allowPreviewStabilization),
             exposureMin = ev?.lower ?: 0, exposureMax = ev?.upper ?: 0,
             exposureStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f,
             aeLock = chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true,
@@ -845,13 +865,6 @@ class Camera2Controller(
         proState = CameraControlState()
         meteringRegion = null
         flashAvailable = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-        val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toSet().orEmpty()
-        supportsOis = CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON in oisModes
-        supportsOisOff = CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF in oisModes
-        val stabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toSet().orEmpty()
-        supportsVideoStabOff = CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF in stabModes
-        supportsPreviewStabilization = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION in stabModes
         val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toSet().orEmpty()
         supportsNoiseReductionFast = CaptureRequest.NOISE_REDUCTION_MODE_FAST in nrModes
         val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.toSet().orEmpty()
@@ -901,6 +914,10 @@ class Camera2Controller(
 
     private fun createSession() {
         val device = camera ?: return
+        // Exclusive/HDR sessions cannot use preview-only EIS, even on the same lens.
+        val modes = stabilization.modes(allowPreviewStabilization)
+        proCapabilities = proCapabilities.copy(stabilizationModes = modes)
+        if (proState.stabilizationMode !in modes) proState = proState.copy(stabilizationMode = "auto")
         val preview = runCatching { previewSurfaceProvider() }.getOrNull()
         if (!exclusiveStreamingOutput && (preview == null || !preview.isValid)) {
             Log.w(TAG, "Deferring camera session until preview surface is valid")
@@ -1145,38 +1162,22 @@ class Camera2Controller(
         }
     }
 
-    /**
-     * Enables zero-latency ISP noise reduction, edge clarity, and hardware OIS
-     * (or API 33+ WYSIWYG preview stabilization when OIS is absent) to remove
-     * micro-shake and high-frequency sensor grain that waste 30-50% of low-bitrate
-     * video budgets. Never enables legacy EIS MODE_ON or HIGH_QUALITY NR/edge modes
-     * that add multi-frame lag or halve FPS.
-     */
     private fun applyQualityControls(builder: CaptureRequest.Builder) {
-        if (supportsOis) {
+        val active = stabilization.resolve(proState.stabilizationMode, allowPreviewStabilization)
+        if (active == Stabilizer.OPTICAL || supportsOisOff) {
             builder.set(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
+                if (active == Stabilizer.OPTICAL) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF,
             )
-            if (supportsVideoStabOff) {
-                builder.set(
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
-                )
-            }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            supportsPreviewStabilization && !streamingHdr && !exclusiveStreamingOutput
-        ) {
-            builder.set(
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION,
-            )
-            if (supportsOisOff) {
-                builder.set(
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF,
-                )
-            }
+        }
+        val videoMode = when (active) {
+            Stabilizer.PREVIEW -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+            Stabilizer.ELECTRONIC -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            else -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+        }
+        if (supportsVideoStabOff || videoMode != CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) {
+            builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, videoMode)
         }
         if (supportsNoiseReductionFast) {
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)

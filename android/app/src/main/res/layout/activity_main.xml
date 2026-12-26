@@ -554,7 +554,7 @@
         android:paddingBottom="10dp"
         android:visibility="gone">
 
-        <!-- Header: Mode tabs (EV / FOCUS / WB / ISO) + Reset + Done -->
+        <!-- Header: Scrollable mode tabs + Reset + Done -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="34dp"
@@ -562,84 +562,110 @@
             android:gravity="center_vertical"
             android:layout_marginBottom="8dp">
 
-            <TextView
-                android:id="@+id/proTabEv"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:gravity="center"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp"
-                android:background="@drawable/bg_lens_item"
-                android:text="EV"
-                android:textSize="11sp"
-                android:fontFamily="@font/geist_mono"
-                android:clickable="true"
-                android:focusable="true" />
-
-            <TextView
-                android:id="@+id/proTabFocus"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginStart="4dp"
-                android:gravity="center"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp"
-                android:background="@drawable/bg_lens_item"
-                android:text="FOCUS"
-                android:textSize="11sp"
-                android:fontFamily="@font/geist_mono"
-                android:clickable="true"
-                android:focusable="true" />
-
-            <TextView
-                android:id="@+id/proTabWb"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginStart="4dp"
-                android:gravity="center"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp"
-                android:background="@drawable/bg_lens_item"
-                android:text="WB"
-                android:textSize="11sp"
-                android:fontFamily="@font/geist_mono"
-                android:clickable="true"
-                android:focusable="true" />
-
-            <TextView
-                android:id="@+id/proTabIso"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginStart="4dp"
-                android:gravity="center"
-                android:paddingStart="9dp"
-                android:paddingEnd="9dp"
-                android:background="@drawable/bg_lens_item"
-                android:text="ISO"
-                android:textSize="10.5sp"
-                android:fontFamily="@font/geist_mono"
-                android:clickable="true"
-                android:focusable="true" />
-
-            <TextView
-                android:id="@+id/proTabShutter"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginStart="4dp"
-                android:gravity="center"
-                android:paddingStart="9dp"
-                android:paddingEnd="9dp"
-                android:background="@drawable/bg_lens_item"
-                android:text="SHUTTER"
-                android:textSize="10.5sp"
-                android:fontFamily="@font/geist_mono"
-                android:clickable="true"
-                android:focusable="true" />
-
-            <Space
+            <HorizontalScrollView
                 android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/proTabEv"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:gravity="center"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:background="@drawable/bg_lens_item"
+                        android:text="EV"
+                        android:textSize="11sp"
+                        android:fontFamily="@font/geist_mono"
+                        android:clickable="true"
+                        android:focusable="true" />
+
+                    <TextView
+                        android:id="@+id/proTabFocus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="4dp"
+                        android:gravity="center"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:background="@drawable/bg_lens_item"
+                        android:text="FOCUS"
+                        android:textSize="11sp"
+                        android:fontFamily="@font/geist_mono"
+                        android:clickable="true"
+                        android:focusable="true" />
+
+                    <TextView
+                        android:id="@+id/proTabWb"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="4dp"
+                        android:gravity="center"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:background="@drawable/bg_lens_item"
+                        android:text="WB"
+                        android:textSize="11sp"
+                        android:fontFamily="@font/geist_mono"
+                        android:clickable="true"
+                        android:focusable="true" />
+
+                    <TextView
+                        android:id="@+id/proTabIso"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="4dp"
+                        android:gravity="center"
+                        android:paddingStart="9dp"
+                        android:paddingEnd="9dp"
+                        android:background="@drawable/bg_lens_item"
+                        android:text="ISO"
+                        android:textSize="10.5sp"
+                        android:fontFamily="@font/geist_mono"
+                        android:clickable="true"
+                        android:focusable="true" />
+
+                    <TextView
+                        android:id="@+id/proTabShutter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="4dp"
+                        android:gravity="center"
+                        android:paddingStart="9dp"
+                        android:paddingEnd="9dp"
+                        android:background="@drawable/bg_lens_item"
+                        android:text="SHUTTER"
+                        android:textSize="10.5sp"
+                        android:fontFamily="@font/geist_mono"
+                        android:clickable="true"
+                        android:focusable="true" />
+
+                    <TextView
+                        android:id="@+id/proTabStabilization"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="4dp"
+                        android:gravity="center"
+                        android:paddingStart="9dp"
+                        android:paddingEnd="9dp"
+                        android:background="@drawable/bg_lens_item"
+                        android:text="STAB"
+                        android:contentDescription="Stabilization"
+                        android:textSize="10.5sp"
+                        android:fontFamily="@font/geist_mono"
+                        android:clickable="true"
+                        android:focusable="true" />
+
+                </LinearLayout>
+            </HorizontalScrollView>
 
             <TextView
                 android:id="@+id/proBtnReset"

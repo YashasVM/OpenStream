@@ -300,6 +300,10 @@ internal fun showProCameraControls(context: Context, camera: Camera2Controller) 
         )
     }
 
+    section("04 · Stabilization").addView(HorizontalScrollView(context).apply {
+        addView(LinearLayout(context).apply { bindStabilization(camera) })
+    })
+
     val scroll = ScrollView(context).apply {
         isVerticalScrollBarEnabled = false
         overScrollMode = View.OVER_SCROLL_NEVER
@@ -341,4 +345,31 @@ internal fun showProCameraControls(context: Context, camera: Camera2Controller) 
         .setDuration(240L)
         .setInterpolator(DecelerateInterpolator())
         .start()
+}
+
+internal fun LinearLayout.bindStabilization(camera: Camera2Controller) {
+    removeAllViews()
+    val density = resources.displayMetrics.density
+    val selected = camera.controlState.stabilizationMode
+    for (mode in camera.controlCapabilities.stabilizationModes) {
+        val active = mode == selected
+        val button = TextView(context).apply {
+            text = mode.uppercase(Locale.ROOT)
+            textSize = 11f
+            typeface = resources.getFont(R.font.geist_mono)
+            gravity = Gravity.CENTER
+            setPadding((12 * density).toInt(), 0, (12 * density).toInt(), 0)
+            setBackgroundResource(if (active) R.drawable.bg_hud_pill_active else R.drawable.bg_hud_pill)
+            setTextColor(context.getColor(if (active) R.color.os_accent_on else R.color.os_text_secondary))
+            isSelected = active
+            isFocusable = true
+            setOnClickListener {
+                camera.setStabilization(mode)
+                bindStabilization(camera)
+            }
+        }
+        addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, (34 * density).toInt()).apply {
+            marginEnd = (6 * density).toInt()
+        })
+    }
 }

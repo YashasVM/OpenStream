@@ -51,6 +51,7 @@
 #include <type_traits>
 #include <vector>
 #include <algorithm>
+#include "hw-transfer.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -1174,6 +1175,7 @@ struct OpenStreamSource {
   std::string selected_phone_id = PhoneDiscoveryReceiver::kAutoPhoneId;
   std::string connection_transport = kTransportAuto;
   int listener_port = 0;
+  bool hardware_decode = true;
   int latency_ms = 120;
   int bitrate_mbps = kDefaultBitrateMbps;
   bool audio_only = false;
@@ -1204,6 +1206,7 @@ struct OpenStreamSource {
   std::atomic<bool> destroying = false;
   std::string active_srt_url;
   int active_listener_port = 0;
+  bool active_hardware_decode = true;
   int active_latency_ms = 0;
   int active_bitrate_mbps = 0;
   std::string active_device_name;
@@ -2051,15 +2054,15 @@ bool acquire_cached_hw_device(AVHWDeviceType *out_hw_type,
   if (!cache.probed) {
     cache.probed = true;
 #ifdef _WIN32
-    constexpr const char *kCandidates[] = {"d3d11va", "cuda"};
+    constexpr AVHWDeviceType kCandidates[] = {AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_CUDA};
 #elif defined(__APPLE__)
-    constexpr const char *kCandidates[] = {"videotoolbox"};
+    constexpr AVHWDeviceType kCandidates[] = {AV_HWDEVICE_TYPE_VIDEOTOOLBOX};
 #else
-    constexpr const char *kCandidates[] = {"vaapi", "cuda"};
+    constexpr AVHWDeviceType kCandidates[] = {AV_HWDEVICE_TYPE_VAAPI, AV_HWDEVICE_TYPE_CUDA};
 #endif
-    for (const char *hw_name : kCandidates) {
-      const AVHWDeviceType candidate_hw = av_hwdevice_find_type_by_name(hw_name);
-      if (candidate_hw == AV_HWDEVICE_TYPE_NONE) continue;
+    for (const auto candidate_hw : kCandidates) {
+      const char *hw_name = av_hwdevice_get_type_name(candidate_hw);
+      if (!hw_name) continue;
       AVBufferRef *created = nullptr;
       if (av_hwdevice_ctx_create(&created, candidate_hw, nullptr, nullptr, 0) == 0 && created) {
         cache.hw_device_type = candidate_hw;
@@ -2090,13 +2093,19 @@ AVPixelFormat select_video_hw_format(AVCodecContext *ctx, const AVPixelFormat *p
     }
   }
   if (hw_state) {
+    // FFmpeg may retry get_format after a device rejects the codec profile.
+    if (hw_state->hw_pix_fmt != AV_PIX_FMT_NONE) {
+      blog(LOG_INFO, "[OpenStream] Hardware format unavailable, using software decode");
+      hw_state->hw_pix_fmt = AV_PIX_FMT_NONE;
+    }
+    hw_state->hw_active = false;
     hw_state->hw_negotiated = false;
   }
   for (const AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(*p);
     if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) return *p;
   }
-  return pix_fmts[0];
+  return AV_PIX_FMT_NONE;
 }
 
 bool open_sw_video_decoder_ctx(const AVCodec *decoder,
@@ -2471,10 +2480,6 @@ bool open_video_decoder(AVFormatContext *format_ctx,
             *decoder_ctx = std::move(codec_ctx);
             return true;
           }
-          blog(LOG_WARNING,
-               "[OpenStream] Hardware decoder %s failed to open for %s; falling back to software decode",
-               hw_state->hw_device_name.c_str(),
-               codec_name ? codec_name : "unknown");
           *hw_state = VideoDecoderHwState{};
         }
       }
@@ -2485,7 +2490,8 @@ bool open_video_decoder(AVFormatContext *format_ctx,
   }
 
   blog(LOG_INFO,
-       "[OpenStream] Using low-delay software FF_THREAD_SLICE decode (codec=%s)",
+       "[OpenStream] Hardware decode %s; using software FF_THREAD_SLICE decode (codec=%s)",
+       hw_state ? "unavailable" : "disabled",
        codec_name ? codec_name : "unknown");
   CodecContextPtr codec_ctx;
   if (!open_sw_video_decoder_ctx(decoder, stream->codecpar, &codec_ctx)) {
@@ -2852,6 +2858,16 @@ speaker_layout obs_speaker_layout_for_channels(int channels) {
   }
 }
 
+const char *live_decode_status(AVHWDeviceType type) {
+  switch (type) {
+    case AV_HWDEVICE_TYPE_D3D11VA: return "Live - HW (D3D11VA)";
+    case AV_HWDEVICE_TYPE_VAAPI: return "Live - HW (VA-API)";
+    case AV_HWDEVICE_TYPE_CUDA: return "Live - HW (CUDA)";
+    case AV_HWDEVICE_TYPE_VIDEOTOOLBOX: return "Live - HW (VideoToolbox)";
+    default: return "Live - SW";
+  }
+}
+
 uint64_t decode_packets(OpenStreamSource *ctx,
                         AVFormatContext *format_ctx,
                         int video_stream_index,
@@ -2895,7 +2911,8 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   uint64_t consecutive_stale_video = 0;
   constexpr uint64_t kStaleVideoReanchorThreshold = 10;
   BufferRefPtr cached_hw_frames_ctx(nullptr);
-  AVPixelFormat cached_transfer_fmt = AV_PIX_FMT_NONE;
+  std::unique_ptr<AVPixelFormat, decltype(&av_free)> cached_formats(nullptr, av_free);
+  AVHWDeviceType reported_device = AV_HWDEVICE_TYPE_NONE;
   int consecutive_hw_errors = 0;
   constexpr int kHwFallbackErrorThreshold = 3;
   // Zero-tear / zero-glitch reference-chain gate:
@@ -2914,47 +2931,19 @@ uint64_t decode_packets(OpenStreamSource *ctx,
 
   const auto select_hw_transfer_format = [&](const AVFrame *hw_frame) -> AVPixelFormat {
     if (!hw_frame || !hw_frame->hw_frames_ctx) return AV_PIX_FMT_NONE;
-    if (cached_hw_frames_ctx &&
-        hw_frame->hw_frames_ctx->data == cached_hw_frames_ctx->data &&
-        cached_transfer_fmt != AV_PIX_FMT_NONE) {
-      return cached_transfer_fmt;
+    // Cache capabilities per pool, but check precision and HDR on every frame.
+    if (!cached_hw_frames_ctx || hw_frame->hw_frames_ctx->data != cached_hw_frames_ctx->data) {
+      AVPixelFormat *formats = nullptr;
+      if (av_hwframe_transfer_get_formats(hw_frame->hw_frames_ctx,
+                                          AV_HWFRAME_TRANSFER_DIRECTION_FROM,
+                                          &formats, 0) < 0) return AV_PIX_FMT_NONE;
+      cached_formats.reset(formats);
+      cached_hw_frames_ctx.reset(av_buffer_ref(hw_frame->hw_frames_ctx));
     }
-    AVPixelFormat *formats = nullptr;
-    if (av_hwframe_transfer_get_formats(hw_frame->hw_frames_ctx,
-                                        AV_HWFRAME_TRANSFER_DIRECTION_FROM,
-                                        &formats,
-                                        0) < 0 ||
-        !formats) {
-      return AV_PIX_FMT_NONE;
-    }
-    const bool hdr = hw_frame->color_trc == AVCOL_TRC_ARIB_STD_B67 ||
-                     hw_frame->color_trc == AVCOL_TRC_SMPTE2084;
-    const auto has_fmt = [&](AVPixelFormat target) {
-      for (const AVPixelFormat *p = formats; *p != AV_PIX_FMT_NONE; ++p) {
-        if (*p == target) return true;
-      }
-      return false;
-    };
-    AVPixelFormat chosen = AV_PIX_FMT_NONE;
-    if (hdr) {
-      if (has_fmt(AV_PIX_FMT_P010LE)) {
-        chosen = AV_PIX_FMT_P010LE;
-      } else if (has_fmt(AV_PIX_FMT_YUV420P10LE)) {
-        chosen = AV_PIX_FMT_YUV420P10LE;
-      }
-    } else {
-      if (has_fmt(AV_PIX_FMT_NV12)) {
-        chosen = AV_PIX_FMT_NV12;
-      } else if (has_fmt(AV_PIX_FMT_YUV420P)) {
-        chosen = AV_PIX_FMT_YUV420P;
-      } else if (formats[0] != AV_PIX_FMT_NONE) {
-        chosen = formats[0];
-      }
-    }
-    av_free(formats);
-    cached_hw_frames_ctx.reset(av_buffer_ref(hw_frame->hw_frames_ctx));
-    cached_transfer_fmt = chosen;
-    return chosen;
+    const auto *pool = reinterpret_cast<const AVHWFramesContext *>(hw_frame->hw_frames_ctx->data);
+    const auto *desc = av_pix_fmt_desc_get(pool->sw_format);
+    return openstream::choose_transfer_format(cached_formats.get(), desc ? desc->comp[0].depth : 0,
+                                              hw_frame->color_trc);
   };
 
   const auto invalidate_video_chain = [&](const char *reason, bool immediate_pli = false) {
@@ -2994,7 +2983,9 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     video_hw_state->hw_negotiated = false;
     video_hw_state->hw_pix_fmt = AV_PIX_FMT_NONE;
     cached_hw_frames_ctx.reset();
-    cached_transfer_fmt = AV_PIX_FMT_NONE;
+    cached_formats.reset();
+    keyframe_candidate_pts = AV_NOPTS_VALUE;
+    sei_capture_by_pts.clear();
     consecutive_hw_errors = 0;
     awaiting_clean_keyframe = true;
     keyframe_candidate_pending = false;
@@ -3039,10 +3030,9 @@ uint64_t decode_packets(OpenStreamSource *ctx,
                 ? AVERROR(EINVAL)
                 : av_hwframe_transfer_data(sw_frame.get(), frame.get(), 0);
         if (transfer_res < 0 || av_frame_copy_props(sw_frame.get(), frame.get()) < 0) {
-          const bool unsupported_fmt = (transfer_fmt == AV_PIX_FMT_NONE);
           av_frame_unref(sw_frame.get());
           av_frame_unref(frame.get());
-          if (fallback_to_sw_decoder("hwframe transfer error", unsupported_fmt)) {
+          if (fallback_to_sw_decoder("hwframe transfer error", true)) {
             return 0;
           }
           invalidate_video_chain("hwframe transfer error");
@@ -3110,8 +3100,13 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         maybe_capture_preview_thumbnail(ctx, frame_to_output, &preview_sws_ctx);
         last_video_out_ns = out_timestamp_ns;
         ++video_frames_output;
+        const auto device = frame_to_output == sw_frame.get() && video_hw_state
+                                ? video_hw_state->hw_device_type : AV_HWDEVICE_TYPE_NONE;
+        if (video_frames_output == 1 || device != reported_device) {
+          reported_device = device;
+          set_slot_status(ctx, live_decode_status(device));
+        }
         if (video_frames_output == 1) {
-          set_slot_status(ctx, "Live");
           queue_clock_sync(ctx, true);
         } else if (video_frames_output % 300 == 0) {
           queue_clock_sync(ctx, false);
@@ -3569,7 +3564,8 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     ctx->last_keyframe_request_at = std::chrono::steady_clock::time_point{};
     if (stream_info_result >= 0) {
       open_video_decoder(format_ctx.get(), &video_stream_index, &video_decoder_ctx,
-                         &video_hw_state, /*stream_info_ready=*/true, expect_audio_only);
+                         ctx->active_hardware_decode ? &video_hw_state : nullptr,
+                         /*stream_info_ready=*/true, expect_audio_only);
       open_audio_decoder(format_ctx.get(), &audio_stream_index, &audio_decoder_ctx);
     } else {
       blog(LOG_WARNING,
@@ -3695,6 +3691,7 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   if (ctx->destroying.load()) return;
   std::string srt_url;
   int listener_port = kDefaultListenerPort;
+  bool hardware_decode = true;
   int latency_ms = 120;
   int bitrate_mbps = kDefaultBitrateMbps;
   std::string source_name;
@@ -3709,6 +3706,7 @@ void openstream_start_worker(OpenStreamSource *ctx) {
     srt_url = ctx->srt_url;
     connection_transport = ctx->connection_transport;
     listener_port = ctx->listener_port;
+    hardware_decode = ctx->hardware_decode;
     latency_ms = ctx->latency_ms;
     bitrate_mbps = ctx->bitrate_mbps;
     source_name = ctx->device_name.empty() ? kOpenStreamSourceName : ctx->device_name;
@@ -3725,6 +3723,7 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   const bool same_active_config =
       ctx->active_srt_url == srt_url &&
       ctx->active_listener_port == listener_port &&
+      ctx->active_hardware_decode == hardware_decode &&
       ctx->active_latency_ms == latency_ms &&
       ctx->active_bitrate_mbps == bitrate_mbps &&
       ctx->active_device_name == source_name &&
@@ -3741,6 +3740,7 @@ void openstream_start_worker(OpenStreamSource *ctx) {
 
   ctx->active_srt_url = srt_url;
   ctx->active_listener_port = listener_port;
+  ctx->active_hardware_decode = hardware_decode;
   ctx->active_latency_ms = latency_ms;
   ctx->active_bitrate_mbps = bitrate_mbps;
   ctx->active_device_name = source_name;
@@ -3796,6 +3796,8 @@ void openstream_update(void *data, obs_data_t *settings) {
       obs_data_set_int(settings, "listener_port", requested_port);
     }
     ctx->listener_port = requested_port;
+    const char *decode = obs_data_get_string(settings, "hardware_decode");
+    ctx->hardware_decode = !decode || std::strcmp(decode, "off") != 0;
     ctx->latency_ms = std::clamp(
         static_cast<int>(obs_data_get_int(settings, "latency_ms")), kMinLatencyMs, kMaxLatencyMs);
     ctx->bitrate_mbps = std::clamp(
@@ -4011,6 +4013,7 @@ void openstream_defaults(obs_data_t *settings) {
   obs_data_set_default_string(settings, "pairing_hint", "Open OpenStream on your phone and choose this OBS computer over Wi-Fi or USB tethering.");
   obs_data_set_default_string(settings, "pairing_url", "shin://connect");
   obs_data_set_default_bool(settings, "show_advanced", false);
+  obs_data_set_default_string(settings, "hardware_decode", "auto");
   obs_data_set_default_bool(settings, "manual_receive", false);
   obs_data_set_default_int(settings, "listener_port", kDefaultListenerPort);
   obs_data_set_default_int(settings, "latency_ms", kDefaultLatencyMs);
@@ -4165,6 +4168,11 @@ obs_properties_t *openstream_properties(void *data) {
       disconnect_button,
       "Stops the stream and releases the phone reservation (use when stuck on Reserved).");
 
+  auto *decode = obs_properties_add_list(slot_group, "hardware_decode", "Hardware decode",
+                                          OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+  obs_property_list_add_string(decode, "Auto", "auto");
+  obs_property_list_add_string(decode, "Off", "off");
+  obs_property_set_long_description(decode, "Auto uses the GPU when available and falls back to software decoding.");
   obs_properties_add_group(props, "slot_setup", "1. Camera", OBS_GROUP_NORMAL, slot_group);
 
   obs_properties_t *advanced_group = obs_properties_create();
