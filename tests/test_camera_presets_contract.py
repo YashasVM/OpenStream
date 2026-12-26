@@ -27,7 +27,7 @@ def test_match_targets_and_ranges():
     assert "!status.receiving || status.manual" in batch
     assert "Scope::Match" in batch
     assert "ctx->camera_controls->post" in SOURCE
-    assert 'current.value("cameraControls").toObject(), scope' in SOURCE
+    assert 'current.value("cameraControls").toObject(), scope' in PRESETS
     match = PRESETS.split("inline QList<QJsonObject> commands", 1)[1].split("Scope::Match", 1)[0]
     for field in ("isoMin", "isoMax", "exposureTimeMinNs", "exposureTimeMaxNs",
                   "exposureMin", "exposureMax", "whiteBalanceModes", "awbLock", "aeLock"):
@@ -39,7 +39,31 @@ def test_match_targets_and_ranges():
 def test_scene_recall_targets_bound_camera():
     assert "OBS_FRONTEND_EVENT_SCENE_CHANGED" in DOCK
     assert "next.scenes[scene][displayed_source_uuid_]" in DOCK
-    recall = DOCK.split("void recallScene()", 1)[1].split("void persist(", 1)[0]
+    recall = DOCK.split("void recallScene(", 1)[1].split("void persist(", 1)[0]
     assert "library_.scenes.value(scene)" in recall
     assert "obs_get_source_by_uuid" in recall and "obs_source_release" in recall
     assert "currentSource()" not in recall and "Scope::Full" in recall
+
+
+def test_scene_change_invalidates_worker_before_ui_dispatch():
+    event = DOCK.split("event == OBS_FRONTEND_EVENT_SCENE_CHANGED", 1)[1].split("else if", 1)[0]
+    assert event.index("self->scene_generation_.advance()") < event.index("invokeMethod")
+    assert "recallScene(ticket)" in event
+    assert "Scope::Full, ticket)" in DOCK
+    assert "camera_presets::apply(target, preset, scope, ticket" in SOURCE
+
+
+def test_delete_invalidates_pending_save_only_after_commit():
+    persist = DOCK.split("void persist(", 1)[1].split("void captureSettings(", 1)[0]
+    assert persist.index("file.commit()") < persist.index("save_generations_.remove(it.key())")
+    assert "!next.presets.contains(it.key())" in persist
+    capture = DOCK.split("void captureSettings(", 1)[1].split("Section *buildPresets", 1)[0]
+    assert capture.index("save_generations_[name].advance()") < capture.index("connect(watcher")
+    assert capture.index("!generation.current()") < capture.index("next.presets.insert")
+
+
+def test_partial_result_reaches_dock():
+    assert "promise->addResult(result)" in SOURCE
+    assert "watcher->setFuture(*future)" in DOCK
+    assert "ApplyResult::Partial" in DOCK
+    assert 'flash("Only some camera settings could be applied.")' in DOCK

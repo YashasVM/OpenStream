@@ -4305,35 +4305,6 @@ struct PresetTarget {
     return active() && send_control_command(phone.host, phone.control_port, path,
         QJsonDocument(data).toJson(QJsonDocument::Compact).toStdString());
   }
-
-  bool apply(const QJsonObject &preset, camera_presets::Scope scope) const {
-    auto current = status();
-    if (current.isEmpty()) return false;
-    if (scope == camera_presets::Scope::Full) {
-      const auto lens = preset.value("lens");
-      if (current.value("currentLens") != lens &&
-          current.value("availableLenses").toArray().contains(lens)) {
-        if (!post("/lens", {{"lens", lens}})) return false;
-        // Android acknowledges before the UI thread switches lenses. Re-read
-        // the new lens ranges on the serial worker, with a bounded wait.
-        for (int attempt = 0; attempt < 5; ++attempt) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(150));
-          current = status();
-          if (current.value("currentLens") == lens) break;
-        }
-        if (current.value("currentLens") != lens) return false;
-      }
-      const auto low = current.value("zoomMin").toDouble();
-      const auto high = current.value("zoomMax").toDouble();
-      if (low > 0 && high >= low &&
-          !post("/zoom", {{"value", std::clamp(preset.value("zoom").toDouble(), low, high)}}))
-        return false;
-    }
-    const auto commands = camera_presets::commands(preset, current.value("cameraControls").toObject(), scope);
-    for (const auto &command : commands)
-      if (!post("/camera", command)) return false;
-    return !commands.isEmpty();
-  }
 };
 
 template <typename Fn>
@@ -4362,12 +4333,23 @@ QFuture<QJsonObject> openstream_capture_preset(obs_source_t *source) {
   return future;
 }
 
-bool openstream_apply_preset(obs_source_t *source, const QJsonObject &preset,
-                             camera_presets::Scope scope) {
-  return camera_presets::valid(preset) && queue_preset(source, [preset, scope](const PresetTarget &target) {
-    if (!target.apply(preset, scope))
-      blog(LOG_WARNING, "[OpenStream] Could not apply all camera settings to %s", target.phone.name.c_str());
-  });
+std::optional<QFuture<camera_presets::ApplyResult>> openstream_apply_preset(
+    obs_source_t *source, const QJsonObject &preset, camera_presets::Scope scope,
+    camera_presets::Generation::Ticket ticket) {
+  if (!camera_presets::valid(preset)) return std::nullopt;
+  auto promise = std::make_shared<QPromise<camera_presets::ApplyResult>>();
+  promise->start();
+  auto future = promise->future();
+  if (!queue_preset(source, [preset, scope, ticket, promise](const PresetTarget &target) {
+        const auto result = camera_presets::apply(target, preset, scope, ticket, [] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        });
+        if (result == camera_presets::ApplyResult::Partial || result == camera_presets::ApplyResult::Failed)
+          blog(LOG_WARNING, "[OpenStream] Could not apply all camera settings to %s", target.phone.name.c_str());
+        promise->addResult(result);
+        promise->finish();
+      })) return std::nullopt;
+  return future;
 }
 
 bool openstream_post_camera_command(obs_source_t *source, const char *path,

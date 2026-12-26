@@ -1,7 +1,26 @@
+#include <QStringList>
 #include "camera-presets.hpp"
 #include "contract_helpers.hpp"
 
 using namespace camera_presets;
+
+struct FakeCamera {
+  QJsonObject state;
+  bool acknowledge;
+  mutable QStringList sent;
+  mutable int reads = 0;
+
+  QJsonObject status() const {
+    ++reads;
+    return reads == 6 ? QJsonObject{} : state;
+  }
+
+  bool post(const char *path, const QJsonObject &body) const {
+    const auto route = QString::fromLatin1(path);
+    sent.append(body.value("command").toString(route));
+    return route != "/lens" || acknowledge;
+  }
+};
 
 int main() {
   const QJsonObject state{
@@ -43,6 +62,26 @@ int main() {
   check(commands(p, {}, Scope::Match).isEmpty());
 
   caps["whiteBalanceModes"] = QJsonArray{1, 5};
+  for (bool acknowledge : {false, true}) {
+    FakeCamera camera{{{"currentLens", "Front"}, {"availableLenses", QJsonArray{"Back", "Front"}},
+                       {"zoomMin", 1}, {"zoomMax", 3}, {"cameraControls", caps}}, acknowledge};
+    check(camera_presets::apply(camera, p, Scope::Full, {}, [] {}) == ApplyResult::Partial);
+    check(camera.reads == (acknowledge ? 6 : 1));
+    check(camera.sent == QStringList({"/lens", "/zoom", "whiteBalance", "exposure",
+                                      "manualExposure", "manualFocus"}));
+    Generation scene;
+    auto ticket = scene.advance();
+    scene.advance();
+    camera.sent.clear();
+    check(camera_presets::apply(camera, p, Scope::Full, ticket, [] {}) == ApplyResult::Cancelled);
+    check(camera.sent.isEmpty());
+    if (acknowledge) {
+      ticket = scene.advance();
+      check(camera_presets::apply(camera, p, Scope::Full, ticket, [&] { scene.advance(); }) ==
+            ApplyResult::Cancelled);
+      check(camera.sent == QStringList{"/lens"});
+    }
+  }
   caps["awbLock"] = caps["aeLock"] = true;
   p["exposureCompensation"] = -1;
   p["exposureTimeNs"] = QJsonValue::Null;

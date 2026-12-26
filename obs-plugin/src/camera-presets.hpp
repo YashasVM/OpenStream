@@ -1,5 +1,6 @@
 #pragma once
 
+#include "preset-generation.hpp"
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -139,6 +140,55 @@ inline QList<QJsonObject> commands(const QJsonObject &p, const QJsonObject &caps
   if (caps.value("focusLock").toBool() && focus.isNull())
     result.append(QJsonObject{{"command", "focusLock"}, {"enabled", p.value("focusLocked")}});
   return result;
+}
+
+enum class ApplyResult { Complete, Partial, Failed, Cancelled };
+
+template <typename Target, typename Wait>
+ApplyResult apply(const Target &target, const QJsonObject &preset, Scope scope,
+                  const Generation::Ticket &ticket, Wait wait) {
+  if (!ticket.current()) return ApplyResult::Cancelled;
+  auto current = target.status();
+  if (current.isEmpty()) return ApplyResult::Failed;
+  bool applied = false, failed = false;
+  if (scope == Scope::Full) {
+    const auto lens = preset.value("lens");
+    if (current.value("currentLens") != lens) {
+      if (!ticket.current()) return ApplyResult::Cancelled;
+      if (current.value("availableLenses").toArray().contains(lens) &&
+          target.post("/lens", {{"lens", lens}})) {
+        // Android may acknowledge before switching, or refuse on the UI thread.
+        // Keep the last known ranges if a status poll fails.
+        for (int attempt = 0; attempt < 5; ++attempt) {
+          wait();
+          if (!ticket.current()) return ApplyResult::Cancelled;
+          auto refreshed = target.status();
+          if (!refreshed.isEmpty()) current = refreshed;
+          if (current.value("currentLens") == lens) break;
+        }
+      }
+      applied = current.value("currentLens") == lens;
+      failed = !applied;
+    }
+    const auto low = current.value("zoomMin").toDouble();
+    const auto high = current.value("zoomMax").toDouble();
+    if (low > 0 && high >= low) {
+      if (!ticket.current()) return ApplyResult::Cancelled;
+      if (target.post("/zoom", {{"value", std::clamp(preset.value("zoom").toDouble(), low, high)}}))
+        applied = true;
+      else
+        failed = true;
+    }
+  }
+  for (const auto &command : commands(preset, current.value("cameraControls").toObject(), scope)) {
+    if (!ticket.current()) return ApplyResult::Cancelled;
+    if (target.post("/camera", command))
+      applied = true;
+    else
+      failed = true;
+  }
+  if (!applied) return ApplyResult::Failed;
+  return failed ? ApplyResult::Partial : ApplyResult::Complete;
 }
 
 }  // namespace camera_presets
