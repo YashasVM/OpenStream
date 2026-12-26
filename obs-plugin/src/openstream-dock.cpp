@@ -1,4 +1,5 @@
 #include "openstream-control-api.hpp"
+#include "control-json.hpp"
 
 #include <obs-frontend-api.h>
 #include <util/bmem.h>
@@ -516,6 +517,13 @@ class OpenStreamDock final : public QWidget {
     form->addRow("Exposure", exposure_compensation);
     connect(exposure_, &QSpinBox::valueChanged, this, [this](int value) {
       sendPro({{"command", "exposure"}, {"value", value}});
+    });
+
+    stabilization_ = new QComboBox(controls_group->body());
+    stabilization_->setAccessibleName("Stabilization");
+    form->addRow("Stabilization", stabilization_);
+    connect(stabilization_, &QComboBox::activated, this, [this](int index) {
+      sendPro({{"command", "stabilization"}, {"mode", stabilization_->itemData(index).toString()}});
     });
 
     auto *white_balance = new QWidget(controls_group->body());
@@ -1458,7 +1466,8 @@ class OpenStreamDock final : public QWidget {
       pending_phone_.clear();
       setDot("#3fb950", "Receiving video");
       QStringList detail;
-      detail << QStringLiteral("Live");
+      detail << (status.message.starts_with("Live") ? QString::fromStdString(status.message)
+                                                    : QStringLiteral("Live"));
       if (!status.phone.empty()) detail << QString::fromStdString(status.phone);
       if (!status.phone_transport.empty()) {
         detail << (status.phone_transport == "usb" ? QStringLiteral("USB")
@@ -1690,6 +1699,15 @@ class OpenStreamDock final : public QWidget {
       exposure_->setToolTip("One step = " +
                             QString::number(state.value("exposureStep").toDouble()) + " EV");
     }
+    const auto modes = stabilization_modes(state);
+    if (modes != stabilization_modes_) {
+      stabilization_modes_ = modes;
+      stabilization_->clear();
+      for (const auto &mode : modes)
+        stabilization_->addItem(mode.toUpper(), mode);
+    }
+    stabilization_->setEnabled(!modes.isEmpty());
+    stabilization_->setCurrentIndex(modes.indexOf(state.value("stabilizationMode").toString()));
     const char *capabilities[] = {"aeLock", "awbLock", "focusLock"};
     const char *values[] = {"aeLocked", "awbLocked", "focusLocked"};
     QCheckBox *locks[] = {ae_lock_, awb_lock_, focus_lock_};
@@ -1951,6 +1969,8 @@ class OpenStreamDock final : public QWidget {
   QCheckBox *ae_lock_ = nullptr;
   QCheckBox *awb_lock_ = nullptr;
   QCheckBox *focus_lock_ = nullptr;
+  QComboBox *stabilization_ = nullptr;
+  QStringList stabilization_modes_;
   QVBoxLayout *white_balance_options_ = nullptr;
   QButtonGroup *white_balance_group_ = nullptr;
   QList<int> white_balance_modes_;

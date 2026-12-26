@@ -44,6 +44,9 @@ class SettingsActivity : Activity() {
     private lateinit var inputListeningPort: EditText
     private lateinit var adaptiveSwitch: Switch
     private lateinit var microphoneSwitch: Switch
+    private var safeZone = SafeZone.OFF
+    private lateinit var safeZoneButton: TextView
+    private lateinit var crosshairSwitch: Switch
     private lateinit var framingGridSwitch: Switch
     private lateinit var tallySwitch: Switch
     private lateinit var autoHideHudSwitch: Switch
@@ -94,6 +97,17 @@ class SettingsActivity : Activity() {
         inputListeningPort = findViewById(R.id.settingsListeningPort)
         adaptiveSwitch = findViewById(R.id.settingsAdaptive)
         microphoneSwitch = findViewById(R.id.settingsMicrophone)
+        crosshairSwitch = findViewById(R.id.settingsCrosshair)
+        safeZoneButton = findViewById(R.id.settingsSafeZone)
+        safeZoneButton.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Preview safe zone")
+                .setSingleChoiceItems(SafeZone.entries.map { it.label }.toTypedArray(), safeZone.ordinal) { dialog, index ->
+                    safeZone = SafeZone.entries[index]
+                    safeZoneButton.text = "Safe zone · ${safeZone.label}"
+                    dialog.dismiss()
+                }.show()
+        }
         framingGridSwitch = findViewById(R.id.settingsFramingGrid)
         tallySwitch = findViewById(R.id.settingsTally)
         autoHideHudSwitch = findViewById(R.id.settingsAutoHideHud)
@@ -402,6 +416,9 @@ class SettingsActivity : Activity() {
         updateSelectedProfileUi()
         adaptiveSwitch.isChecked = prefs.getBoolean(KEY_ADAPTIVE_BITRATE, true)
         microphoneSwitch.isChecked = prefs.getBoolean(KEY_MICROPHONE_ENABLED, true)
+        safeZone = SafeZone.fromPreference(prefs.getString(KEY_SAFE_ZONE, null))
+        safeZoneButton.text = "Safe zone · ${safeZone.label}"
+        crosshairSwitch.isChecked = prefs.getBoolean(KEY_CROSSHAIR, false)
         framingGridSwitch.isChecked = prefs.getBoolean(KEY_FRAMING_GRID, false)
         tallySwitch.isChecked = prefs.getBoolean(KEY_TALLY, true)
         autoHideHudSwitch.isChecked = prefs.getBoolean(KEY_AUTO_HIDE_HUD, true)
@@ -454,6 +471,8 @@ class SettingsActivity : Activity() {
             .putBoolean(KEY_ADAPTIVE_BITRATE, adaptiveSwitch.isChecked)
             .putBoolean(KEY_MICROPHONE_ENABLED, microphoneSwitch.isChecked || entry.isMicOnly)
             .putBoolean(KEY_MIC_ONLY_MODE, entry.isMicOnly)
+            .putString(KEY_SAFE_ZONE, safeZone.name)
+            .putBoolean(KEY_CROSSHAIR, crosshairSwitch.isChecked)
             .putBoolean(KEY_FRAMING_GRID, framingGridSwitch.isChecked)
             .putBoolean(KEY_TALLY, tallySwitch.isChecked)
             .putBoolean(KEY_AUTO_HIDE_HUD, autoHideHudSwitch.isChecked)
@@ -521,6 +540,8 @@ class SettingsActivity : Activity() {
         const val KEY_MICROPHONE_ENABLED = "microphone_enabled"
         const val KEY_LATENCY_CUSTOM = "latency_custom"
         const val KEY_MIC_ONLY_MODE = "mic_only_mode"
+        const val KEY_SAFE_ZONE = "preview_safe_zone"
+        const val KEY_CROSSHAIR = "preview_crosshair"
         const val KEY_FRAMING_GRID = "framing_grid"
         const val KEY_TALLY = "tally"
         const val KEY_AUTO_HIDE_HUD = "auto_hide_hud"

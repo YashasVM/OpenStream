@@ -478,13 +478,21 @@ void test_hdr_preserves_ten_bit_output() {
               "HDR with incorrect primaries was accepted");
     }
   }
-  FramePtr truncated(av_frame_alloc());
-  truncated->width = 64; truncated->height = 32;
-  truncated->format = AV_PIX_FMT_YUV420P;
-  truncated->color_trc = AVCOL_TRC_ARIB_STD_B67;
-  require(av_frame_get_buffer(truncated.get(), 32) == 0, "SDR frame allocation failed");
-  require(!output_decoded_frame(&context, decoder.get(), truncated.get(), 0, &converter, &pixels),
-          "Eight-bit HDR was accepted");
+  for (const auto format : {AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12}) {
+    FramePtr truncated(av_frame_alloc());
+    truncated->width = 64; truncated->height = 32;
+    truncated->format = format;
+    truncated->color_primaries = AVCOL_PRI_BT2020;
+    truncated->colorspace = AVCOL_SPC_BT2020_NCL;
+    truncated->color_trc = AVCOL_TRC_ARIB_STD_B67;
+    require(av_frame_get_buffer(truncated.get(), 32) == 0, "SDR frame allocation failed");
+    require(!output_decoded_frame(&context, decoder.get(), truncated.get(), 0, &converter, &pixels),
+            "Eight-bit HDR was accepted");
+    truncated->color_trc = AVCOL_TRC_BT709;
+    require(output_decoded_frame(&context, decoder.get(), truncated.get(), 0, &converter, &pixels) &&
+                captured_yuv_format == (format == AV_PIX_FMT_NV12 ? VIDEO_FORMAT_NV12 : VIDEO_FORMAT_I420),
+            "SDR output format changed");
+  }
 }
 
 void test_receiver_session_negotiation() {
@@ -521,9 +529,15 @@ int main() {
   require(context->slot_label == "Phone Camera", "new source has a production slot label");
   require(!context->enabled, "new source unexpectedly starts enabled");
 
+  require(context->hardware_decode, "hardware decode should default to Auto");
+  obs_data_set_string(settings, "hardware_decode", "off");
+  openstream_update(context.get(), settings);
+  require(!context->hardware_decode, "Off did not disable hardware decoding");
+
   obs_data_t *legacy_settings = obs_data_create();
   obs_data_set_bool(legacy_settings, "listener_enabled", true);
   openstream_update(context.get(), legacy_settings);
+  require(context->hardware_decode, "legacy scenes should default to Auto");
   require(context->enabled, "legacy listener_enabled setting was not migrated");
   require(obs_data_get_bool(legacy_settings, "enabled"),
           "migrated enabled setting was not persisted");
@@ -548,6 +562,8 @@ int main() {
   require(context->slot_label == "Legacy CAM B" && context->slot_id == "saved-legacy-id",
           "legacy scene identity was lost");
   auto *properties = openstream_properties(context.get());
+  auto *decode = obs_properties_get(properties, "hardware_decode");
+  require(decode && obs_property_list_item_count(decode) == 2, "missing Auto/Off decode control");
   require(obs_properties_get(properties, "manual_receive") != nullptr,
           "manual receive has no user-facing control");
   obs_properties_destroy(properties);

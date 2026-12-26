@@ -191,6 +191,12 @@ else()
     )
 endif()
 
+if (BUILD_TESTING)
+    add_executable(openstream-hw-transfer-tests tests/test_hw_transfer.cpp)
+    target_include_directories(openstream-hw-transfer-tests PRIVATE src ${AVFORMAT_INCLUDE_DIR})
+    add_test(NAME openstream-hw-transfer-tests COMMAND openstream-hw-transfer-tests)
+endif()
+
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/obsconfig.h"
 "#pragma once\n"
 "#define OBS_DATA_PATH \"data/obs-studio\"\n"

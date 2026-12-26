@@ -403,6 +403,8 @@ class CameraControlServer(
             .put("exposureTimeMinNs", caps.exposureTimeMinNs).put("exposureTimeMaxNs", caps.exposureTimeMaxNs)
             .put("isoMin", caps.isoMin).put("isoMax", caps.isoMax)
             .put("focusMaxDiopters", caps.focusMaxDiopters.toDouble())
+            .put("stabilizationModes", JSONArray(caps.stabilizationModes))
+            .put("stabilizationMode", state.stabilizationMode)
             .put("whiteBalanceModes", JSONArray(caps.whiteBalanceModes))
             .put("exposureCompensation", state.exposureCompensation)
             .put("aeLocked", state.aeLocked).put("awbLocked", state.awbLocked)
@@ -429,6 +431,7 @@ class CameraControlServer(
                     if (json.isNull("sensitivityIso")) null else strictInt(json, "sensitivityIso"),
                 )
                 "manualFocus" -> camera.setManualFocus(if (json.isNull("diopters")) null else strictFloat(json, "diopters"))
+                "stabilization" -> camera.setStabilization(json.opt("mode") as? String ?: return malformedResponse("camera"))
                 "whiteBalance" -> camera.setWhiteBalance(strictInt(json, "mode"))
                 "reset" -> { camera.resetControls(); true }
                 else -> return malformedResponse("camera")
