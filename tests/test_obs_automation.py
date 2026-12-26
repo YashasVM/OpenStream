@@ -7,6 +7,20 @@ DOCK = (SRC / "openstream-dock.cpp").read_text(encoding="utf8")
 SCHEMA = (SRC / "automation.hpp").read_text(encoding="utf8")
 
 
+def test_vendor_shutdown_guards_dispatch_and_drains_before_cleanup():
+    callback = API.split("void vendorRequest(", 1)[1].split("\n}", 1)[0]
+    assert (callback.index("RequestGuard guard(gate)") < callback.index("if (!guard)")
+            < callback.index('obs_data_set_bool(output, "ok", false)')
+            < callback.index("return;") < callback.index("static_cast<const Request *>")
+            < callback.index("dispatch(") < callback.index("obs_data_release(response)"))
+    shutdown = API.split("void openstream_unregister_automation() {", 1)[1]
+    assert (shutdown.index("gate.close()") < shutdown.index("vendorRequests(false)")
+            < shutdown.rindex("gate.drain()") < shutdown.index("vendor = nullptr")
+            < shutdown.index("handler = nullptr"))
+    teardown = DOCK.split("void openstream_unregister_dock() {", 1)[1]
+    assert teardown.index("openstream_unregister_automation()") < teardown.index("g_dock = nullptr")
+
+
 def test_frontend_bindings_and_dock_actions():
     bindings = dict(re.findall(r'"OpenStream\.(\w+)", "[^"]+", Action::(\w+)', API))
     expected = {"NextLens", "Flip", "ZoomIn", "ZoomOut", "ToggleTorch",

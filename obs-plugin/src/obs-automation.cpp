@@ -1,12 +1,12 @@
 #include "obs-automation.hpp"
 #include "openstream-control-api.hpp"
+#include "vendor-request-gate.hpp"
 
 #include <obs-frontend-api.h>
 #include <obs-module.h>
 #include <util/config-file.h>
 #include <QCoreApplication>
 #include <QJsonDocument>
-#include <atomic>
 
 namespace {
 using namespace automation;
@@ -29,11 +29,11 @@ Hotkey keys[] = {
     {"OpenStream.ToggleIso", "OpenStream: Toggle ISO recording", Action::ToggleIso},
 };
 
-std::atomic_bool active{false};
+VendorRequestGate gate;
 
 bool queueDockAction(Action action) {
-  return active && QMetaObject::invokeMethod(QCoreApplication::instance(), [action] {
-    if (active) openstream_dock_action(action);
+  return gate.isOpen() && QMetaObject::invokeMethod(QCoreApplication::instance(), [action] {
+    if (gate.isOpen()) openstream_dock_action(action);
   }, Qt::QueuedConnection);
 }
 
@@ -129,6 +129,12 @@ struct Backend {
 };
 
 void vendorRequest(obs_data_t *input, obs_data_t *output, void *data) {
+  VendorRequestGate::RequestGuard guard(gate);
+  if (!guard) {
+    obs_data_set_bool(output, "ok", false);
+    obs_data_set_string(output, "error", "OpenStream is shutting down");
+    return;
+  }
   const auto action = static_cast<const Request *>(data)->action;
   const auto args = QJsonDocument::fromJson(input ? obs_data_get_json(input) : "{}");
   Backend backend;
@@ -179,12 +185,12 @@ void openstream_register_automation() {
     key.id = obs_hotkey_register_frontend(key.name, key.description, hotkey, &key);
   loadBindings();
   obs_frontend_add_event_callback(frontendEvent, nullptr);
-  active = true;
+  gate.open();
 }
 
 // Wait until all modules have loaded, regardless of plugin discovery order.
 void obs_module_post_load(void) {
-  if (!active) return;
+  if (!gate.isOpen()) return;
   calldata_t lookup{};
   if (proc_handler_call(obs_get_proc_handler(), "obs_websocket_api_get_ph", &lookup))
     handler = static_cast<proc_handler_t *>(calldata_ptr(&lookup, "ph"));
@@ -199,9 +205,15 @@ void obs_module_post_load(void) {
 }
 
 void openstream_unregister_automation() {
-  if (!active.exchange(false)) return;
+  // obs-websocket can invoke an already copied callback after unregistration.
+  // Close admission first and never hold the gate mutex across OBS calls.
+  if (!gate.close()) {
+    gate.drain();
+    return;
+  }
   obs_frontend_remove_event_callback(frontendEvent, nullptr);
   vendorRequests(false);
+  gate.drain();
   vendor = nullptr;
   handler = nullptr;
   for (auto &key : keys) {
