@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QJsonArray>
+#include <QStringList>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -38,4 +40,14 @@ inline std::optional<bool> json_bool_value(const std::string &json, const std::s
   const auto value = control_json_value(json, key);
   if (!value.isBool()) return std::nullopt;
   return value.toBool();
+}
+
+inline QStringList stabilization_modes(const QJsonObject &state) {
+  QStringList modes;
+  for (const auto value : state.value("stabilizationModes").toArray()) {
+    const auto mode = value.toString();
+    if ((mode == "auto" || mode == "off" || mode == "ois" || mode == "eis") && !modes.contains(mode))
+      modes.append(mode);
+  }
+  return modes;
 }

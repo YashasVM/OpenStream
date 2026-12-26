@@ -18,5 +18,10 @@ int main() {
   require(!json_bool_value(R"({"busy":trueBAD})", "busy"));
   require(!json_int_value(R"({"port":9000} garbage)", "port"));
   require(!json_int_value(std::string(8193, ' '), "port"));
+  require(stabilization_modes({}).isEmpty());
+  require(stabilization_modes({{"stabilizationModes", "ois"}}).isEmpty());
+  const QJsonObject state{{"stabilizationModes", QJsonArray{"auto", "off", "eis", 1, "eis", "unknown"}}};
+  require(stabilization_modes(state) == QStringList{"auto", "off", "eis"});
+  require(stabilization_modes({{"stabilizationModes", QJsonArray{"ois"}}}) == QStringList{"ois"});
   std::cout << "Control JSON tests passed\n";
 }
