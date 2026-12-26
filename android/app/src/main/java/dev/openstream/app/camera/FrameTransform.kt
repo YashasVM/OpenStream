@@ -5,6 +5,10 @@ enum class OrientationLock(val wire: String, val degrees: Int?) {
     Auto("auto", null), Zero("0", 0), Right("90", 90), Half("180", 180), Left("270", 270),
 }
 
+// Screen sharing feeds MediaCodec directly, bypassing the camera GL transform.
+internal fun frameTransformsSupported(cameraTransformsAvailable: Boolean, screenCaptureActive: Boolean) =
+    cameraTransformsAvailable && !screenCaptureActive
+
 data class FrameSettings(val orientation: OrientationLock = OrientationLock.Auto, val mirror: Boolean = false) {
     fun updated(orientation: OrientationLock? = null, mirror: Boolean? = null) =
         FrameSettings(orientation ?: this.orientation, mirror ?: this.mirror)

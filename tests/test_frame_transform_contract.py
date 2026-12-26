@@ -30,3 +30,29 @@ def test_same_geometry_drives_preview_focus_and_encoded_frames():
     assert "frameTransform.sensorPoint(x, y)" in camera
     assert "transform.sensorPoint(" in scaler
     assert "updateGeometry(frameTransform())" in scaler
+
+
+def test_texture_resize_and_session_creation_restore_selected_camera_buffer():
+    activity = (APP / "MainActivity.kt").read_text(encoding="utf-8")
+    controller = (APP / "camera/Camera2Controller.kt").read_text(encoding="utf-8")
+    resize = activity.split("override fun onSurfaceTextureSizeChanged", 1)[1].split("override fun", 1)[0]
+    assert "restorePreviewBuffer(texture)" in resize
+    restore = activity.split("private fun restorePreviewBuffer(", 1)[1].split("private fun", 1)[0]
+    assert "val size = previewBufferSize ?: return" in restore
+    assert "texture.setDefaultBufferSize(size.width, size.height)" in restore
+    assert "preparePreviewBuffer = { previewTexture?.let(::restorePreviewBuffer) }" in activity
+    session = controller.split("private fun createSession()", 1)[1].split("private fun", 1)[0]
+    restore_at = session.index("if (!exclusiveStreamingOutput) preparePreviewBuffer()")
+    assert restore_at < session.index("device.createCaptureSessionByOutputConfigurations(")
+    assert restore_at < session.index("device.createCaptureSession(")
+
+
+def test_screen_capture_gates_both_obs_state_and_camera_commands():
+    activity = (APP / "MainActivity.kt").read_text(encoding="utf-8")
+    controller = (APP / "camera/Camera2Controller.kt").read_text(encoding="utf-8")
+    server = (APP / "control/CameraControlServer.kt").read_text(encoding="utf-8")
+    assert "isScreenCaptureActive = { screenCaptureActive }" in activity
+    assert "get() = frameTransformsSupported(cameraTransformsAvailable, isScreenCaptureActive())" in controller
+    assert 'put("frameTransformSupported", camera.supportsFrameTransform)' in server
+    setter = controller.split("fun setFrameSettings(", 1)[1].split("return@synchronized false", 1)[0]
+    assert "if (!supportsFrameTransform)" in setter

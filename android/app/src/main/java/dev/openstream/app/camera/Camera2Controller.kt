@@ -118,6 +118,8 @@ class Camera2Controller(
     private val targetFps: Int = 30,
     /** Extra reopen attempts after an in-use error (e.g. another screen still releasing the camera). */
     private val inUseRetryDelaysMs: List<Long> = emptyList(),
+    private val preparePreviewBuffer: () -> Unit = {},
+    private val isScreenCaptureActive: () -> Boolean = { false },
 ) {
     private val appContext = context.applicationContext
     private val cameraManager: CameraManager? =
@@ -196,12 +198,14 @@ class Camera2Controller(
     private var aeRegionsAvailable = false
     @Volatile var frameSettings = FrameSettings()
         private set
-    @Volatile var supportsFrameTransform = false
+    @Volatile var cameraTransformsAvailable = false
+    val supportsFrameTransform: Boolean
+        get() = frameTransformsSupported(cameraTransformsAvailable, isScreenCaptureActive())
     @Volatile var frameTransform = FrameTransform()
     var onFrameSettingsChanged: (() -> Unit)? = null
 
     fun resetFrameTransformSupport() = synchronized(lifecycleLock) {
-        supportsFrameTransform = false
+        cameraTransformsAvailable = false
         frameSettings = FrameSettings()
         frameTransform = FrameTransform()
         onFrameSettingsChanged?.invoke()
@@ -1022,6 +1026,7 @@ class Camera2Controller(
                     }
                 }
             }
+            if (!exclusiveStreamingOutput) preparePreviewBuffer()
             if (streamingHdr && Build.VERSION.SDK_INT >= 33) {
                 val chars = checkNotNull(cameraManager).getCameraCharacteristics(device.id)
                 check(chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)

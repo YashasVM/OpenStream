@@ -106,7 +106,8 @@ class MainActivity : Activity() {
     private lateinit var gestureLayer: View
     private lateinit var scrimTop: View
     private lateinit var scrimBottom: View
-    private var previewBufferSize: Size? = null
+    @Volatile private var previewBufferSize: Size? = null
+    @Volatile private var previewTexture: SurfaceTexture? = null
     private var previewSensorOrientation = 90
     private var stableSafeLeft = 0
     private var stableSafeTop = 0
@@ -371,6 +372,7 @@ class MainActivity : Activity() {
 
         cameraPreview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                previewTexture = texture
                 previewSurface = Surface(texture)
                 initializeLenses()
                 startPreviewIfAllowed()
@@ -378,6 +380,8 @@ class MainActivity : Activity() {
             }
 
             override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
+                // TextureView resets the producer buffer to the view dimensions on resize.
+                restorePreviewBuffer(texture)
                 adjustPreviewAspectRatio()
             }
 
@@ -390,6 +394,7 @@ class MainActivity : Activity() {
                 }
                 previewSurface?.release()
                 previewSurface = null
+                previewTexture = null
                 return true
             }
         }
@@ -877,6 +882,7 @@ class MainActivity : Activity() {
                     getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
                         .getBoolean(SettingsActivity.KEY_MICROPHONE_ENABLED, true)
                 screenCaptureActive = true
+                camera.onFrameSettingsChanged?.invoke()
                 renderStreamSourceButton()
                 updateObsGuideVisibility()
                 statusDetail.text = "Starting screen sharing…"
@@ -1919,10 +1925,12 @@ class MainActivity : Activity() {
     private fun createCameraController(): Camera2Controller = Camera2Controller(
         context = applicationContext,
         previewSurfaceProvider = { checkNotNull(previewSurface) },
+        preparePreviewBuffer = { previewTexture?.let(::restorePreviewBuffer) },
+        isScreenCaptureActive = { screenCaptureActive },
         lensProvider = { currentLens },
         targetFps = streamConfig.fps,
     ).apply {
-        supportsFrameTransform = !streamConfig.hdr
+        cameraTransformsAvailable = !streamConfig.hdr
         onFrameSettingsChanged = {
             mainHandler.post {
                 adjustPreviewAspectRatio()
@@ -3254,7 +3262,7 @@ class MainActivity : Activity() {
                     }
                     scaler.start(encoder.inputSurface(), streamConfig.width, streamConfig.height)
                     dynamicScaleSurface = scaler
-                    camera.supportsFrameTransform = true
+                    camera.cameraTransformsAvailable = true
                     camera.onFrameSettingsChanged?.invoke()
                 }.inputSurface()
             }.getOrElse { err ->
@@ -3579,6 +3587,7 @@ class MainActivity : Activity() {
     private fun stopScreenCapture() {
         if (screenCaptureActive) {
             screenCaptureActive = false
+            camera.onFrameSettingsChanged?.invoke()
             screenCapture.stop()
             // A projection token cannot be reused on reconnect, and camera capture needs a visible activity.
             phoneServerRunning = false
@@ -3934,8 +3943,13 @@ class MainActivity : Activity() {
         previewSensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         previewFrontFacing = characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
         previewBufferSize = size
-        cameraPreview.surfaceTexture?.setDefaultBufferSize(size.width, size.height)
+        previewTexture?.let(::restorePreviewBuffer)
         adjustPreviewAspectRatio()
+    }
+
+    private fun restorePreviewBuffer(texture: SurfaceTexture) {
+        val size = previewBufferSize ?: return
+        texture.setDefaultBufferSize(size.width, size.height)
     }
 
     private fun adjustPreviewAspectRatio() {

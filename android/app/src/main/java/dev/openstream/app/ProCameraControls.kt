@@ -45,7 +45,7 @@ internal fun bindFrameControls(row: LinearLayout, camera: Camera2Controller) {
     }
     if (!camera.supportsFrameTransform) {
         row.addView(TextView(context).apply {
-            text = "Rotation and mirror unavailable in direct camera mode"
+            text = "Rotation and mirror unavailable for this capture mode"
             setTextColor(context.getColor(R.color.os_text_secondary))
         })
         return

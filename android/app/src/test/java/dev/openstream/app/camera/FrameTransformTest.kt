@@ -7,6 +7,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FrameTransformTest {
+    @Test fun screenCaptureMasksCameraSupportEvenWhenGlWasAvailable() {
+        assertTrue(frameTransformsSupported(cameraTransformsAvailable = true, screenCaptureActive = false))
+        assertFalse(frameTransformsSupported(cameraTransformsAvailable = true, screenCaptureActive = true))
+        assertFalse(frameTransformsSupported(cameraTransformsAvailable = false, screenCaptureActive = true))
+        assertFalse(frameTransformsSupported(cameraTransformsAvailable = false, screenCaptureActive = false))
+    }
+
     @Test fun lockSurvivesDeviceAndLensChangesAndAutoResumes() {
         val initial = FrameSettings()
         assertEquals(90, initial.resolve(90, 0, false).rotation)
