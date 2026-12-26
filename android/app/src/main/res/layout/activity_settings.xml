@@ -245,6 +245,48 @@
                         android:thumb="@drawable/bg_switch_thumb"
                         android:contentDescription="Adaptive bitrate" />
                 </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:paddingTop="10dp"
+                    android:paddingBottom="10dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical"
+                        android:layout_marginEnd="12dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Thermal protection"
+                            android:textColor="@color/os_text_primary"
+                            android:textSize="14sp"
+                            android:fontFamily="@font/geist_sans" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="Dim the screen when warm and limit video bitrate when hot"
+                            android:textColor="@color/os_text_tertiary"
+                            android:textSize="11.5sp"
+                            android:fontFamily="@font/geist_sans" />
+                    </LinearLayout>
+
+                    <Switch
+                        android:id="@+id/settingsSafety"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:track="@drawable/bg_switch_track"
+                        android:thumb="@drawable/bg_switch_thumb"
+                        android:contentDescription="Thermal protection" />
+                </LinearLayout>
             </LinearLayout>
 
             <!-- Viewfinder & Screen -->

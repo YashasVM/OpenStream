@@ -14,6 +14,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -65,6 +66,9 @@ import dev.openstream.app.encoder.advertisedMimeType
 import dev.openstream.app.irl.IrlStreamService
 import dev.openstream.app.screen.ScreenCaptureController
 import dev.openstream.app.stream.AdaptiveBitrateController
+import dev.openstream.app.stream.SafetyStatus
+import dev.openstream.app.stream.ThermalSafety
+import dev.openstream.app.stream.ThermalTier
 import dev.openstream.app.stream.ConnectionTarget
 import dev.openstream.app.stream.StreamConfig
 import dev.openstream.app.stream.SrtStreamClient
@@ -431,9 +435,7 @@ class MainActivity : Activity() {
                 val codecMime = ui?.encoder?.resolvedCodecMime() ?: cfg.codecPreference.advertisedMimeType()
                 ReceiverCapabilities.session(cfg, codecMime)
             },
-            batteryTemperatureProvider = {
-                activeUiInstance?.readBatteryTemperatureC()
-            },
+            safetyProvider = { activeUiInstance?.safetyStatus },
             onReserve = { sourceInstanceId, slotLabel, bitrateMbps ->
                 val ui = activeUiInstance
                 if (ui != null) {
@@ -564,6 +566,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        mainHandler.removeCallbacks(safetyTicker)
+        mainHandler.post(safetyTicker)
         // Reload listening port and video quality from settings if changed
         val settingsPrefs = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
         val savedPort = settingsPrefs.getInt(SettingsActivity.KEY_LISTENING_PORT, currentPort)
@@ -1804,11 +1808,79 @@ class MainActivity : Activity() {
         return base.copy(latencyMs = effectiveLatency)
     }
 
-    private fun readBatteryTemperatureC(): Double? {
-        val battery = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            ?: return null
-        val tenths = battery.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
-        return if (tenths == Int.MIN_VALUE) null else tenths / 10.0
+    private val thermalSafety = ThermalSafety()
+    @Volatile private var safetyStatus: SafetyStatus? = null
+    private var nextHeadroomMs = 0L
+    private var headroom: Float? = null
+    private val safetyTicker = object : Runnable {
+        override fun run() {
+            if (adaptationWorker.isShutdown || (!activityStarted && !isLiveSessionActive())) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            val power = getSystemService(PowerManager::class.java)
+            val status = runCatching { power?.currentThermalStatus }.getOrNull()
+            // Android rate limits headroom reads. Unsupported devices return NaN.
+            if (Build.VERSION.SDK_INT >= 30 && now >= nextHeadroomMs) {
+                headroom = runCatching { power?.getThermalHeadroom(0) }.getOrNull()?.takeIf { it.isFinite() }
+                nextHeadroomMs = now + 12_000
+            }
+            val battery = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val temp = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?.takeUnless { it == Int.MIN_VALUE }?.div(10.0)
+            val scale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+            val percent = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                ?.takeIf { scale > 0 && it in 0..scale }?.let { (100L * it / scale).toInt() }
+            val charging = when (battery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1)) {
+                BatteryManager.BATTERY_STATUS_CHARGING, BatteryManager.BATTERY_STATUS_FULL -> true
+                BatteryManager.BATTERY_STATUS_DISCHARGING, BatteryManager.BATTERY_STATUS_NOT_CHARGING -> false
+                else -> null
+            }
+            val tier = thermalSafety.sample(status, temp, headroom, now)
+            val enabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(SettingsActivity.KEY_SAFETY, true)
+            val live = enabled && isLiveSessionActive()
+            // The black overlay would obscure MediaProjection's outgoing video.
+            val canDim = live && !screenCaptureActive && !screenConsentPending
+            if (thermalSafety.updateDim(canDim, displayOff) != displayOff) toggleDisplayOff()
+            val dimmed = thermalSafety.autoDimmed
+            val cap = thermalSafety.bitrateCap(activeStreamBitrate, live && !micOnlyMode)
+            val video = encoder
+            adaptationWorker.execute {
+                val rejected = !video.setSafetyCap(cap)
+                val snapshot = SafetyStatus(status, headroom, temp, percent, charging, tier, enabled,
+                    dimmed, video.safetyCap, rejected)
+                mainHandler.post {
+                    if (video === encoder && !isDestroyed) {
+                        safetyStatus = snapshot
+                        renderSafety(snapshot)
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, 2_000)
+        }
+    }
+
+    private fun renderSafety(state: SafetyStatus) {
+        val badge = findViewById<TextView>(R.id.safetyBadge)
+        val hidden = (displayOff && !state.autoDimmed) ||
+            (!controlsVisible && state.tier == ThermalTier.NOMINAL)
+        badge.visibility = if (hidden) View.GONE else View.VISIBLE
+        badge.setTextColor(when (state.tier) {
+            ThermalTier.NOMINAL -> getColor(R.color.os_success)
+            ThermalTier.WARM -> getColor(R.color.os_warning)
+            ThermalTier.HOT -> getColor(R.color.os_live_red)
+            ThermalTier.CRITICAL -> 0xffff5252.toInt()
+        })
+        badge.text = buildList {
+            add(state.tier.name)
+            state.batteryTemperatureC?.let { add("$it°C") }
+            state.batteryPercent?.let { add("$it%") }
+            state.charging?.let { add(if (it) "Charging" else "On battery") }
+            if (!state.enabled) add("Automation off")
+            if (state.autoDimmed) add("Dimmed · tap to wake")
+            if (state.capRejected) add("Bitrate change failed")
+            else state.bitrateCapBps?.let { add("Limit ${it / 1000} kbps") }
+            state.warning?.let { add(it) }
+        }.joinToString(" · ")
     }
 
     private fun createPhoneAdvertiser(): PhoneDiscoveryAdvertiser = PhoneDiscoveryAdvertiser(
@@ -3831,6 +3903,7 @@ class MainActivity : Activity() {
 
     private fun toggleDisplayOff() {
         displayOff = !displayOff
+        findViewById<TextView>(R.id.safetyBadge).visibility = View.GONE
         if (displayOff) {
             // Save current brightness and dim to minimum
             originalBrightness = window.attributes.screenBrightness

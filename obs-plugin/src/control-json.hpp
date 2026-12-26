@@ -1,5 +1,7 @@
 #pragma once
 
+#include "camera-safety.hpp"
+
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -38,4 +40,24 @@ inline std::optional<bool> json_bool_value(const std::string &json, const std::s
   const auto value = control_json_value(json, key);
   if (!value.isBool()) return std::nullopt;
   return value.toBool();
+}
+
+inline CameraSafety parse_camera_safety(const std::string &json) {
+  CameraSafety state;
+  const auto tier = json_string_value(json, "thermalTier").value_or("");
+  if (tier == "nominal" || tier == "warm" || tier == "hot" || tier == "critical")
+    state.tier = tier;
+  const auto temp = control_json_value(json, "batteryTemperatureC");
+  if (temp.isDouble()) state.temperature = temp.toDouble();
+  const auto percent = json_int_value(json, "batteryPercent");
+  if (percent && *percent >= 0 && *percent <= 100) state.percent = percent;
+  state.charging = json_bool_value(json, "charging");
+  const auto cap = json_int_value(json, "bitrateCapBps");
+  if (cap && *cap > 0) state.cap_bps = cap;
+  state.dimmed = json_bool_value(json, "autoDimmed").value_or(false);
+  state.rejected = json_bool_value(json, "capRejected").value_or(false);
+  state.enabled = json_bool_value(json, "safetyEnabled").value_or(true);
+  const auto warning = json_string_value(json, "safetyWarning").value_or("");
+  if (warning.size() <= 100) state.warning = warning;
+  return state;
 }

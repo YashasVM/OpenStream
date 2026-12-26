@@ -254,6 +254,11 @@ class OpenStreamDock final : public QWidget {
     makeSecondary(status_detail_);
     text->addWidget(status_title_);
     text->addWidget(status_detail_);
+    safety_ = new QLabel(parent);
+    safety_->setTextFormat(Qt::PlainText);
+    safety_->setWordWrap(true);
+    safety_->hide();
+    text->addWidget(safety_);
     header->addWidget(status_dot_, 0, Qt::AlignVCenter);
     header->addLayout(text, 1);
     layout->addLayout(header);
@@ -1391,6 +1396,27 @@ class OpenStreamDock final : public QWidget {
     }
   }
 
+  void showSafety(const CameraSafety &state) {
+    QStringList parts;
+    if (!state.tier.empty()) parts << QString::fromStdString(state.tier).toUpper();
+    if (state.temperature) parts << QString::number(*state.temperature, 'f', 1) + QChar(0x00b0) + "C";
+    if (state.percent) parts << QString::number(*state.percent) + "%";
+    if (state.charging) parts << (*state.charging ? "Charging" : "On battery");
+    if (!state.enabled) parts << "Automation off";
+    if (state.dimmed) parts << "Dimmed";
+    if (state.cap_bps) parts << QString("Limit %1 kbps").arg(*state.cap_bps / 1000);
+    if (state.rejected) parts << "Bitrate change failed";
+    if (!state.warning.empty()) parts << QString::fromStdString(state.warning);
+    else if (state.tier == "hot" || state.tier == "critical") parts << "Cool the phone now";
+    const QString color = state.tier == "critical" || state.rejected ? "#ff6262" :
+                          state.tier == "hot" ? "#ff9147" :
+                          state.tier == "warm" ? "#eeb843" :
+                          state.tier == "nominal" ? "#46c97d" : "#aab3bd";
+    safety_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(color));
+    safety_->setText(parts.join(QStringLiteral(" \u00b7 ")));
+    safety_->setVisible(!parts.isEmpty());
+  }
+
   void updateSelectedSource(bool replace_name) {
     obs_source_t *source = currentSource();
     const QString source_uuid = source ? QString::fromUtf8(obs_source_get_uuid(source)) : QString();
@@ -1403,6 +1429,7 @@ class OpenStreamDock final : public QWidget {
     }
     source_picker_->setVisible(sources_.size() > 1);
     settings_->setVisible(source != nullptr);
+    if (!source) safety_->hide();
 
     if (!source) {
       disconnect_->hide();
@@ -1421,6 +1448,7 @@ class OpenStreamDock final : public QWidget {
       name_->setText(QString::fromUtf8(obs_source_get_name(source)));
     }
     const auto status = openstream_camera_connection_status(source);
+    if (!status.receiving || status.manual) safety_->hide();
     const QString transport = QString::fromStdString(status.transport);
     syncTransportButtons(transport);
     transport_panel_->setVisible(!status.manual);
@@ -1440,10 +1468,7 @@ class OpenStreamDock final : public QWidget {
       } else if (status.manual) {
         detail << QStringLiteral("Manual SRT");
       }
-      const double temperature = openstream_camera_temperature(source);
-      if (std::isfinite(temperature)) {
-        detail << QString::number(temperature, 'f', 0) + QChar(0x00b0) + "C";
-      }
+      if (!status.manual) showSafety(openstream_camera_safety(source));
       status_detail_->setText(detail.join(QStringLiteral(" \u00b7 ")));
       disconnect_->show();
       showPage(status.manual ? nullptr : camera_page_);
@@ -1873,6 +1898,7 @@ class OpenStreamDock final : public QWidget {
   QLabel *status_dot_ = nullptr;
   QLabel *status_title_ = nullptr;
   QLabel *status_detail_ = nullptr;
+  QLabel *safety_ = nullptr;
   QPushButton *disconnect_ = nullptr;
   QWidget *source_picker_ = nullptr;
   QVBoxLayout *source_options_ = nullptr;
