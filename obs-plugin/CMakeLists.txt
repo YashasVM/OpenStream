@@ -25,6 +25,10 @@ add_library(openstream-obs MODULE
 )
 
 if (BUILD_TESTING)
+    add_executable(openstream-iso-timeline-tests tests/test_iso_timeline.cpp)
+    target_include_directories(openstream-iso-timeline-tests PRIVATE src)
+    add_test(NAME openstream-iso-timeline-tests COMMAND openstream-iso-timeline-tests)
+
     add_executable(openstream-obs-contract-tests
         tests/test_contracts.cpp
         src/async-control-client.cpp
