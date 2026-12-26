@@ -326,6 +326,53 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
+                            android:text="OBS tally lights"
+                            android:textColor="@color/os_text_primary"
+                            android:textSize="14sp"
+                            android:fontFamily="@font/geist_sans" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="Red for Program, green for Preview. Stays visible when dimmed."
+                            android:textColor="@color/os_text_tertiary"
+                            android:textSize="11.5sp"
+                            android:fontFamily="@font/geist_sans" />
+                    </LinearLayout>
+
+                    <Switch
+                        android:id="@+id/settingsTally"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:track="@drawable/bg_switch_track"
+                        android:thumb="@drawable/bg_switch_thumb"
+                        android:contentDescription="OBS tally lights" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="@color/os_glass_border" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:paddingTop="10dp"
+                    android:paddingBottom="10dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical"
+                        android:layout_marginEnd="12dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
                             android:text="Auto-hide HUD while live"
                             android:textColor="@color/os_text_primary"
                             android:textSize="14sp"

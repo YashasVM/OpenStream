@@ -45,6 +45,7 @@ class SettingsActivity : Activity() {
     private lateinit var adaptiveSwitch: Switch
     private lateinit var microphoneSwitch: Switch
     private lateinit var framingGridSwitch: Switch
+    private lateinit var tallySwitch: Switch
     private lateinit var autoHideHudSwitch: Switch
     private lateinit var stayOnDefaultSwitch: Switch
     private lateinit var btnSave: TextView
@@ -94,6 +95,7 @@ class SettingsActivity : Activity() {
         adaptiveSwitch = findViewById(R.id.settingsAdaptive)
         microphoneSwitch = findViewById(R.id.settingsMicrophone)
         framingGridSwitch = findViewById(R.id.settingsFramingGrid)
+        tallySwitch = findViewById(R.id.settingsTally)
         autoHideHudSwitch = findViewById(R.id.settingsAutoHideHud)
         stayOnDefaultSwitch = findViewById(R.id.settingsStayOnDefault)
         btnSave = findViewById(R.id.btnSaveSettings)
@@ -401,6 +403,7 @@ class SettingsActivity : Activity() {
         adaptiveSwitch.isChecked = prefs.getBoolean(KEY_ADAPTIVE_BITRATE, true)
         microphoneSwitch.isChecked = prefs.getBoolean(KEY_MICROPHONE_ENABLED, true)
         framingGridSwitch.isChecked = prefs.getBoolean(KEY_FRAMING_GRID, false)
+        tallySwitch.isChecked = prefs.getBoolean(KEY_TALLY, true)
         autoHideHudSwitch.isChecked = prefs.getBoolean(KEY_AUTO_HIDE_HUD, true)
         stayOnDefaultSwitch.isChecked = prefs.getBoolean(KEY_STAY_ON_DEFAULT, false)
     }
@@ -452,6 +455,7 @@ class SettingsActivity : Activity() {
             .putBoolean(KEY_MICROPHONE_ENABLED, microphoneSwitch.isChecked || entry.isMicOnly)
             .putBoolean(KEY_MIC_ONLY_MODE, entry.isMicOnly)
             .putBoolean(KEY_FRAMING_GRID, framingGridSwitch.isChecked)
+            .putBoolean(KEY_TALLY, tallySwitch.isChecked)
             .putBoolean(KEY_AUTO_HIDE_HUD, autoHideHudSwitch.isChecked)
             .putBoolean(KEY_STAY_ON_DEFAULT, stayOnDefaultSwitch.isChecked)
         if (quality != null) {
@@ -518,6 +522,7 @@ class SettingsActivity : Activity() {
         const val KEY_LATENCY_CUSTOM = "latency_custom"
         const val KEY_MIC_ONLY_MODE = "mic_only_mode"
         const val KEY_FRAMING_GRID = "framing_grid"
+        const val KEY_TALLY = "tally"
         const val KEY_AUTO_HIDE_HUD = "auto_hide_hud"
         const val KEY_STAY_ON_DEFAULT = "stay_on_default"
         const val KEY_REPLAY_TOUR_PENDING = "replay_tour_pending"

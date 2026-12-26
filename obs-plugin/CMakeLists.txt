@@ -25,6 +25,9 @@ add_library(openstream-obs MODULE
 )
 
 if (BUILD_TESTING)
+    add_executable(openstream-tally-tests tests/test_tally.cpp)
+    add_test(NAME openstream-tally-tests COMMAND openstream-tally-tests)
+
     add_executable(openstream-obs-contract-tests
         tests/test_contracts.cpp
         src/async-control-client.cpp

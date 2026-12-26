@@ -742,7 +742,7 @@
         android:importantForAccessibility="no"
         android:visibility="gone" />
 
-    <!-- 5. OLED SCREEN-OFF OVERLAY (last child) -->
+    <!-- 5. OLED SCREEN-OFF OVERLAY -->
     <View
         android:id="@+id/screenOffOverlay"
         android:layout_width="match_parent"
@@ -752,4 +752,12 @@
         android:visibility="gone"
         android:clickable="true"
         android:focusable="true" />
+
+    <!-- Draw above the dim overlay without intercepting its wake gesture. -->
+    <View
+        android:id="@+id/tallyBorder"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clickable="false"
+        android:visibility="gone" />
 </FrameLayout>

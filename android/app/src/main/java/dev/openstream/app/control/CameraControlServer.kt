@@ -16,6 +16,8 @@ import java.net.Socket
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
+enum class Tally { OFF, PREVIEW, PROGRAM }
+
 internal fun torchCommandAllowed(enabled: Boolean, torchAvailable: Boolean): Boolean =
     !enabled || torchAvailable
 
@@ -52,6 +54,7 @@ data class MicOnlySwitchResult(
  * Lightweight HTTP control server that accepts camera control commands from OBS.
  * Runs on port 9101 by default. Provides endpoints:
  *
+ * - POST /tally      {"state":"program","reservationToken":"..."}
  * - POST /zoom       {"value": 2.5}
  * - POST /torch      {"enabled": true}
  * - POST /lens       {"lens": "Back"}
@@ -78,6 +81,7 @@ class CameraControlServer(
     private val sessionProvider: () -> JSONObject = { JSONObject() },
     private val batteryTemperatureProvider: () -> Double? = { null },
     private val onRelease: (String) -> Boolean,
+    private val onTallyChanged: () -> Unit = {},
     private val onIdentify: (String, String) -> Unit,
     private val micOnlyProvider: () -> Boolean = { false },
     private val onSetMicOnly: (Boolean) -> MicOnlySwitchResult = {
@@ -85,6 +89,15 @@ class CameraControlServer(
     },
     private val onError: ((String) -> Unit)? = null,
 ) {
+    @Volatile var tally = Tally.OFF
+        private set
+
+    internal fun resetTally() {
+        if (tally == Tally.OFF) return
+        tally = Tally.OFF
+        onTallyChanged()
+    }
+
     private val running = AtomicBoolean(false)
     private val pendingRestart = AtomicBoolean(false)
     private val lifecycleLock = Any()
@@ -262,7 +275,7 @@ class CameraControlServer(
             }
 
             val requiresJson = method == "POST" && when (path) {
-                "/zoom", "/torch", "/lens", "/reserve", "/release", "/identify", "/camera", "/mic-only", "/keyframe", "/clock-sync", "/sync-pulse" -> true
+                "/tally", "/zoom", "/torch", "/lens", "/reserve", "/release", "/identify", "/camera", "/mic-only", "/keyframe", "/clock-sync", "/sync-pulse" -> true
                 else -> false
             }
             val mediaType = contentType?.substringBefore(';')?.trim()
@@ -298,6 +311,7 @@ class CameraControlServer(
             // unauthorized/busy/stale flags for compatibility.
             val (statusCode, response) = when {
                 method == "GET" && path == "/status" -> 200 to handleStatus()
+                method == "POST" && path == "/tally" -> handleTally(body, controllerAddress)
                 method == "POST" && path == "/camera" -> handleCamera(body, controllerAddress)
                 method == "POST" && path == "/zoom" -> handleZoom(body, controllerAddress)
                 method == "POST" && path == "/torch" -> handleTorch(body, controllerAddress)
@@ -522,6 +536,21 @@ class CameraControlServer(
     private fun malformedResponse(name: String): Pair<Int, String> =
         400 to """{"ok":false,"error":"malformed $name request"}"""
 
+    internal fun handleTally(body: String, controllerAddress: String): Pair<Int, String> {
+        if (!isAuthorizedController(controllerAddress)) return 401 to unauthorizedControlResponse()
+        val json = parseJson(body) ?: return malformedResponse("tally")
+        val token = activeReservationToken ?: return 401 to unauthorizedControlResponse()
+        if (json.opt("reservationToken") != token) return 401 to unauthorizedControlResponse()
+        tally = when (json.opt("state")) {
+            "off" -> Tally.OFF
+            "preview" -> Tally.PREVIEW
+            "program" -> Tally.PROGRAM
+            else -> return malformedResponse("tally")
+        }
+        onTallyChanged()
+        return 200 to """{"ok":true}"""
+    }
+
     private fun handleZoom(body: String, controllerAddress: String): Pair<Int, String> {
         if (!isAuthorizedController(controllerAddress)) return unauthorizedControlResponse().let { 401 to it }
         // Malformed JSON must return 400 with an error envelope, never hang
@@ -707,6 +736,7 @@ class CameraControlServer(
         }
         val released = onRelease(sourceInstanceId)
         if (released && reservationProvider() != sourceInstanceId) {
+            resetTally()
             activeReservationToken = null
             activeControllerAddress = null
             activeReservationSlotLabel = null
