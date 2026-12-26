@@ -46,12 +46,17 @@ endif()
 find_package(Qt6 6.2 COMPONENTS Core REQUIRED)
 
 if (BUILD_TESTING)
+    add_executable(openstream-automation-tests tests/test_automation.cpp)
+    target_include_directories(openstream-automation-tests PRIVATE src)
+    target_link_libraries(openstream-automation-tests PRIVATE Qt6::Core)
+    add_test(NAME openstream-automation-tests COMMAND openstream-automation-tests)
+
     add_executable(openstream-control-json-tests tests/test_control_json.cpp)
     target_include_directories(openstream-control-json-tests PRIVATE src)
     target_link_libraries(openstream-control-json-tests PRIVATE Qt6::Core)
     add_test(NAME openstream-control-json-tests COMMAND openstream-control-json-tests)
     if (WIN32)
-        set_tests_properties(openstream-control-json-tests PROPERTIES
+        set_tests_properties(openstream-control-json-tests openstream-automation-tests PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     endif()
 endif()
@@ -238,7 +243,7 @@ if (WIN32 OR (UNIX AND NOT APPLE))
             REQUIRED
         )
     endif()
-    target_sources(openstream-obs PRIVATE src/openstream-dock.cpp)
+    target_sources(openstream-obs PRIVATE src/openstream-dock.cpp src/obs-automation.cpp)
     target_link_libraries(openstream-obs PRIVATE Qt6::Widgets ${OBS_FRONTEND_LIBRARY})
 endif()
 
