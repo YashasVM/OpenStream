@@ -44,6 +44,12 @@ inline std::optional<bool> json_bool_value(const std::string &json, const std::s
   return value.toBool();
 }
 
+inline bool frame_controls_supported(const QJsonObject &state) {
+  const auto mode = state.value("orientationLock").toString();
+  return state.value("frameTransformSupported").toBool() && state.value("mirror").isBool() &&
+         (mode == "auto" || mode == "0" || mode == "90" || mode == "180" || mode == "270");
+}
+
 inline CameraSafety parse_camera_safety(const std::string &json) {
   CameraSafety state;
   const auto tier = json_string_value(json, "thermalTier").value_or("");

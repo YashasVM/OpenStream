@@ -595,6 +595,23 @@ class OpenStreamDock final : public QWidget {
     form->setRowWrapPolicy(QFormLayout::WrapLongRows);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
+    orientation_lock_ = new QComboBox(controls_group);
+    orientation_lock_->setAccessibleName("Camera orientation lock");
+    orientation_lock_->addItem("Auto", "auto");
+    for (int angle : {0, 90, 180, 270}) {
+      orientation_lock_->addItem(QString::number(angle) + QChar(0x00b0), QString::number(angle));
+    }
+    mirror_ = new QCheckBox("Mirror horizontally", controls_group);
+    form->addRow("Orientation", orientation_lock_);
+    form->addRow(mirror_);
+    connect(orientation_lock_, &QComboBox::activated, this, [this](int index) {
+      sendPro({{"command", "orientationLock"},
+               {"orientationLock", orientation_lock_->itemData(index).toString()}});
+    });
+    connect(mirror_, &QCheckBox::clicked, this, [this](bool checked) {
+      sendPro({{"command", "mirror"}, {"mirror", checked}});
+    });
+
     exposure_ = new QSpinBox(controls_group);
     exposure_->setAccessibleName("Exposure compensation steps");
     ae_lock_ = new QCheckBox("Lock", controls_group);
@@ -1823,6 +1840,13 @@ class OpenStreamDock final : public QWidget {
   void refreshProState(obs_source_t *source) {
     const auto state = QJsonDocument::fromJson(openstream_camera_pro_state(source)).object();
     pro_body_->setEnabled(!state.isEmpty());
+    const bool can_transform = frame_controls_supported(state);
+    orientation_lock_->setEnabled(can_transform);
+    mirror_->setEnabled(can_transform);
+    // activated/clicked only fire for user input, so polling never echoes a command.
+    orientation_lock_->setCurrentIndex(
+        can_transform ? orientation_lock_->findData(state.value("orientationLock").toString()) : -1);
+    mirror_->setChecked(can_transform && state.value("mirror").toBool());
     {
       QSignalBlocker block(exposure_);
       exposure_->setRange(state.value("exposureMin").toInt(), state.value("exposureMax").toInt());
@@ -2101,6 +2125,8 @@ class OpenStreamDock final : public QWidget {
   QSpinBox *exposure_ = nullptr;
   QCheckBox *ae_lock_ = nullptr;
   QCheckBox *awb_lock_ = nullptr;
+  QComboBox *orientation_lock_ = nullptr;
+  QCheckBox *mirror_ = nullptr;
   QCheckBox *focus_lock_ = nullptr;
   QComboBox *stabilization_ = nullptr;
   QStringList stabilization_modes_;
