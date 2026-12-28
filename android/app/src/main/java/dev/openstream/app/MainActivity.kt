@@ -5,6 +5,7 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
@@ -97,6 +98,7 @@ import dev.openstream.app.stream.SrtStreamClient
 import dev.openstream.app.stream.VideoQuality
 import dev.openstream.app.stream.ReceiverCapabilities
 import dev.openstream.app.network.MultiPathNetworkMonitor
+import dev.openstream.app.network.LocalNetworks
 import dev.openstream.app.network.UsbStreamRoute
 import dev.openstream.app.network.HighQualityCapabilities
 import org.json.JSONObject
@@ -235,6 +237,7 @@ class MainActivity : Activity() {
     private lateinit var streamClient: SrtStreamClient
     private lateinit var phoneAdvertiser: PhoneDiscoveryAdvertiser
     private lateinit var obsDiscoveryClient: ObsDiscoveryClient
+    private val obsDiscoveryClientReady get() = ::obsDiscoveryClient.isInitialized
     private lateinit var controlServer: CameraControlServer
 
     private var streamConfig = StreamConfig.Default1080p30
@@ -706,7 +709,7 @@ class MainActivity : Activity() {
             SpotlightTourOverlay.Step(
                 targetView = { deck.dial },
                 title = "The dial",
-                description = "Your computer shows up here once OBS is open on the same Wi-Fi or a USB cable. While you stream, turn it to zoom, focus or set the light. Pull it away to clear the picture.",
+                description = "Your computer shows up here once OBS is open on the same Wi-Fi, a hotspot or a USB cable. While you stream, turn it to zoom, focus or set the light. Pull it away to clear the picture.",
                 nextLabel = "Next",
                 paddingDp = 6f,
                 cornerRadiusDp = 14f,
@@ -1320,7 +1323,7 @@ class MainActivity : Activity() {
                 "1. Install the OpenStream plugin on your computer and open OBS.\n\n" +
                     "2. Under Sources, add OpenStream Camera.\n\n" +
                     "3. Open Docks, then OpenStream Camera Control, and pick this phone.\n\n" +
-                    "The phone and the computer need the same Wi-Fi, or a USB cable with USB tethering on.",
+                    "The phone and the computer need the same Wi-Fi or hotspot, or a USB cable with USB tethering on. Either one can share the hotspot. Internet isn’t needed.",
             )
             .setPositiveButton(android.R.string.ok, null)
             .setNeutralButton("Use USB") { _, _ -> showUsbHelp(this) }
@@ -1431,7 +1434,7 @@ class MainActivity : Activity() {
     }
 
     private fun computerNote(device: DiscoveredObsDevice): String {
-        val route = if (device.isUsb) "over USB" else "over Wi-Fi"
+        val route = if (device.isUsb) "over USB" else if (device.isHotspot) "over hotspot" else "over Wi-Fi"
         val slot = device.slotLabel.takeIf { it.isNotBlank() && it != device.displayLabel }
         return when {
             device.busy && advertisedReservationId != device.sourceInstanceId -> "${slotAvailabilityLabel(device, false)}, used by another phone"
@@ -1997,7 +2000,10 @@ class MainActivity : Activity() {
         }.joinToString(" · ")
     }
 
-    private fun createPhoneAdvertiser(): PhoneDiscoveryAdvertiser = PhoneDiscoveryAdvertiser(
+    // The advertiser can outlive this activity, so it must not hold a reference to it.
+    private fun createPhoneAdvertiser(
+        prefs: SharedPreferences = applicationContext.getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE),
+    ): PhoneDiscoveryAdvertiser = PhoneDiscoveryAdvertiser(
         context = applicationContext,
         config = streamConfig,
         port = currentPort,
@@ -2013,6 +2019,11 @@ class MainActivity : Activity() {
         selectedObsHostProvider = {
             activeUiInstance?.selectedObsHost
                 ?: MicOnlyService.peekRetainedSession()?.selectedObsHost
+        },
+        knownObsHostsProvider = {
+            val typed = prefs.getString(SettingsActivity.KEY_COMPUTER_ADDRESS, null)
+            val heard = activeUiInstance?.takeIf { it.obsDiscoveryClientReady }?.obsDiscoveryClient?.knownHosts()
+            listOfNotNull(typed) + heard.orEmpty()
         },
         controlReadyProvider = {
             activeUiInstance?.controlServer?.isListening
@@ -2755,6 +2766,7 @@ class MainActivity : Activity() {
         val thread = Thread({
             var connected = false
             try {
+                streamClient.networkHandle = LocalNetworks(this).handleForHost(target.host)
                 val resolvedMime = synchronized(callerLifecycleLock) {
                     encoder.resolvedCodecMime().also { activeSessionMime = it }
                 }
@@ -2840,11 +2852,15 @@ class MainActivity : Activity() {
             streamClient.requiredLocalAddress = null
             streamClient.requiredInterfaceName = null
             streamClient.requiredPeerAddress = null
+            // On a hotspot without internet, the video has to be sent over the network OBS is on.
+            val networkHandle = LocalNetworks(this).handleForLocal(localAddress)
+            val networkChanged = streamClient.networkHandle != networkHandle
+            streamClient.networkHandle = networkHandle
             val peerLacksHevc = streamConfig.codecPreference == dev.openstream.app.encoder.CodecPreference.HevcSdr &&
                 !ReceiverCapabilities.supportsCodec(capabilities, "video/hevc")
+            var restartPendingListener = networkChanged && phoneServerRunning && !phoneConnected
             if (forceAvcForPeer != peerLacksHevc) {
                 forceAvcForPeer = peerLacksHevc
-                var restartPendingListener = false
                 synchronized(callerLifecycleLock) {
                     codecNegotiationGeneration.incrementAndGet()
                     if (activeTargetName == null) {
@@ -2853,11 +2869,11 @@ class MainActivity : Activity() {
                         restartPendingListener = phoneServerRunning && !phoneConnected
                     }
                 }
-                // Restart a pending SRT listener so its native MPEG-TS PMT is
-                // reconstructed for the newly negotiated AVC MIME.
-                if (restartPendingListener) {
-                    streamClient.disconnect()
-                }
+            }
+            // Restart a pending SRT listener so it uses the network OBS is on and
+            // its native MPEG-TS PMT matches the negotiated codec.
+            if (restartPendingListener) {
+                streamClient.disconnect()
             }
             return true
         }

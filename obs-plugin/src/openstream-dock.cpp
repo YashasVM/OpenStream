@@ -188,9 +188,9 @@ struct TransportChoice {
 };
 
 constexpr TransportChoice kTransports[] = {
-    {"auto", "Auto", "Use USB when the phone is plugged in, otherwise Wi-Fi"},
+    {"auto", "Auto", "Use USB when the phone is plugged in, otherwise Wi-Fi or a hotspot"},
     {"usb", "USB", "Only connect over a USB data cable (turn on USB tethering on the phone)"},
-    {"wifi", "Wi-Fi", "Only connect over Wi-Fi"},
+    {"wifi", "Wi-Fi", "Only connect over Wi-Fi or a hotspot"},
 };
 
 class OpenStreamDock final : public QWidget {
@@ -1844,8 +1844,9 @@ class OpenStreamDock final : public QWidget {
                                                     : QStringLiteral("Live"));
       if (!status.phone.empty()) detail << QString::fromStdString(status.phone);
       if (!status.phone_transport.empty()) {
-        detail << (status.phone_transport == "usb" ? QStringLiteral("USB")
-                                                   : QStringLiteral("Wi-Fi"));
+        detail << (status.phone_transport == "usb"       ? QStringLiteral("USB")
+                   : status.phone_transport == "hotspot" ? QStringLiteral("Hotspot")
+                                                         : QStringLiteral("Wi-Fi"));
       } else if (status.manual) {
         detail << QStringLiteral("Manual SRT");
       }
@@ -1930,11 +1931,12 @@ class OpenStreamDock final : public QWidget {
                  ? "<b>Looking for USB phones...</b><br>Plug the phone in with a data cable, "
                    "turn on <b>USB tethering</b> in Android Settings, then open OpenStream."
                  : "<b>Looking for phones...</b><br>Open the OpenStream app on your phone. "
-                   "It appears here within a few seconds.";
+                   "It appears here within a few seconds.<br><br>No shared Wi-Fi? Join the "
+                   "phone's hotspot, or let the phone join this computer's.";
     } else if (!matching_phone && transport == QStringLiteral("usb")) {
       hint = "No phone is on USB yet. Turn on <b>USB tethering</b>, or switch to Auto.";
     } else if (!matching_phone && transport == QStringLiteral("wifi")) {
-      hint = "No phone is reachable over Wi-Fi. Join the same network, or switch to Auto.";
+      hint = "No phone is reachable over Wi-Fi. Join the same Wi-Fi or hotspot, or switch to Auto.";
     }
     phones_hint_->setText(hint);
     phones_hint_->setVisible(!hint.isEmpty());
@@ -1961,7 +1963,9 @@ class OpenStreamDock final : public QWidget {
     title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     title->setMinimumWidth(40);
     makeBold(title);
-    QString route = usb ? QStringLiteral("USB") : QStringLiteral("Wi-Fi");
+    QString route = usb ? QStringLiteral("USB")
+                    : phone.value("hotspot").toBool() ? QStringLiteral("Hotspot")
+                                                      : QStringLiteral("Wi-Fi");
     if (usb && phone.value("wifi").toBool()) route += QStringLiteral(" + Wi-Fi");
     if (busy) route += QStringLiteral(" \u00b7 In use by another source");
     auto *subtitle = new QLabel(route, row);

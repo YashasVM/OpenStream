@@ -28,6 +28,7 @@
 #include "control-json.hpp"
 #include <QJsonArray>
 #include <QPromise>
+#include "network-routes.hpp"
 #include "socket-send.hpp"
 #include <util/platform.h>
 
@@ -46,6 +47,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -442,6 +444,40 @@ std::vector<std::string> discovery_broadcast_addresses() {
   return addresses;
 }
 
+// A phone or laptop that shares its hotspot is the gateway of that network.
+std::vector<std::string> default_gateways() {
+#ifdef _WIN32
+  constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                          GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+  ULONG size = 15 * 1024;
+  std::vector<uint8_t> buffer;
+  ULONG result = ERROR_BUFFER_OVERFLOW;
+  for (int attempt = 0; attempt < 3 && result == ERROR_BUFFER_OVERFLOW; ++attempt) {
+    buffer.assign(size, 0);
+    result = GetAdaptersAddresses(AF_INET, flags, nullptr,
+                                  reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buffer.data()), &size);
+  }
+  std::vector<std::string> gateways;
+  if (result != NO_ERROR) return gateways;
+  for (auto *adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buffer.data()); adapter;
+       adapter = adapter->Next) {
+    if (adapter->OperStatus != IfOperStatusUp) continue;
+    for (auto *gateway = adapter->FirstGatewayAddress; gateway; gateway = gateway->Next) {
+      const auto *address = reinterpret_cast<const sockaddr_in *>(gateway->Address.lpSockaddr);
+      char host[INET_ADDRSTRLEN] = {};
+      if (address && address->sin_family == AF_INET &&
+          inet_ntop(AF_INET, &address->sin_addr, host, sizeof(host))) {
+        gateways.emplace_back(host);
+      }
+    }
+  }
+  return gateways;
+#else
+  std::ifstream routes("/proc/net/route");
+  return openstream::parse_route_gateways(routes);
+#endif
+}
+
 std::string first_pairing_host() {
   for (const std::string &address : local_ipv4_addresses()) {
     if (address != "0.0.0.0") {
@@ -456,6 +492,7 @@ struct PhoneDevice {
   std::string instance_id;
   std::string host;
   std::string transport = "wifi";
+  bool hotspot = false;  // Label only. Hotspots use the Wi-Fi transport.
   std::string fallback_host;
   std::chrono::steady_clock::time_point fallback_last_seen{};
   int port = 9100;
@@ -786,6 +823,14 @@ class PhoneDiscoveryReceiver {
     return route(found->second);
   }
 
+  static std::vector<std::string> known_hosts() {
+    Core &core = shared_core();
+    std::lock_guard<std::mutex> lock(core.mutex);
+    std::vector<std::string> hosts;
+    for (const auto &entry : core.devices_) hosts.push_back(entry.second.host);
+    return hosts;
+  }
+
  private:
   static constexpr auto kDeviceTtl = std::chrono::seconds(5);
   // Bounded registry per AGENTS.md 3/16: capacity + overflow policy declared.
@@ -916,6 +961,7 @@ class PhoneDiscoveryReceiver {
       device.host = packet_host;
       const std::string advertised_transport = json_string_value(json, "transport").value_or("wifi");
       device.transport = advertised_transport == "usb" ? "usb" : "wifi";
+      device.hotspot = !is_usb_phone(device) && json_string_value(json, "link").value_or("") == "hotspot";
       device.port = json_int_value(json, "listenerPort").value_or(-1);
       device.control_port = json_int_value(json, "controlPort").value_or(-1);
       if (device.port < 1 || device.port > 65535 ||
@@ -1051,7 +1097,26 @@ class DiscoveryAdvertiser {
     source_name_ = std::move(name);
   }
 
+  void set_phone_address(const std::string &address) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    phone_address_ = openstream::normalize_direct_host(address);
+  }
+
  private:
+  // Some hotspots drop broadcast and multicast, so contact the gateway, phones
+  // already heard and the typed address directly. The phone answers the sender.
+  std::vector<std::string> direct_hosts() const {
+    std::vector<std::string> hosts = default_gateways();
+    for (std::string &host : PhoneDiscoveryReceiver::known_hosts()) hosts.push_back(std::move(host));
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!phone_address_.empty()) hosts.push_back(phone_address_);
+    }
+    std::sort(hosts.begin(), hosts.end());
+    hosts.erase(std::unique(hosts.begin(), hosts.end()), hosts.end());
+    return hosts;
+  }
+
   std::string beacon_payload() const {
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string host = first_pairing_host();
@@ -1081,6 +1146,14 @@ class DiscoveryAdvertiser {
       return;
     }
 
+#ifdef _WIN32
+    // A closed port on one device must not make later sends on this socket fail.
+    BOOL report_reset = FALSE;
+    DWORD ignored = 0;
+    constexpr DWORD udp_connection_reset = _WSAIOW(IOC_VENDOR, 12);
+    WSAIoctl(socket, udp_connection_reset, &report_reset, sizeof(report_reset), nullptr, 0,
+             &ignored, nullptr, nullptr);
+#endif
     int broadcast = 1;
     setsockopt(socket,
                SOL_SOCKET,
@@ -1104,7 +1177,9 @@ class DiscoveryAdvertiser {
       const std::string payload = beacon_payload();
       // Re-enumerate adapters each tick so hot-plugged USB tethering interfaces
       // immediately receive OBS discovery broadcasts and multicast packets.
-      for (const std::string &address : discovery_broadcast_addresses()) {
+      std::vector<std::string> addresses = discovery_broadcast_addresses();
+      for (std::string &host : direct_hosts()) addresses.push_back(std::move(host));
+      for (const std::string &address : addresses) {
         destination.sin_addr.s_addr = inet_addr(address.c_str());
         // Datagram sends never raise SIGPIPE, but keep the same suppression
         // flags so a future stream-socket reuse cannot reintroduce the crash.
@@ -1159,6 +1234,7 @@ class DiscoveryAdvertiser {
   std::string slot_id_;
   std::string slot_label_ = "Phone Camera";
   std::string pairing_url_;
+  std::string phone_address_;
   std::atomic<bool> *busy_ = nullptr;
 };
 
@@ -3827,6 +3903,7 @@ void openstream_start_worker(OpenStreamSource *ctx) {
 
 void openstream_update(void *data, obs_data_t *settings) {
   auto *ctx = static_cast<OpenStreamSource *>(data);
+  ctx->discovery.set_phone_address(obs_data_get_string(settings, "phone_address"));
   bool should_start = false;
   bool audio_only_changed = false;
   bool next_audio_only = false;
@@ -4234,6 +4311,10 @@ obs_properties_t *openstream_properties(void *data) {
       advanced_group, "manual_receive", "Receive manual connection from phone");
   obs_property_set_long_description(manual_receive,
       "Enable only when discovery fails. Apply these settings, then enter this computer's IPv4 address and SRT port in the phone's manual connection settings. Camera controls remain on the phone in this mode.");
+  obs_property_t *phone_address = obs_properties_add_text(
+      advanced_group, "phone_address", "Phone address (if not found)", OBS_TEXT_DEFAULT);
+  obs_property_set_long_description(phone_address,
+      "OpenStream finds phones by itself. If a hotspot blocks that, enter the phone's IPv4 address from Settings, Phone check in the app.");
   obs_properties_add_text(advanced_group, "source_instance_id", "Source instance ID", OBS_TEXT_INFO);
   obs_properties_add_text(advanced_group, "slot_id", "Legacy pairing ID", OBS_TEXT_INFO);
   obs_property_t *listener_port =
@@ -4574,6 +4655,7 @@ const char *openstream_camera_phones_json(obs_source_t *source) {
       entry.insert("name", QString::fromUtf8(phone.name.c_str()));
       entry.insert("usb", is_usb_phone(phone));
       entry.insert("wifi", phone_has_wifi_route(phone, now));
+      entry.insert("hotspot", phone.hotspot);
       entry.insert("busy", phone.busy && phone.reserved_by != instance_id);
       entry.insert("match", phone_matches_transport(phone, transport, now));
       phones.append(entry);
@@ -4644,7 +4726,8 @@ OpenStreamConnectionStatus openstream_camera_connection_status(obs_source_t *sou
     status.transport = owned->connection_transport;
     if (owned->active_phone) {
       status.phone = owned->active_phone->name;
-      status.phone_transport = owned->active_phone->transport;
+      status.phone_transport =
+          owned->active_phone->hotspot ? "hotspot" : owned->active_phone->transport;
     }
     return status;
   });

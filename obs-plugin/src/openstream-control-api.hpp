@@ -37,7 +37,7 @@ bool openstream_select_camera_phone(obs_source_t *source, const char *phone_id);
 bool openstream_set_camera_label(obs_source_t *source, const char *label);
 
 // One consistent snapshot of discovered phones as a JSON array of
-// {"id","name","usb","wifi","busy","match"} objects, where
+// {"id","name","usb","wifi","hotspot","busy","match"} objects, where
 // "match" means the phone is reachable over the source's chosen transport.
 const char *openstream_camera_phones_json(obs_source_t *source);
 // Connection transport: "auto" (USB first, Wi-Fi backup), "usb" or "wifi".

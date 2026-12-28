@@ -46,6 +46,9 @@ class SrtStreamClient : EncodedMediaSink {
 
     @Volatile var requiredInterfaceName: String? = null
     @Volatile var requiredPeerAddress: String? = null
+
+    /** Android network for OBS sockets, or 0 for the default one. See LocalNetworks. */
+    @Volatile var networkHandle: Long = 0L
     /** Feature #4: Optional hot-standby cellular IPv4 for libsrt 1.5.7 SRT_GTYPE_BACKUP bonding. */
     @Volatile var backupLocalAddress: String? = null
         set(value) {
@@ -68,7 +71,8 @@ class SrtStreamClient : EncodedMediaSink {
             url + (if ('?' in url) "&" else "?") + "localaddr=$it" +
                 "&localif=${checkNotNull(requiredInterfaceName).also { name -> require(name.matches(Regex("[a-zA-Z0-9_.-]+"))) }}" +
                 "&peeraddr=${checkNotNull(requiredPeerAddress).also { peer -> require(peer.matches(Regex("[0-9.]+"))) }}"
-        } ?: url
+        } ?: networkHandle.takeIf { it != 0L }?.let { url + (if ('?' in url) "&" else "?") + "nethandle=$it" }
+            ?: url
         val backupIp = backupLocalAddress
         val backupHost = backupRemoteHost
         val mode = bondingMode
