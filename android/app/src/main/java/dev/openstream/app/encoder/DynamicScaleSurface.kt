@@ -388,7 +388,7 @@ class DynamicScaleSurface(
     }
 
     companion object {
-        private const val TAG = "shinScaler"
+        private const val TAG = "OpenStreamScaler"
         private const val EGL_RECORDABLE_ANDROID = 0x3142
         private const val MAX_CONSECUTIVE_SWAP_ERRORS = 5
 

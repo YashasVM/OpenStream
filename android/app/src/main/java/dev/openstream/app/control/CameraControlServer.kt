@@ -166,7 +166,7 @@ class CameraControlServer(
         }
         if (!running.compareAndSet(false, true)) return
         pendingRestart.set(false)
-        worker = Thread(::run, "shinControlServer").apply {
+        worker = Thread(::run, "OpenStreamControlServer").apply {
             isDaemon = true
             start()
         }
@@ -862,7 +862,7 @@ class CameraControlServer(
     }
 
     companion object {
-        private const val TAG = "shinControl"
+        private const val TAG = "OpenStreamControl"
         const val CONTROL_PORT = 9101
         private const val MAX_REQUEST_LINE_BYTES = 2_048
         private const val MAX_HEADER_LINE_BYTES = 2_048

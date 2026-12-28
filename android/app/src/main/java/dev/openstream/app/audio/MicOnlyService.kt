@@ -148,7 +148,7 @@ class MicOnlyService : Service() {
     )
 
     companion object {
-        private const val TAG = "shinMicOnlyService"
+        private const val TAG = "OpenStreamMicOnlyService"
         private const val CHANNEL_ID = "openstream_mic_only"
         private const val NOTIFICATION_ID = 4102
         const val ACTION_START = "dev.openstream.app.MIC_ONLY_START"
@@ -202,7 +202,7 @@ class MicOnlyService : Service() {
                 session.listenerThread?.interrupt()
                 Thread({
                     runCatching { session.teardownSession() }
-                }, "shinMicServiceTeardown").apply { isDaemon = true; start() }
+                }, "OpenStreamMicServiceTeardown").apply { isDaemon = true; start() }
             }
         }
 

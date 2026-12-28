@@ -129,7 +129,7 @@ class MediaCodecVideoEncoder(
             encoder.setParameters(Bundle().apply {
                 putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitsPerSecond)
             })
-        }.onFailure { Log.w("shinEncoder", "Runtime bitrate change rejected", it) }.isSuccess
+        }.onFailure { Log.w("OpenStreamEncoder", "Runtime bitrate change rejected", it) }.isSuccess
     }
 
     /** Asks a running encoder for an IDR frame as soon as possible. */
@@ -172,7 +172,7 @@ class MediaCodecVideoEncoder(
             encoder.setParameters(Bundle().apply {
                 putString(MediaCodec.PARAMETER_KEY_QP_OFFSET_RECTS, roiRects)
             })
-        }.onFailure { Log.d("shinEncoder", "ROI QP offset update ignored: ${it.message}") }.isSuccess
+        }.onFailure { Log.d("OpenStreamEncoder", "ROI QP offset update ignored: ${it.message}") }.isSuccess
     }
 
     val currentWidth: Int get() = synchronized(lifecycleLock) { activeWidth }
@@ -262,21 +262,21 @@ class MediaCodecVideoEncoder(
                 else -> "VBR"
             }
             Log.i(
-                "shinEncoder",
+                "OpenStreamEncoder",
                 "Trying hardware encoder ${candidate.name} ($modeLabel, verifiedProfile=${candidate.supportsTarget}) " +
                     "for $mimeType ${targetWidth}x${targetHeight}@${fps} (${targetBitrate / 1_000} kbps, roi=$supportsRoi)",
             )
             val encoder = try {
                 createConfiguredEncoder(candidate.name, candidate.bitrateMode, repeatPreviousFrameAfterUs)
             } catch (error: Throwable) {
-                Log.w("shinEncoder", "Encoder candidate ${candidate.name} ($modeLabel) rejected configure; trying next", error)
+                Log.w("OpenStreamEncoder", "Encoder candidate ${candidate.name} ($modeLabel) rejected configure; trying next", error)
                 lastError = error
                 if (index == attempts.lastIndex) throw error
                 continue
             }
             codec = encoder
 
-            val thread = HandlerThread("shinEncoder").apply { start() }
+            val thread = HandlerThread("OpenStreamEncoder").apply { start() }
             callbackThread = thread
             val handler = Handler(thread.looper)
             val generation = synchronized(deliveryLock) {
@@ -318,7 +318,7 @@ class MediaCodecVideoEncoder(
 
                     override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
                         if (streamGeneration != generation) return
-                        Log.e("shinEncoder", "MediaCodec encoder error", e)
+                        Log.e("OpenStreamEncoder", "MediaCodec encoder error", e)
                         // Route a fatal asynchronous codec failure through the same generation-bound
                         // delivery path as media. SrtStreamClient recognizes this sentinel and marks
                         // the active session failed without attempting to mux an invalid access unit.
@@ -341,7 +341,7 @@ class MediaCodecVideoEncoder(
                                 format.integerOrNull(MediaFormat.KEY_COLOR_TRANSFER),
                                 format.integerOrNull(MediaFormat.KEY_COLOR_RANGE),
                             )) {
-                            Log.e("shinEncoder", "Encoder did not confirm Main10 BT2020 HLG limited output: $format")
+                            Log.e("OpenStreamEncoder", "Encoder did not confirm Main10 BT2020 HLG limited output: $format")
                             deliverIfCurrent(generation, EncodedAccessUnit(ByteArray(0), 0, 0, encoderFailure = true))
                             return
                         }
@@ -349,7 +349,7 @@ class MediaCodecVideoEncoder(
                             format.containsKey(MediaFormat.KEY_LATENCY)
                         ) {
                             Log.i(
-                                "shinEncoder",
+                                "OpenStreamEncoder",
                                 "Encoder accepted latency=${format.getInteger(MediaFormat.KEY_LATENCY)} frame(s)",
                             )
                         }
@@ -382,7 +382,7 @@ class MediaCodecVideoEncoder(
                 }
                 stopCallbackThread()
                 lastError = error
-                Log.w("shinEncoder", "Encoder candidate ${candidate.name} ($modeLabel) failed during start", error)
+                Log.w("OpenStreamEncoder", "Encoder candidate ${candidate.name} ($modeLabel) failed during start", error)
                 if (index == attempts.lastIndex) {
                     throw error
                 }
@@ -430,7 +430,7 @@ class MediaCodecVideoEncoder(
                     supportsRoi = false
                     if (firstError != null) {
                         Log.w(
-                            "shinEncoder",
+                            "OpenStreamEncoder",
                             "Encoder rejected optional low-latency hints; using core profile",
                             firstError,
                         )
@@ -533,7 +533,7 @@ class MediaCodecVideoEncoder(
         if (Thread.currentThread() != thread) {
             runCatching { thread.join(CALLBACK_THREAD_JOIN_TIMEOUT_MS) }
             if (thread.isAlive) {
-                Log.w("shinEncoder", "Encoder callback thread did not exit within timeout")
+                Log.w("OpenStreamEncoder", "Encoder callback thread did not exit within timeout")
                 thread.quit()
             }
         }
@@ -605,11 +605,11 @@ class MediaCodecVideoEncoder(
                             MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD,
                         ) -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD
                     supportsVbr -> {
-                        Log.i("shinEncoder", "${candidate.name}: CBR unsupported; falling back to VBR")
+                        Log.i("OpenStreamEncoder", "${candidate.name}: CBR unsupported; falling back to VBR")
                         MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
                     }
                     else -> {
-                        Log.d("shinEncoder", "Skipping ${candidate.name}: neither CBR nor VBR is supported")
+                        Log.d("OpenStreamEncoder", "Skipping ${candidate.name}: neither CBR nor VBR is supported")
                         return@mapNotNull null
                     }
                 }
@@ -674,7 +674,7 @@ class MediaCodecVideoEncoder(
 
         val ranked = findForMime(effectiveMime).ifEmpty {
             if (pinnedMime == null && preference == CodecPreference.HevcSdr) {
-                Log.w("shinEncoder", "Hardware HEVC SDR encoder unavailable; falling back to hardware AVC")
+                Log.w("OpenStreamEncoder", "Hardware HEVC SDR encoder unavailable; falling back to hardware AVC")
                 findForMime(MediaFormat.MIMETYPE_VIDEO_AVC)
             } else {
                 emptyList()
@@ -682,7 +682,7 @@ class MediaCodecVideoEncoder(
         }
         if (ranked.isEmpty()) {
             Log.e(
-                "shinEncoder",
+                "OpenStreamEncoder",
                 "No hardware surface encoder can satisfy ${width}x${height}@${fps} " +
                     "at ${bitrate / 1_000_000} Mbps",
             )
@@ -693,7 +693,7 @@ class MediaCodecVideoEncoder(
         val primary = ranked.first()
         if (!primary.hardware || !primary.supportsTarget) {
             Log.w(
-                "shinEncoder",
+                "OpenStreamEncoder",
                 "Using fallback hardware encoder ${primary.name} (hardwareAccelerated=${primary.hardware}, " +
                     "verifiedProfile=${primary.supportsTarget}) for ${width}x${height}@${fps}",
             )

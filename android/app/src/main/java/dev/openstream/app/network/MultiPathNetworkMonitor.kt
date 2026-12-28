@@ -91,6 +91,6 @@ class MultiPathNetworkMonitor(
     }
 
     companion object {
-        private const val TAG = "shinMultiPath"
+        private const val TAG = "OpenStreamMultiPath"
     }
 }

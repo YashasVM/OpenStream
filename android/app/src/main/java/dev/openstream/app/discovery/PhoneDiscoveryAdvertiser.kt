@@ -42,7 +42,7 @@ class PhoneDiscoveryAdvertiser(
         }
         if (!running.compareAndSet(false, true)) return
         pendingRestart = false
-        worker = Thread(::run, "shinPhoneAdvertiser").apply {
+        worker = Thread(::run, "OpenStreamPhoneAdvertiser").apply {
             isDaemon = true
             start()
         }
@@ -230,7 +230,7 @@ class PhoneDiscoveryAdvertiser(
     }
 
     companion object {
-        private const val TAG = "shinPhoneAdvertiser"
+        private const val TAG = "OpenStreamPhoneAdvertiser"
         private const val INSTANCE_PREFERENCES = "shin_phone_discovery"
         private const val INSTANCE_ID_KEY = "phone_instance_id"
         const val DISCOVERY_PORT = 51615

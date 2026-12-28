@@ -902,7 +902,7 @@ class MainActivity : Activity() {
                     mainHandler.post { startActivityServices() }
                 }
             }
-        }, "shinActivityStop").apply { isDaemon = true; start() }
+        }, "OpenStreamActivityStop").apply { isDaemon = true; start() }
     }
 
     override fun onDestroy() {
@@ -980,7 +980,7 @@ class MainActivity : Activity() {
             runCatching { capturedAudio.stop() }
             runCatching { capturedAdvertiser.stop() }
             runCatching { capturedControl.stop() }
-        }, "shinActivityDestroy").apply { isDaemon = true; start() }
+        }, "OpenStreamActivityDestroy").apply { isDaemon = true; start() }
         clearReservation()
         super.onDestroy()
     }
@@ -1053,7 +1053,7 @@ class MainActivity : Activity() {
                         val surface = surfaceResult.getOrNull()
                         if (surface == null) {
                             if (screenCaptureActive) {
-                                Log.e("shin", "Screen encoder failed to start", surfaceResult.exceptionOrNull())
+                                Log.e("OpenStream", "Screen encoder failed to start", surfaceResult.exceptionOrNull())
                                 stopScreenCapture()
                                 stopStream()
                                 statusText.text = "Screen sharing couldn’t start"
@@ -1083,7 +1083,7 @@ class MainActivity : Activity() {
                             }
                             statusDetail.text = "Sharing screen · microphone or muted; app audio is not captured"
                         } catch (error: Exception) {
-                            Log.e("shin", "Screen capture failed to start", error)
+                            Log.e("OpenStream", "Screen capture failed to start", error)
                             stopScreenCapture()
                             stopStream()
                             statusText.text = "Screen sharing couldn’t start"
@@ -1091,7 +1091,7 @@ class MainActivity : Activity() {
                             startPreviewIfAllowed()
                         }
                     }
-                }, "shinScreenCaptureStart").apply { isDaemon = true; start() }
+                }, "OpenStreamScreenCaptureStart").apply { isDaemon = true; start() }
             } else if (!activityStarted) {
                 phoneServerRunning = false
                 listenerGeneration += 1
@@ -1813,7 +1813,7 @@ class MainActivity : Activity() {
                         commitMicOnlyMode(enabled = true, fromObs = fromObs)
                     }
                 }
-            }, "shinMicOnlyPromote").apply { isDaemon = true; start() }
+            }, "OpenStreamMicOnlyPromote").apply { isDaemon = true; start() }
             return
         }
         commitMicOnlyMode(false, fromObs)
@@ -1847,7 +1847,7 @@ class MainActivity : Activity() {
                 // with PCR on the audio PID while preserving the active reservation.
                 firstMediaFrameSent = false
                 phoneConnected = false
-                Thread({ runCatching { streamClient.disconnect() } }, "shinMicOnlyRenegotiate")
+                Thread({ runCatching { streamClient.disconnect() } }, "OpenStreamMicOnlyRenegotiate")
                     .apply { isDaemon = true; start() }
             } else if (!phoneServerRunning) {
                 startPhoneServerIfAllowed()
@@ -1863,7 +1863,7 @@ class MainActivity : Activity() {
                 // Renegotiate SRT so OBS probes the restored Video + Audio program cleanly.
                 firstMediaFrameSent = false
                 phoneConnected = false
-                Thread({ runCatching { streamClient.disconnect() } }, "shinVideoRenegotiate")
+                Thread({ runCatching { streamClient.disconnect() } }, "OpenStreamVideoRenegotiate")
                     .apply { isDaemon = true; start() }
             } else if (!phoneServerRunning) {
                 startPhoneServerIfAllowed()
@@ -2648,7 +2648,7 @@ class MainActivity : Activity() {
         currentLens = lens
         configurePreviewBuffer()
         runCatching { camera.switchLens(lens) }.onFailure { error ->
-            Log.e("shin", "Lens switch failed", error)
+            Log.e("OpenStream", "Lens switch failed", error)
             statusDetail.text = "Couldn’t open ${lens.displayName}. Try another lens."
         }
         // If we were streaming, re-create the encoder and re-attach after the camera settles.
@@ -2667,13 +2667,13 @@ class MainActivity : Activity() {
                         }
                     }
                     result.onFailure { e ->
-                        Log.e("shin", "Failed to restart encoder after lens switch", e)
+                        Log.e("OpenStream", "Failed to restart encoder after lens switch", e)
                         mainHandler.post {
                             statusText.text = "Video couldn’t restart"
                             statusDetail.text = "Try another lens or choose a lower video quality in Settings."
                         }
                     }
-                }, "shinLensRestart").apply { isDaemon = true; start() }
+                }, "OpenStreamLensRestart").apply { isDaemon = true; start() }
             }
             lensRestartRunnable = restart
             mainHandler.postDelayed(restart, LENS_RESTART_DELAY_MS)
@@ -2890,7 +2890,7 @@ class MainActivity : Activity() {
                     setStatusDotColor(R.color.os_warning)
                 }
             } catch (error: Throwable) {
-                Log.e("shin", "Could not start OBS stream", error)
+                Log.e("OpenStream", "Could not start OBS stream", error)
                 synchronized(callerLifecycleLock) {
                     if (callerGeneration == generation) {
                         streamClient.disconnect()
@@ -2914,7 +2914,7 @@ class MainActivity : Activity() {
                     callerConnectThread = null
                 }
             }
-        }, "shinPhoneSrtCaller").apply {
+        }, "OpenStreamPhoneSrtCaller").apply {
             isDaemon = true
         }
         callerConnectThread = thread
@@ -2994,21 +2994,21 @@ class MainActivity : Activity() {
         val micEnabled = requiredForMicOnly || getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
             .getBoolean(SettingsActivity.KEY_MICROPHONE_ENABLED, true)
         if (!micEnabled) {
-            Log.i("shin", "Microphone disabled in settings; streaming video without audio")
+            Log.i("OpenStream", "Microphone disabled in settings; streaming video without audio")
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             if (requiredForMicOnly) {
                 throw IllegalStateException("Microphone permission not granted")
             }
-            Log.i("shin", "Microphone permission not granted; streaming video without audio")
+            Log.i("OpenStream", "Microphone permission not granted; streaming video without audio")
             return
         }
         if (requiredForMicOnly) {
             audioEncoder.start()
         } else {
             runCatching { audioEncoder.start() }.onFailure { e ->
-                Log.w("shin", "Audio encoder start failed; continuing video-only", e)
+                Log.w("OpenStream", "Audio encoder start failed; continuing video-only", e)
             }
         }
     }
@@ -3019,7 +3019,7 @@ class MainActivity : Activity() {
         if (phoneServerRunning) return
         if (listenerThread?.isAlive == true) {
             pendingListenerStart = true
-            Log.w("shin", "Previous SRT listener is still stopping; not starting another")
+            Log.w("OpenStream", "Previous SRT listener is still stopping; not starting another")
             return
         }
         if (micOnlyMode) {
@@ -3176,7 +3176,7 @@ class MainActivity : Activity() {
                     val startupError = listenResult.exceptionOrNull()
                     val uiAfter = activeUiInstance
                     if (startupError != null && isListenerActiveOrRetained(generation)) {
-                        Log.w("shin", "OBS listener attempt failed", startupError)
+                        Log.w("OpenStream", "OBS listener attempt failed", startupError)
                         val mediaStartupFailed = isPhoneConnectedOrRetained()
                         if (uiAfter != null) {
                             if (uiAfter.streamConfig.requiresUsb) {
@@ -3259,7 +3259,7 @@ class MainActivity : Activity() {
                     }
                 }
             }
-        }, "shinPhoneSrtListener").apply {
+        }, "OpenStreamPhoneSrtListener").apply {
             isDaemon = true
         }
         listenerThread = thread
@@ -3303,7 +3303,7 @@ class MainActivity : Activity() {
                     .onFailure { Thread.currentThread().interrupt() }
             }
             if (thread?.isAlive == true) {
-                Log.w("shin", "SRT listener did not stop within ${LISTENER_STOP_TIMEOUT_MS}ms")
+                Log.w("OpenStream", "SRT listener did not stop within ${LISTENER_STOP_TIMEOUT_MS}ms")
             } else if (listenerThread === thread) {
                 listenerThread = null
             }
@@ -3330,7 +3330,7 @@ class MainActivity : Activity() {
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            Thread({ blockingWork() }, "shinStopServer").apply { isDaemon = true; start() }
+            Thread({ blockingWork() }, "OpenStreamStopServer").apply { isDaemon = true; start() }
         } else {
             blockingWork()
         }
@@ -3401,7 +3401,7 @@ class MainActivity : Activity() {
                     frameTransform = { camera.frameTransform },
                 ).also { scaler ->
                     scaler.onFatalOutputError = { reason ->
-                        Log.e("shin", "DynamicScaleSurface fatal output error: $reason")
+                        Log.e("OpenStream", "DynamicScaleSurface fatal output error: $reason")
                         val currentGen = streamClient.telemetry()?.sessionGeneration
                         if (currentGen != null) {
                             handleMediaTransportFailure(currentGen)
@@ -3414,7 +3414,7 @@ class MainActivity : Activity() {
                 }.inputSurface()
             }.getOrElse { err ->
                 camera.resetFrameTransformSupport()
-                Log.w("shin", "DynamicScaleSurface unavailable; binding direct encoder surface", err)
+                Log.w("OpenStream", "DynamicScaleSurface unavailable; binding direct encoder surface", err)
                 encoder.inputSurface()
             }
         } else {
@@ -3468,7 +3468,7 @@ class MainActivity : Activity() {
                         write(pcm, 0, pcm.size)
                     }
             }.onFailure { err ->
-                Log.w("shin", "Sync chirp prewarm skipped: ${err.message}")
+                Log.w("OpenStream", "Sync chirp prewarm skipped: ${err.message}")
             }
 
             // Fire optical marker and prewarmed 1 kHz chirp simultaneously!
@@ -3492,7 +3492,7 @@ class MainActivity : Activity() {
                     prepared.release()
                 }.onFailure { runCatching { prepared.release() } }
             }
-        }, "shinSyncChirp").apply { isDaemon = true; start() }
+        }, "OpenStreamSyncChirp").apply { isDaemon = true; start() }
         return pulseUs
     }
 
@@ -3810,7 +3810,7 @@ class MainActivity : Activity() {
                                             }
                                             true
                                         }.getOrElse { err ->
-                                            Log.w("shin", "Mid-stream resolution scale failed; restoring ${prevW}x${prevH}", err)
+                                            Log.w("OpenStream", "Mid-stream resolution scale failed; restoring ${prevW}x${prevH}", err)
                                             val restored = runCatching {
                                                 val fallbackSurface = encoder.reconfigureResolution(
                                                     prevW, prevH, controller.currentBitrate,
@@ -3822,11 +3822,11 @@ class MainActivity : Activity() {
                                         }
                                         if (switched) {
                                             controller.commitResolution(nextRes.first, nextRes.second, nowMs)
-                                            Log.i("shin", "Seamless live resolution scale -> ${nextRes.first}x${nextRes.second}")
+                                            Log.i("OpenStream", "Seamless live resolution scale -> ${nextRes.first}x${nextRes.second}")
                                         } else {
                                             controller.rejectResolution(nowMs)
                                             if (rollbackFailed) {
-                                                Log.e("shin", "Resolution rollback failed; recovering session")
+                                                Log.e("OpenStream", "Resolution rollback failed; recovering session")
                                                 handleMediaTransportFailure(sample.sessionGeneration)
                                             }
                                         }

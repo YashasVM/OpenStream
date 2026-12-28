@@ -54,7 +54,7 @@ class ObsDiscoveryClient(
         }
         if (!running.compareAndSet(false, true)) return
         pendingRestart = false
-        worker = Thread(::receiveLoop, "shinDiscovery").apply {
+        worker = Thread(::receiveLoop, "OpenStreamDiscovery").apply {
             isDaemon = true
             start()
         }
@@ -93,7 +93,7 @@ class ObsDiscoveryClient(
 
     private fun acquireMulticastLock() {
         val wifiManager = context.applicationContext.getSystemService(WifiManager::class.java) ?: return
-        multicastLock = wifiManager.createMulticastLock("shinDiscovery").apply {
+        multicastLock = wifiManager.createMulticastLock("OpenStreamDiscovery").apply {
             setReferenceCounted(false)
             acquire()
         }
@@ -316,7 +316,7 @@ class ObsDiscoveryClient(
     }
 
     companion object {
-        private const val TAG = "shinDiscovery"
+        private const val TAG = "OpenStreamDiscovery"
         const val DISCOVERY_PORT = 51615
         const val DISCOVERY_MULTICAST_ADDRESS = "239.255.43.99"
         const val DEVICE_TTL_MS = 5_000L

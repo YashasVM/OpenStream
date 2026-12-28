@@ -45,7 +45,7 @@ def test_native_load_is_guarded():
 
 def test_teardown_never_blocks_ui_thread():
     app = read("android/app/src/main/java/dev/openstream/app/MainActivity.kt")
-    assert "shinActivityStop" in app or "shinStopServer" in app
+    assert "OpenStreamActivityStop" in app or "OpenStreamStopServer" in app
     assert "Thread(" in app
     assert "Looper.getMainLooper" in app
 

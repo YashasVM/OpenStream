@@ -1,19 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="SettingsSection">
-        <item name="android:layout_width">match_parent</item>
-        <item name="android:layout_height">wrap_content</item>
-        <item name="android:layout_marginTop">20dp</item>
-        <item name="android:layout_marginBottom">8dp</item>
-        <item name="android:layout_marginStart">2dp</item>
-        <item name="android:accessibilityHeading">true</item>
-        <item name="android:textAllCaps">true</item>
-        <item name="android:letterSpacing">0.1</item>
-        <item name="android:fontFamily">@font/geist_mono</item>
-        <item name="android:textColor">@color/os_text_tertiary</item>
-        <item name="android:textSize">11sp</item>
-    </style>
-
     <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:colorPrimary">@color/os_black</item>
         <item name="android:colorPrimaryDark">@color/os_black</item>
@@ -25,7 +11,7 @@
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
         <item name="android:enforceStatusBarContrast">false</item>
         <item name="android:enforceNavigationBarContrast">false</item>
-        <item name="android:fontFamily">@font/geist_sans</item>
+        <item name="android:fontFamily">@font/instrument_sans</item>
         <item name="android:alertDialogTheme">@style/OpenStreamAlertDialog</item>
     </style>
 

@@ -41,7 +41,7 @@ class ScreenCaptureService : Service() {
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null,
                 )) { "Could not create virtual display" }
             } catch (error: Exception) {
-                Log.e("shinScreen", "Screen capture start failed", error)
+                Log.e("OpenStreamScreen", "Screen capture start failed", error)
                 finishCapture("Screen sharing failed: ${error.message}")
             }
         }
@@ -60,7 +60,7 @@ class ScreenCaptureService : Service() {
             try {
                 promote(intent?.getBooleanExtra("microphone", false) == true)
             } catch (error: Exception) {
-                Log.e("shinScreen", "Screen capture foreground promotion failed", error)
+                Log.e("OpenStreamScreen", "Screen capture foreground promotion failed", error)
                 finishCapture("Screen sharing failed: ${error.message}")
             }
         }
@@ -90,7 +90,7 @@ class ScreenCaptureService : Service() {
             // Android 14+ may reject microphone FGS promotion while switching to a single captured app;
             // keep mediaProjection alive rather than crashing the service.
             if (types != baseType) {
-                Log.w("shinScreen", "Microphone foreground type rejected; falling back to mediaProjection only", error)
+                Log.w("OpenStreamScreen", "Microphone foreground type rejected; falling back to mediaProjection only", error)
                 startForeground(101, notification, baseType)
             } else {
                 throw error

@@ -49,8 +49,8 @@ def test_android_mic_only_never_starts_fgs_from_on_stop_and_requires_applied_ack
     assert "startAndConfirm(" in service
     assert "updateNotification(" in service
     assert "MicOnlyPrecheck(readyToPromote = true)" in main
-    assert "shinMicOnlyPromote" in main
-    assert "shinActivityDestroy" in main
+    assert "OpenStreamMicOnlyPromote" in main
+    assert "OpenStreamActivityDestroy" in main
 
     camera = read("android/app/src/main/java/dev/openstream/app/camera/Camera2Controller.kt")
     assert "failedCameraIds.add(failedCameraId)" in camera
