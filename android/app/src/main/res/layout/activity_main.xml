@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- OpenStream — Native Pro Camera UI: All Controls Visible, Live Inline Pro Bar, Mic-Only Mode -->
+<!-- The picture fills the screen. Everything the thumb needs lives in ControlDeck. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/mainContent"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/os_black">
 
-    <!-- 1. FULL-BLEED VIEWFINDER BACKDROP -->
+    <!-- 1. Picture -->
     <FrameLayout
         android:id="@+id/previewContainer"
         android:layout_width="match_parent"
@@ -33,99 +33,76 @@
             android:accessibilityLiveRegion="polite"
             android:background="@color/os_black"
             android:gravity="center"
+            android:lineSpacingExtra="4dp"
             android:padding="28dp"
             android:text="@string/preview_paused_usb"
-            android:textColor="@color/os_text_secondary"
-            android:textSize="13sp"
-            android:lineSpacingExtra="4dp"
-            android:fontFamily="@font/geist_mono"
+            android:textColor="@color/deck_on_dark_soft"
+            android:textSize="16sp"
             android:visibility="gone" />
 
-        <!-- MIC-ONLY MODE CANVAS -->
+        <!-- Microphone only -->
         <LinearLayout
             android:id="@+id/micOnlyOverlay"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:background="@color/os_background"
-            android:gravity="center"
             android:orientation="vertical"
-            android:padding="32dp"
             android:visibility="gone">
 
-            <FrameLayout
-                android:layout_width="72dp"
-                android:layout_height="72dp"
-                android:background="@drawable/bg_live_pill"
-                android:layout_marginBottom="18dp">
-
-                <ImageView
-                    android:layout_width="32dp"
-                    android:layout_height="32dp"
-                    android:layout_gravity="center"
-                    android:src="@drawable/ic_mic"
-                    android:tint="@color/os_brand_orange_hi"
-                    android:importantForAccessibility="no" />
-            </FrameLayout>
-
-            <LinearLayout
-                android:layout_width="wrap_content"
+            <TextView
+                android:id="@+id/micOnlyLevel"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical"
-                android:layout_marginBottom="6dp">
-
-                <View
-                    android:layout_width="7dp"
-                    android:layout_height="7dp"
-                    android:layout_marginEnd="8dp"
-                    android:background="@drawable/live_dot" />
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="MIC ONLY"
-                    android:textColor="@color/os_text_primary"
-                    android:textSize="22sp"
-                    android:letterSpacing="-0.02"
-                    android:fontFamily="@font/geist_pixel" />
-            </LinearLayout>
+                android:autoSizeMaxTextSize="72sp"
+                android:autoSizeMinTextSize="40sp"
+                android:autoSizeTextType="uniform"
+                android:fontFeatureSettings="tnum"
+                android:letterSpacing="-0.04"
+                android:maxHeight="96dp"
+                android:maxLines="1"
+                android:textColor="@color/os_text_primary"
+                android:textSize="72sp" />
 
             <TextView
                 android:id="@+id/micOnlySubtitle"
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="center"
-                android:text="Camera paused · streaming microphone to OBS"
-                android:textColor="@color/os_text_secondary"
-                android:textSize="12sp"
-                android:fontFamily="@font/geist_mono" />
+                android:layout_marginTop="4dp"
+                android:accessibilityLiveRegion="polite"
+                android:lineSpacingExtra="3dp"
+                android:text="@string/mic_only_note"
+                android:textColor="@color/deck_on_dark_soft"
+                android:textSize="16sp" />
+
+            <FrameLayout
+                android:id="@+id/micOnlyWaveSlot"
+                android:layout_width="match_parent"
+                android:layout_height="190dp"
+                android:layout_marginTop="40dp" />
         </LinearLayout>
 
-        <!-- AF Corner Brackets -->
         <View
             android:id="@+id/focusIndicator"
-            android:layout_width="56dp"
-            android:layout_height="56dp"
+            android:layout_width="64dp"
+            android:layout_height="64dp"
             android:background="@drawable/bg_focus_indicator"
             android:importantForAccessibility="no"
             android:visibility="invisible" />
 
-        <!-- IDENTIFY OVERLAY -->
         <TextView
             android:id="@+id/identifyOverlay"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:background="@color/os_overlay_dark"
             android:gravity="center"
+            android:letterSpacing="-0.03"
+            android:lineSpacingExtra="8dp"
             android:textColor="@color/os_text_primary"
             android:textSize="48sp"
-            android:letterSpacing="-0.03"
-            android:fontFamily="@font/geist_pixel"
-            android:lineSpacingExtra="8dp"
             android:visibility="gone" />
     </FrameLayout>
 
-    <!-- 2. SINGLE VIEWFINDER GESTURE LAYER -->
+    <!-- 2. Tap to focus, pinch to zoom, swipe for the controls -->
     <View
         android:id="@+id/gestureLayer"
         android:layout_width="match_parent"
@@ -134,7 +111,6 @@
         android:focusable="true"
         android:importantForAccessibility="no" />
 
-    <!-- 3. SUBTLE SCRIMS -->
     <View
         android:id="@+id/scrimTop"
         android:layout_width="match_parent"
@@ -143,691 +119,184 @@
         android:background="@drawable/scrim_top"
         android:importantForAccessibility="no" />
 
-    <View
-        android:id="@+id/scrimBottom"
-        android:layout_width="match_parent"
-        android:layout_height="152dp"
-        android:layout_gravity="bottom"
-        android:background="@drawable/scrim_bottom"
-        android:importantForAccessibility="no" />
-
-    <!-- 4a. TOP HUD ROW -->
+    <!-- 3. Status -->
     <LinearLayout
         android:id="@+id/topControls"
         android:layout_width="match_parent"
         android:layout_height="44dp"
         android:layout_gravity="top"
-        android:orientation="horizontal"
-        android:gravity="center_vertical">
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
 
-        <!-- Status Capsule -->
         <LinearLayout
             android:id="@+id/statusCapsule"
-            android:layout_width="wrap_content"
-            android:layout_height="38dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical"
-            android:background="@drawable/bg_hud_pill"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
             android:clickable="true"
             android:focusable="true"
-            android:paddingStart="10dp"
-            android:paddingEnd="11dp">
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-            <FrameLayout
-                android:layout_width="14dp"
-                android:layout_height="14dp"
-                android:layout_marginEnd="6dp">
-
-                <View
-                    android:id="@+id/statusTallyRing"
-                    android:layout_width="12dp"
-                    android:layout_height="12dp"
-                    android:layout_gravity="center"
-                    android:background="@drawable/bg_tally_ring"
-                    android:visibility="gone" />
-
-                <View
-                    android:id="@+id/statusDot"
-                    android:layout_width="7dp"
-                    android:layout_height="7dp"
-                    android:layout_gravity="center"
-                    android:background="@drawable/status_dot"
-                    android:backgroundTint="@color/os_success" />
-            </FrameLayout>
+            <View
+                android:id="@+id/statusDot"
+                android:layout_width="10dp"
+                android:layout_height="10dp"
+                android:layout_marginEnd="10dp"
+                android:background="@drawable/status_square_live"
+                android:visibility="gone" />
 
             <TextView
                 android:id="@+id/statusText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:maxWidth="148dp"
-                android:text="@string/status_ready"
-                android:textColor="@color/os_text_primary"
-                android:textSize="11.5sp"
-                android:letterSpacing="0.01"
-                android:fontFamily="@font/geist_mono"
+                android:ellipsize="end"
                 android:singleLine="true"
-                android:ellipsize="end" />
+                android:text="@string/status_looking"
+                android:textColor="@color/os_text_primary"
+                android:textSize="15sp" />
+
+            <TextView
+                android:id="@+id/liveTime"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="7dp"
+                android:fontFeatureSettings="tnum"
+                android:singleLine="true"
+                android:textColor="@color/os_text_primary"
+                android:textSize="15sp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/liveTarget"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:ellipsize="end"
+                android:singleLine="true"
+                android:textColor="@color/deck_on_dark_soft"
+                android:textSize="15sp"
+                android:visibility="gone" />
         </LinearLayout>
 
-        <Space
-            android:layout_width="0dp"
-            android:layout_height="1dp"
-            android:layout_weight="1" />
-
-        <!-- Quality Pill (taps -> Settings) -->
         <TextView
             android:id="@+id/qualityChip"
             android:layout_width="wrap_content"
-            android:layout_height="38dp"
-            android:gravity="center"
-            android:background="@drawable/bg_hud_pill"
+            android:layout_height="match_parent"
             android:clickable="true"
             android:focusable="true"
-            android:paddingStart="10dp"
-            android:paddingEnd="10dp"
-            android:textColor="@color/os_brand_orange_hi"
-            android:textSize="11sp"
-            android:letterSpacing="0.02"
-            android:fontFamily="@font/geist_mono"
-            android:singleLine="true" />
+            android:gravity="center"
+            android:paddingHorizontal="8dp"
+            android:singleLine="true"
+            android:textColor="@color/deck_on_dark_soft"
+            android:textSize="15sp" />
 
-        <!-- Torch (hidden on front camera) -->
-        <ImageButton
-            android:id="@+id/btnTorch"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/bg_hud_pill"
-            android:contentDescription="@string/torch_turn_on"
-            android:padding="0dp"
-            android:scaleType="center"
-            android:src="@drawable/ic_flash"
-            android:tint="@color/os_accent_dim" />
-
-        <!-- Dedicated Settings Gear (always visible, unmistakable) -->
-        <ImageButton
-            android:id="@+id/btnSettings"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/bg_hud_pill"
-            android:contentDescription="@string/btn_settings_label"
-            android:padding="0dp"
-            android:scaleType="center"
-            android:src="@drawable/ic_settings"
-            android:tint="@color/os_accent_dim" />
-
-        <!-- Hide HUD -->
         <ImageButton
             android:id="@+id/btnHideHud"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/bg_hud_pill"
-            android:contentDescription="Hide controls"
-            android:padding="0dp"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:background="@null"
+            android:contentDescription="@string/deck_hide"
             android:scaleType="center"
-            android:src="@drawable/ic_eye_off"
-            android:tint="@color/os_accent_dim" />
-    </LinearLayout>
-
-    <!-- 4b. BOTTOM CAMERA CONTROLS (1-tap visible, compact, floating over scrim) -->
-    <LinearLayout
-        android:id="@+id/bottomControls"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_gravity="bottom"
-        android:orientation="vertical"
-        android:gravity="center_horizontal">
-
-        <!-- Live connected status line -->
-        <TextView
-            android:id="@+id/connectedBanner"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="4dp"
-            android:maxWidth="340dp"
-            android:singleLine="true"
-            android:ellipsize="end"
-            android:textColor="@color/os_success"
-            android:textSize="11.5sp"
-            android:fontFamily="@font/geist_mono"
+            android:src="@drawable/deck_chevron_down"
+            android:tint="@color/os_text_primary"
             android:visibility="gone" />
 
-        <LinearLayout
-            android:id="@+id/audioMeter"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:background="#AA101010"
-            android:paddingHorizontal="8dp"
-            android:paddingVertical="4dp"
-            android:layout_marginBottom="4dp"
-            android:visibility="gone">
-
-            <ProgressBar
-                android:id="@+id/audioLevels"
-                style="?android:attr/progressBarStyleHorizontal"
-                android:layout_width="92dp"
-                android:layout_height="8dp"
-                android:max="60"
-                android:progressTint="@color/os_success"
-                android:secondaryProgressTint="@color/os_brand_orange_hi" />
-
-            <TextView
-                android:id="@+id/audioLevelText"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="6dp"
-                android:textColor="@color/os_text_primary"
-                android:textSize="10sp"
-                android:fontFamily="@font/geist_mono" />
-        </LinearLayout>
-
-        <!-- Live telemetry / status line (compact, subtle) -->
-        <TextView
-            android:id="@+id/statusDetail"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="6dp"
-            android:maxWidth="340dp"
-            android:singleLine="true"
-            android:ellipsize="end"
-            android:text="OBS → Docks → OpenStream Camera Control"
-            android:textColor="@color/os_text_tertiary"
-            android:textSize="10.5sp"
-            android:fontFamily="@font/geist_mono" />
-
-        <TextView
-            android:id="@+id/streamInfoChip"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="6dp"
-            android:textColor="@color/os_brand_orange_hi"
-            android:textSize="10.5sp"
-            android:fontFamily="@font/geist_mono"
-            android:singleLine="true"
-            android:visibility="gone" />
-
-        <!-- Compact discovered OBS computers (hidden when empty or connected) -->
-        <HorizontalScrollView
-            android:id="@+id/obsSlotScroll"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="8dp"
-            android:scrollbars="none"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:id="@+id/obsSlotList"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical" />
-        </HorizontalScrollView>
-
-        <!-- Row 1: Lens Zoom Capsule + Dedicated Flip Camera + Disconnect -->
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:layout_marginBottom="10dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <HorizontalScrollView
-                android:id="@+id/lensTrayScroll"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:scrollbars="none"
-                android:background="@drawable/bg_lens_tray"
-                android:padding="3dp">
-
-                <LinearLayout
-                    android:id="@+id/lensSelectorRow"
-                    android:layout_width="wrap_content"
-                    android:layout_height="match_parent"
-                    android:orientation="horizontal"
-                    android:gravity="center_vertical" />
-            </HorizontalScrollView>
-
-            <TextView
-                android:id="@+id/btnStopSharingInline"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:gravity="center"
-                android:background="@drawable/bg_hud_pill_active"
-                android:clickable="true"
-                android:focusable="true"
-                android:drawableStart="@drawable/ic_stop_share"
-                android:drawablePadding="7dp"
-                android:paddingStart="14dp"
-                android:paddingEnd="14dp"
-                android:text="@string/btn_stop_sharing"
-                android:textColor="@color/os_accent_on"
-                android:textSize="11.5sp"
-                android:fontFamily="@font/geist_mono"
-                android:visibility="gone" />
-
-            <!-- Dedicated Flip Camera Button -->
-            <ImageButton
-                android:id="@+id/btnFlipCamera"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
-                android:layout_marginStart="8dp"
-                android:background="@drawable/bg_hud_pill"
-                android:contentDescription="Switch front and back camera"
-                android:padding="0dp"
-                android:scaleType="center"
-                android:src="@drawable/ic_flip_camera"
-                android:tint="@color/os_text_primary" />
-
-            <!-- Disconnect (visible whenever paired/live) -->
-            <TextView
-                android:id="@+id/btnStop"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_marginStart="8dp"
-                android:gravity="center"
-                android:background="@drawable/bg_disconnect_pill"
-                android:clickable="true"
-                android:focusable="true"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
-                android:text="Disconnect"
-                android:textAllCaps="true"
-                android:textColor="@color/os_brand_orange_hi"
-                android:textSize="11sp"
-                android:fontFamily="@font/geist_mono"
-                android:visibility="gone" />
-        </LinearLayout>
-
-        <!-- Row 2: 4 Clean Primary Action Pills (PRO · SHARE · SCREEN OFF · STAY ON) -->
-        <LinearLayout
-            android:id="@+id/bottomActionRow"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal">
-
-            <!-- PRO Camera Controls (opens live transparent bar!) -->
-            <TextView
-                android:id="@+id/btnProControls"
-                android:layout_width="0dp"
-                android:layout_height="54dp"
-                android:layout_weight="1"
-                android:layout_marginEnd="7dp"
-                android:gravity="center"
-                android:background="@drawable/bg_hud_pill"
-                android:clickable="true"
-                android:focusable="true"
-                android:drawableTop="@drawable/ic_aperture"
-                android:drawableTint="@color/os_accent_dim"
-                android:drawablePadding="5dp"
-                android:paddingTop="8dp"
-                android:paddingBottom="6dp"
-                android:text="PRO"
-                android:textColor="@color/os_text_secondary"
-                android:textSize="9sp"
-                android:letterSpacing="0.05"
-                android:fontFamily="@font/geist_mono" />
-
-            <!-- SHARE Screen -->
-            <TextView
-                android:id="@+id/btnStreamSource"
-                android:layout_width="0dp"
-                android:layout_height="54dp"
-                android:layout_weight="1"
-                android:layout_marginEnd="7dp"
-                android:gravity="center"
-                android:background="@drawable/bg_hud_pill"
-                android:clickable="true"
-                android:focusable="true"
-                android:drawableTop="@drawable/ic_screen_share"
-                android:drawableTint="@color/os_accent_dim"
-                android:drawablePadding="5dp"
-                android:paddingTop="8dp"
-                android:paddingBottom="6dp"
-                android:text="SHARE"
-                android:textColor="@color/os_text_secondary"
-                android:textSize="9sp"
-                android:letterSpacing="0.05"
-                android:fontFamily="@font/geist_mono" />
-
-            <!-- SCREEN OFF (OLED Blackout) -->
-            <TextView
-                android:id="@+id/btnScreenOff"
-                android:layout_width="0dp"
-                android:layout_height="54dp"
-                android:layout_weight="1"
-                android:layout_marginEnd="7dp"
-                android:gravity="center"
-                android:background="@drawable/bg_hud_pill"
-                android:clickable="true"
-                android:focusable="true"
-                android:drawableTop="@drawable/ic_screen_off"
-                android:drawableTint="@color/os_accent_dim"
-                android:drawablePadding="5dp"
-                android:paddingTop="8dp"
-                android:paddingBottom="6dp"
-                android:text="SCREEN OFF"
-                android:textColor="@color/os_text_secondary"
-                android:textSize="9sp"
-                android:letterSpacing="0.04"
-                android:fontFamily="@font/geist_mono" />
-
-            <!-- STAY ON (Prevent Screen Sleep) -->
-            <TextView
-                android:id="@+id/btnKeepScreenOn"
-                android:layout_width="0dp"
-                android:layout_height="54dp"
-                android:layout_weight="1"
-                android:gravity="center"
-                android:background="@drawable/bg_hud_pill"
-                android:clickable="true"
-                android:focusable="true"
-                android:drawableTop="@drawable/ic_stay_on"
-                android:drawableTint="@color/os_accent_dim"
-                android:drawablePadding="5dp"
-                android:paddingTop="8dp"
-                android:paddingBottom="6dp"
-                android:text="STAY ON"
-                android:textColor="@color/os_text_secondary"
-                android:textSize="9sp"
-                android:letterSpacing="0.04"
-                android:fontFamily="@font/geist_mono" />
-        </LinearLayout>
+        <ImageButton
+            android:id="@+id/btnTopSettings"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:background="@null"
+            android:contentDescription="@string/btn_settings_label"
+            android:scaleType="center"
+            android:src="@drawable/deck_settings"
+            android:tint="@color/os_text_primary" />
     </LinearLayout>
 
-    <!-- 4c. LIVE TRANSPARENT INLINE PRO CONTROLS BAR (unobstructed live camera view!) -->
-    <LinearLayout
-        android:id="@+id/proControlsBar"
+    <TextView
+        android:id="@+id/statusDetail"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="bottom"
-        android:orientation="vertical"
-        android:background="@drawable/bg_dock_sheet"
-        android:clickable="true"
-        android:focusable="true"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
-        android:paddingTop="10dp"
-        android:paddingBottom="10dp"
-        android:visibility="gone">
+        android:layout_gravity="top"
+        android:layout_marginHorizontal="20dp"
+        android:accessibilityLiveRegion="polite"
+        android:maxLines="3"
+        android:ellipsize="end"
+        android:lineSpacingExtra="2dp"
+        android:text="@string/status_waiting"
+        android:textColor="@color/deck_on_dark_soft"
+        android:textSize="14sp"
+        android:visibility="gone" />
 
-        <!-- Header: Scrollable mode tabs + Reset + Done -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="34dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical"
-            android:layout_marginBottom="8dp">
-
-            <HorizontalScrollView
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:scrollbars="none">
-
-                <LinearLayout
-                    android:layout_width="wrap_content"
-                    android:layout_height="match_parent"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:id="@+id/proTabEv"
-                        android:layout_width="wrap_content"
-                        android:layout_height="30dp"
-                        android:gravity="center"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
-                        android:background="@drawable/bg_lens_item"
-                        android:text="EV"
-                        android:textSize="11sp"
-                        android:fontFamily="@font/geist_mono"
-                        android:clickable="true"
-                        android:focusable="true" />
-
-                    <TextView
-                        android:id="@+id/proTabFocus"
-                        android:layout_width="wrap_content"
-                        android:layout_height="30dp"
-                        android:layout_marginStart="4dp"
-                        android:gravity="center"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
-                        android:background="@drawable/bg_lens_item"
-                        android:text="FOCUS"
-                        android:textSize="11sp"
-                        android:fontFamily="@font/geist_mono"
-                        android:clickable="true"
-                        android:focusable="true" />
-
-                    <TextView
-                        android:id="@+id/proTabWb"
-                        android:layout_width="wrap_content"
-                        android:layout_height="30dp"
-                        android:layout_marginStart="4dp"
-                        android:gravity="center"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
-                        android:background="@drawable/bg_lens_item"
-                        android:text="WB"
-                        android:textSize="11sp"
-                        android:fontFamily="@font/geist_mono"
-                        android:clickable="true"
-                        android:focusable="true" />
-
-                    <TextView
-                        android:id="@+id/proTabIso"
-                        android:layout_width="wrap_content"
-                        android:layout_height="30dp"
-                        android:layout_marginStart="4dp"
-                        android:gravity="center"
-                        android:paddingStart="9dp"
-                        android:paddingEnd="9dp"
-                        android:background="@drawable/bg_lens_item"
-                        android:text="ISO"
-                        android:textSize="10.5sp"
-                        android:fontFamily="@font/geist_mono"
-                        android:clickable="true"
-                        android:focusable="true" />
-
-                    <TextView
-                        android:id="@+id/proTabShutter"
-                        android:layout_width="wrap_content"
-                        android:layout_height="30dp"
-                        android:layout_marginStart="4dp"
-                        android:gravity="center"
-                        android:paddingStart="9dp"
-                        android:paddingEnd="9dp"
-                        android:background="@drawable/bg_lens_item"
-                        android:text="SHUTTER"
-                        android:textSize="10.5sp"
-                        android:fontFamily="@font/geist_mono"
-                        android:clickable="true"
-                        android:focusable="true" />
-
-                    <TextView
-                        android:id="@+id/proTabStabilization"
-                        android:layout_width="wrap_content"
-                        android:layout_height="30dp"
-                        android:layout_marginStart="4dp"
-                        android:gravity="center"
-                        android:paddingStart="9dp"
-                        android:paddingEnd="9dp"
-                        android:background="@drawable/bg_lens_item"
-                        android:text="STAB"
-                        android:contentDescription="Stabilization"
-                        android:textSize="10.5sp"
-                        android:fontFamily="@font/geist_mono"
-                        android:clickable="true"
-                        android:focusable="true" />
-
-                </LinearLayout>
-            </HorizontalScrollView>
-
-            <TextView
-                android:id="@+id/proBtnReset"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:gravity="center"
-                android:paddingStart="9dp"
-                android:paddingEnd="9dp"
-                android:text="RESET"
-                android:textColor="@color/os_brand_orange_hi"
-                android:textSize="10.5sp"
-                android:fontFamily="@font/geist_mono"
-                android:clickable="true"
-                android:focusable="true" />
-
-            <TextView
-                android:id="@+id/proBtnDone"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginStart="4dp"
-                android:gravity="center"
-                android:paddingStart="11dp"
-                android:paddingEnd="11dp"
-                android:background="@drawable/bg_hud_pill_active"
-                android:text="DONE"
-                android:textColor="@color/os_accent_on"
-                android:textSize="10.5sp"
-                android:fontFamily="@font/geist_mono"
-                android:clickable="true"
-                android:focusable="true" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:id="@+id/frameControls"
-            android:layout_width="match_parent"
-            android:layout_height="44dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal" />
-
-        <!-- Dynamic Live Control Body (slider + readout + lock pill, or WB preset row) -->
-        <LinearLayout
-            android:id="@+id/proSliderRow"
-            android:layout_width="match_parent"
-            android:layout_height="44dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <TextView
-                android:id="@+id/proValueReadout"
-                android:layout_width="76dp"
-                android:layout_height="wrap_content"
-                android:text="+0.0 EV"
-                android:textColor="@color/os_brand_orange_hi"
-                android:textSize="12sp"
-                android:fontFamily="@font/geist_mono" />
-
-            <SeekBar
-                android:id="@+id/proSeekBar"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:progressTint="@color/os_brand_orange"
-                android:thumbTint="@color/os_accent" />
-
-            <TextView
-                android:id="@+id/proLockPill"
-                android:layout_width="wrap_content"
-                android:layout_height="32dp"
-                android:layout_marginStart="8dp"
-                android:gravity="center"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp"
-                android:background="@drawable/bg_hud_pill"
-                android:text="LOCK"
-                android:textColor="@color/os_text_secondary"
-                android:textSize="10.5sp"
-                android:fontFamily="@font/geist_mono"
-                android:clickable="true"
-                android:focusable="true" />
-        </LinearLayout>
-
-        <HorizontalScrollView
-            android:id="@+id/proWbScroll"
-            android:layout_width="match_parent"
-            android:layout_height="44dp"
-            android:scrollbars="none"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:id="@+id/proWbRow"
-                android:layout_width="wrap_content"
-                android:layout_height="match_parent"
-                android:orientation="horizontal"
-                android:gravity="center_vertical" />
-        </HorizontalScrollView>
-    </LinearLayout>
-
-    <!-- 4d. TRANSIENT READOUTS -->
     <TextView
         android:id="@+id/zoomLabel"
         android:layout_width="wrap_content"
-        android:layout_height="32dp"
+        android:layout_height="36dp"
         android:layout_gravity="bottom|center_horizontal"
+        android:background="@drawable/bg_deck_note"
         android:gravity="center"
-        android:background="@drawable/bg_hud_pill"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
-        android:textColor="@color/os_brand_orange_hi"
-        android:textSize="15sp"
-        android:letterSpacing="-0.01"
-        android:fontFamily="@font/geist_pixel"
+        android:paddingHorizontal="14dp"
+        android:textColor="@color/os_text_primary"
+        android:textSize="17sp"
         android:visibility="gone" />
+
+    <!-- 4. Controls -->
+    <dev.openstream.app.deck.ControlDeck
+        android:id="@+id/controlDeck"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
 
     <TextView
         android:id="@+id/hudToast"
         android:layout_width="wrap_content"
-        android:layout_height="32dp"
+        android:layout_height="wrap_content"
         android:layout_gravity="top|center_horizontal"
+        android:layout_marginHorizontal="20dp"
+        android:accessibilityLiveRegion="polite"
+        android:background="@drawable/bg_deck_note"
         android:gravity="center"
-        android:background="@drawable/bg_hud_pill"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
-        android:maxWidth="320dp"
-        android:singleLine="true"
-        android:ellipsize="end"
-        android:textColor="@color/os_text_secondary"
-        android:textSize="11sp"
-        android:letterSpacing="0.01"
-        android:fontFamily="@font/geist_mono"
+        android:maxLines="4"
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="10dp"
+        android:textColor="@color/os_text_primary"
+        android:textSize="14sp"
         android:visibility="gone" />
 
-    <View
-        android:id="@+id/cleanTally"
-        android:layout_width="6dp"
-        android:layout_height="6dp"
-        android:layout_gravity="top|start"
-        android:background="@drawable/live_dot"
-        android:importantForAccessibility="no"
-        android:visibility="gone" />
-
-    <!-- 5. OLED SCREEN-OFF OVERLAY -->
-    <View
+    <!-- 5. Blacked out -->
+    <FrameLayout
         android:id="@+id/screenOffOverlay"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:background="@color/os_black"
-        android:contentDescription="@string/screen_off_overlay_description"
-        android:visibility="gone"
         android:clickable="true"
-        android:focusable="true" />
+        android:contentDescription="@string/screen_off_overlay_description"
+        android:focusable="true"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/screenOffText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="64dp"
+            android:drawableTop="@drawable/status_square_live"
+            android:drawablePadding="12dp"
+            android:gravity="center_horizontal"
+            android:text="@string/screen_off_hint"
+            android:textColor="#FF8D8D87"
+            android:textSize="15sp" />
+    </FrameLayout>
 
     <TextView
         android:id="@+id/safetyBadge"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="96dp"
-        android:layout_marginHorizontal="24dp"
-        android:background="@drawable/bg_hud_pill"
+        android:layout_marginHorizontal="20dp"
+        android:background="@drawable/bg_deck_note"
         android:gravity="center"
-        android:paddingHorizontal="10dp"
-        android:paddingVertical="4dp"
-        android:textSize="12sp"
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="8dp"
+        android:textSize="14sp"
         android:visibility="gone" />
 </FrameLayout>

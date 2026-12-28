@@ -13,8 +13,8 @@ const IDLE = 86_400_000;
 const LIMIT = 8 * 1024 * 1024;
 const PRIVATE = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
 const WEB = fileURLToPath(new URL('../web/', import.meta.url));
-const STATIC = new Set(['/index.html', '/watch.html', '/pair.js', '/watch.js', '/style.css', '/vendor/hls.min.js', '/vendor/hls.LICENSE.txt']);
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.txt': 'text/plain; charset=utf-8' };
+const STATIC = new Set(['/index.html', '/watch.html', '/pair.js', '/watch.js', '/style.css', '/favicon.svg', '/vendor/hls.min.js', '/vendor/hls.LICENSE.txt']);
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.svg': 'image/svg+xml' };
 class HttpError extends Error {
   constructor(status, message, nextSequence) { super(message); this.status = status; this.nextSequence = nextSequence; }
 }

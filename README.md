@@ -1,12 +1,14 @@
 <div align="center">
 
+<img src="brand/social/readme-header.svg" alt="OpenStream. Android cameras, live in OBS Studio." width="100%">
+
 # OpenStream
 
 Multi-cam Android streaming for OBS Studio on Windows and Linux.
 Native OBS plugin, Qt6 control dock, SRT 1.5.7, and up to 4K30 camera streaming over USB tethering only. MIT licensed.
 
-[![Website](https://img.shields.io/badge/Website-os.yash0.in-0A66C2)](https://os.yash0.in)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license)
+[![Website](https://img.shields.io/badge/Website-os.yash0.in-EF5A00)](https://os.yash0.in)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0B0B0C.svg)](#license)
 [![Android 10+](https://img.shields.io/badge/Android-10%2B-3DDC84?logo=android&logoColor=white)](#requirements)
 [![OBS: Windows & Linux](https://img.shields.io/badge/OBS-Windows%20%26%20Linux-302E31?logo=obsstudio&logoColor=white)](#building-from-source)
 [![SRT 1.5.7](https://img.shields.io/badge/Transport-SRT%201.5.7-444444)](#architecture)

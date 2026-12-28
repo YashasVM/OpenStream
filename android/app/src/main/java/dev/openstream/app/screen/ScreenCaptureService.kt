@@ -17,6 +17,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
+import dev.openstream.app.R
 import dev.openstream.app.MainActivity
 
 /** Keeps consented capture alive while another app is visible. Tokens are never persisted. */
@@ -75,7 +76,7 @@ class ScreenCaptureService : Service() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val notification = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setSmallIcon(R.drawable.ic_stat_openstream)
             .setContentTitle("OpenStream is sharing your screen")
             .setContentText(if (microphone) "Screen and microphone are live" else "Screen is live, audio is off")
             .setContentIntent(open).setOngoing(true)

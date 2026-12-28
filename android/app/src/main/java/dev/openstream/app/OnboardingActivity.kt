@@ -17,6 +17,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import dev.openstream.app.deck.DeckStyle
 import kotlin.math.abs
 
 class OnboardingActivity : Activity() {
@@ -228,7 +229,7 @@ class OnboardingActivity : Activity() {
                 this.text = text
                 textSize = 28f
                 letterSpacing = -0.025f
-                typeface = resources.getFont(R.font.geist_pixel)
+                typeface = DeckStyle.face(this@OnboardingActivity, 600)
                 setTextColor(getColor(R.color.os_text_primary))
                 setLineSpacing(dp(4).toFloat(), 1f)
             },
@@ -241,7 +242,7 @@ class OnboardingActivity : Activity() {
             TextView(this).apply {
                 this.text = text
                 textSize = 14f
-                typeface = resources.getFont(R.font.geist_sans)
+                typeface = DeckStyle.face(this@OnboardingActivity, 400)
                 setTextColor(getColor(R.color.os_text_secondary))
                 setLineSpacing(dp(4).toFloat(), 1f)
             },
@@ -251,7 +252,7 @@ class OnboardingActivity : Activity() {
 
     private fun addInfoCard(badge: String, title: String, desc: String) {
         val monoFont = resources.getFont(R.font.geist_mono)
-        val sansFont = resources.getFont(R.font.geist_sans)
+        val sansFont = DeckStyle.face(this@OnboardingActivity, 400)
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
