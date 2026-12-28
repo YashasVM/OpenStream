@@ -68,8 +68,13 @@ if (BUILD_TESTING)
     target_include_directories(openstream-control-json-tests PRIVATE src)
     target_link_libraries(openstream-control-json-tests PRIVATE Qt6::Core)
     add_test(NAME openstream-control-json-tests COMMAND openstream-control-json-tests)
+
+    add_executable(openstream-camera-link-tests tests/test_camera_link.cpp)
+    target_include_directories(openstream-camera-link-tests PRIVATE src)
+    target_link_libraries(openstream-camera-link-tests PRIVATE Qt6::Core)
+    add_test(NAME openstream-camera-link-tests COMMAND openstream-camera-link-tests)
     if (WIN32)
-        set_tests_properties(openstream-control-json-tests openstream-camera-presets-tests openstream-automation-tests PROPERTIES
+        set_tests_properties(openstream-camera-link-tests openstream-control-json-tests openstream-camera-presets-tests openstream-automation-tests PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     endif()
 endif()
@@ -262,7 +267,8 @@ if (WIN32 OR (UNIX AND NOT APPLE))
             REQUIRED
         )
     endif()
-    target_sources(openstream-obs PRIVATE src/openstream-dock.cpp src/obs-automation.cpp)
+    target_sources(openstream-obs PRIVATE src/openstream-dock.cpp src/camera-overview.cpp
+        src/update-notice.cpp src/obs-automation.cpp)
     target_link_libraries(openstream-obs PRIVATE Qt6::Widgets ${OBS_FRONTEND_LIBRARY})
 endif()
 
@@ -285,6 +291,13 @@ if (BUILD_TESTING AND UNIX AND NOT APPLE)
     target_link_libraries(openstream-source-settings-tests PRIVATE ${_plugin_libraries} Threads::Threads)
     target_compile_definitions(openstream-source-settings-tests PRIVATE OPENSTREAM_VERSION="${OPENSTREAM_VERSION}")
     add_test(NAME openstream-source-settings-tests COMMAND openstream-source-settings-tests)
+
+    # The test provides its own cameras, so it does not link libobs.
+    add_executable(openstream-camera-overview-tests tests/test_camera_overview.cpp src/camera-overview.cpp)
+    target_include_directories(openstream-camera-overview-tests PRIVATE src ${_plugin_includes})
+    target_link_libraries(openstream-camera-overview-tests PRIVATE Qt6::Widgets)
+    add_test(NAME openstream-camera-overview-tests COMMAND openstream-camera-overview-tests)
+    set_tests_properties(openstream-camera-overview-tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
 target_compile_definitions(openstream-obs PRIVATE
