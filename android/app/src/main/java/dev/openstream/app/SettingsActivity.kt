@@ -54,6 +54,7 @@ class SettingsActivity : Activity() {
     private lateinit var safeZoneButton: TextView
     private lateinit var crosshairSwitch: Switch
     private lateinit var framingGridSwitch: Switch
+    private lateinit var tallySwitch: Switch
     private lateinit var autoHideHudSwitch: Switch
     private lateinit var stayOnDefaultSwitch: Switch
     private lateinit var btnSave: TextView
@@ -117,6 +118,7 @@ class SettingsActivity : Activity() {
                 }.show()
         }
         framingGridSwitch = findViewById(R.id.settingsFramingGrid)
+        tallySwitch = findViewById(R.id.settingsTally)
         autoHideHudSwitch = findViewById(R.id.settingsAutoHideHud)
         stayOnDefaultSwitch = findViewById(R.id.settingsStayOnDefault)
         btnSave = findViewById(R.id.btnSaveSettings)
@@ -456,6 +458,7 @@ class SettingsActivity : Activity() {
         safeZoneButton.text = "Safe zone · ${safeZone.label}"
         crosshairSwitch.isChecked = prefs.getBoolean(KEY_CROSSHAIR, false)
         framingGridSwitch.isChecked = prefs.getBoolean(KEY_FRAMING_GRID, false)
+        tallySwitch.isChecked = prefs.getBoolean(KEY_TALLY, true)
         autoHideHudSwitch.isChecked = prefs.getBoolean(KEY_AUTO_HIDE_HUD, true)
         stayOnDefaultSwitch.isChecked = prefs.getBoolean(KEY_STAY_ON_DEFAULT, false)
     }
@@ -513,6 +516,7 @@ class SettingsActivity : Activity() {
             .putString(KEY_SAFE_ZONE, safeZone.name)
             .putBoolean(KEY_CROSSHAIR, crosshairSwitch.isChecked)
             .putBoolean(KEY_FRAMING_GRID, framingGridSwitch.isChecked)
+            .putBoolean(KEY_TALLY, tallySwitch.isChecked)
             .putBoolean(KEY_AUTO_HIDE_HUD, autoHideHudSwitch.isChecked)
             .putBoolean(KEY_STAY_ON_DEFAULT, stayOnDefaultSwitch.isChecked)
         if (quality != null) {
@@ -585,6 +589,7 @@ class SettingsActivity : Activity() {
         const val KEY_SAFE_ZONE = "preview_safe_zone"
         const val KEY_CROSSHAIR = "preview_crosshair"
         const val KEY_FRAMING_GRID = "framing_grid"
+        const val KEY_TALLY = "tally"
         const val KEY_AUTO_HIDE_HUD = "auto_hide_hud"
         const val KEY_STAY_ON_DEFAULT = "stay_on_default"
         const val KEY_REPLAY_TOUR_PENDING = "replay_tour_pending"

@@ -817,6 +817,14 @@
         android:clickable="true"
         android:focusable="true" />
 
+    <!-- Draw above the dim overlay without intercepting its wake gesture. -->
+    <View
+        android:id="@+id/tallyBorder"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clickable="false"
+        android:visibility="gone" />
+
     <TextView
         android:id="@+id/safetyBadge"
         android:layout_width="wrap_content"

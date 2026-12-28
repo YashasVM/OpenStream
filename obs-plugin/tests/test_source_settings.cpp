@@ -13,6 +13,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <vector>
 
 using openstream_test::require;
 
@@ -41,6 +42,7 @@ struct ReleaseProbe {
   int listener = -1;
   int port = 0;
   std::string response_body = "{\"ok\":true}";
+  std::vector<std::string> requests;
   std::promise<std::string> request;
   std::thread worker;
 };
@@ -77,8 +79,8 @@ void start_control_probe(ReleaseProbe &probe,
   require(::listen(probe.listener, 4) == 0, "could not listen for release probe");
 
   const int listener = probe.listener;
-  probe.worker = std::thread([listener, expected_requests, &request = probe.request, builder = std::move(response_builder)] {
-    std::string first_received;
+  probe.worker = std::thread([listener, expected_requests, &probe, builder = std::move(response_builder)] {
+    auto &requests = probe.requests;
     for (int i = 0; i < expected_requests; ++i) {
       sockaddr_in peer = {};
       socklen_t peer_length = sizeof(peer);
@@ -86,7 +88,7 @@ void start_control_probe(ReleaseProbe &probe,
                                   reinterpret_cast<sockaddr *>(&peer),
                                   &peer_length);
       if (client < 0) {
-        if (i == 0) request.set_value({});
+        probe.request.set_value({});
         return;
       }
 
@@ -110,19 +112,18 @@ void start_control_probe(ReleaseProbe &probe,
       }
 
       const std::string body = builder(received);
+      const std::string status = body.empty() ? "503 Service Unavailable" : "200 OK";
       const std::string response =
-          "HTTP/1.1 200 OK\r\n"
+          "HTTP/1.1 " + status + "\r\n"
           "Content-Type: application/json\r\n"
           "Content-Length: " + std::to_string(body.size()) + "\r\n"
           "Connection: close\r\n"
           "\r\n" + body;
       ::send(client, response.data(), response.size(), 0);
       ::close(client);
-      if (i == 0) {
-        first_received = std::move(received);
-      }
+      requests.push_back(std::move(received));
     }
-    request.set_value(std::move(first_received));
+    probe.request.set_value(requests.front());
   });
 }
 
@@ -178,9 +179,45 @@ void test_async_camera_status_loads_phone_lenses_and_zoom_range() {
   context->camera_controls->stop();
 }
 
+void test_tally_retries_failed_program_update() {
+  ReleaseProbe probe;
+  start_control_probe(probe, [attempt = 0](const std::string &) mutable {
+    return ++attempt == 3 ? "" : R"({"ok":true})";  // First Program POST gets HTTP 503.
+  }, 4);
+  OpenStreamSource context;
+  PhoneDevice phone;
+  phone.host = "127.0.0.1";
+  phone.control_port = probe.port;
+  phone.reservation_token = "source-a-token";
+  context.tally_phone = phone;
+  context.tally = std::make_shared<TallyState>();
+  auto refresh = [&](Tally state) {
+    context.desired_tally = state;
+    flush_tally_locked(&context);
+    // FIFO barrier keeps each simulated dock refresh after HTTP completion.
+    std::promise<void> done;
+    check(context.camera_controls->post([&] { done.set_value(); }));
+    check(done.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+  };
+  refresh(Tally::Preview);
+  check(context.tally->confirmed == Tally::Preview);
+  refresh(Tally::Program);
+  check(!context.tally->confirmed);
+  refresh(Tally::Program);
+  check(context.tally->confirmed == Tally::Program);
+  context.camera_controls->stop();
+  probe.worker.join();
+  ::close(probe.listener);
+  check(probe.requests.size() == 4);
+  for (int i : {2, 3}) {
+    check(probe.requests[i].starts_with("POST /tally HTTP/1.1"));
+    check(probe.requests[i].find(R"("state":"program")") != std::string::npos);
+  }
+}
+
 void test_worker_releases_reservation_on_exit() {
   ReleaseProbe probe;
-  start_release_probe(probe);
+  start_release_probe(probe, /*expected_requests=*/2);
   std::future<std::string> request = probe.request.get_future();
 
   OpenStreamSource context;
@@ -197,14 +234,20 @@ void test_worker_releases_reservation_on_exit() {
                     kTransportAuto);
 
   const auto wait_result = request.wait_for(std::chrono::seconds(3));
-  const std::string captured = wait_result == std::future_status::ready ? request.get() : "";
   context.camera_controls->stop();
   probe.worker.join();
   ::close(probe.listener);
 
   require(wait_result == std::future_status::ready,
           "worker exit left the phone reservation without a release request");
-  require(captured.find("POST /release HTTP/1.1") != std::string::npos,
+  require(probe.requests.size() == 2, "expected a tally reset followed by release");
+  const auto &reset = probe.requests[0];
+  require(reset.starts_with("POST /tally HTTP/1.1") &&
+              reset.find(R"("state":"off")") != std::string::npos &&
+              reset.find(R"("reservationToken":"source-a-token")") != std::string::npos,
+          "worker exit did not send an authenticated tally reset first");
+  const auto &captured = probe.requests[1];
+  require(captured.starts_with("POST /release HTTP/1.1"),
           "worker exit sent the wrong reservation control request");
   require(captured.find("sourceInstanceId\":\"source-a\"") != std::string::npos,
           "release request lost the source identity");
@@ -515,6 +558,7 @@ int main() {
   test_hdr_preserves_ten_bit_output();
   test_receiver_session_negotiation();
   test_converter_survives_format_changes();
+  test_tally_retries_failed_program_update();
   test_worker_releases_reservation_on_exit();
 
   require(std::string(openstream_source_info.id) == "shin_phone_source",
