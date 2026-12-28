@@ -634,6 +634,14 @@ class Camera2Controller(
         }
     }
 
+    /** Moves the open camera to the current preview surface without stopping the encoder. */
+    fun refreshPreviewOutput() {
+        synchronized(lifecycleLock) {
+            // Exclusive modes have no preview output to replace.
+            if (camera != null && !exclusiveStreamingOutput) createSession()
+        }
+    }
+
     fun stopStreaming() {
         synchronized(lifecycleLock) {
             streamingSurface = null
