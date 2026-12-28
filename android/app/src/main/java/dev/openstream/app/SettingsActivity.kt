@@ -95,6 +95,7 @@ class SettingsActivity : Activity() {
             safetySwitch.isChecked = prefs.getBoolean(KEY_SAFETY, true)
             toggle("Hide controls after 6 seconds", KEY_AUTO_HIDE_HUD, true)
             toggle("Keep screen on by default", KEY_STAY_ON_DEFAULT, false)
+            toggle("Show tally lights from OBS", KEY_TALLY, true)
             toggle("Vibrate on touch", KEY_HAPTICS, true)
         }
 
@@ -443,6 +444,7 @@ class SettingsActivity : Activity() {
         const val KEY_SAFE_ZONE = "preview_safe_zone"
         const val KEY_CROSSHAIR = "preview_crosshair"
         const val KEY_FRAMING_GRID = "framing_grid"
+        const val KEY_TALLY = "tally"
         const val KEY_AUTO_HIDE_HUD = "auto_hide_hud"
         const val KEY_STAY_ON_DEFAULT = "stay_on_default"
         const val KEY_HAPTICS = "touch_vibration"

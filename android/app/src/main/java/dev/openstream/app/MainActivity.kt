@@ -6,6 +6,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -56,6 +57,7 @@ import dev.openstream.app.audio.MicOnlyService
 import dev.openstream.app.camera.Camera2Controller
 import dev.openstream.app.camera.CameraLens
 import dev.openstream.app.control.CameraControlServer
+import dev.openstream.app.control.Tally
 import dev.openstream.app.control.MicOnlySwitchResult
 import dev.openstream.app.deck.CameraParams
 import dev.openstream.app.deck.ControlDeck
@@ -140,6 +142,8 @@ class MainActivity : Activity() {
     private lateinit var micOnlyLevel: TextView
     private lateinit var micOnlyWave: WaveView
     private lateinit var deck: ControlDeck
+    private lateinit var tallyBorder: View
+    private var tallyEnabled = true
     private lateinit var screenOffOverlay: View
     private lateinit var identifyOverlay: TextView
     private lateinit var topControls: View
@@ -239,6 +243,10 @@ class MainActivity : Activity() {
     @Volatile private var activeTargetName: String? = null
     @Volatile private var phoneServerRunning = false
     @Volatile private var phoneConnected = false
+        set(value) {
+            field = value
+            if (!value && ::controlServer.isInitialized) controlServer.resetTally()
+        }
     @Volatile private var firstMediaFrameSent = false
     @Volatile private var audioSilencedBySystem = false
     @Volatile private var selectedObsHost: String? = null
@@ -557,6 +565,9 @@ class MainActivity : Activity() {
                     } else true
                 }
             },
+            onTallyChanged = {
+                activeUiInstance?.let { ui -> ui.runOnUiThread { ui.renderTally() } }
+            },
             onIdentify = { label, subtitle ->
                 activeUiInstance?.let { ui -> ui.runOnUiThread { ui.showIdentifyOverlay(label, subtitle) } }
             },
@@ -656,6 +667,8 @@ class MainActivity : Activity() {
         mainHandler.post(safetyTicker)
         // Reload listening port and video quality from settings if changed
         val settingsPrefs = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+        tallyEnabled = settingsPrefs.getBoolean(SettingsActivity.KEY_TALLY, true)
+        renderTally()
         val savedPort = settingsPrefs.getInt(SettingsActivity.KEY_LISTENING_PORT, currentPort)
         if (savedPort != currentPort && savedPort in 1024..65535) {
             changePort(savedPort)
@@ -1060,6 +1073,7 @@ class MainActivity : Activity() {
         deck = findViewById(R.id.controlDeck)
         deck.actions = deckActions
         deck.onZoomAgain = ::nextLens
+        tallyBorder = findViewById(R.id.tallyBorder)
         screenOffOverlay = findViewById(R.id.screenOffOverlay)
         identifyOverlay = findViewById(R.id.identifyOverlay)
         topControls = findViewById(R.id.topControls)
@@ -3003,6 +3017,7 @@ class MainActivity : Activity() {
                             uiNow.activeTargetName = liveTargetName
                             uiNow.runOnUiThread {
                                 if (!uiNow.isListenerActive(generation)) return@runOnUiThread
+                                uiNow.renderTally()
                                 uiNow.statusText.text = if (currentMicOnly) "Starting microphone…" else "Starting camera…"
                                 uiNow.statusDetail.text = if (currentMicOnly) {
                                     "Audio-only · connecting microphone to $liveTargetName"
@@ -3442,6 +3457,7 @@ class MainActivity : Activity() {
         cancelReservationRelease()
         reservationState.clear()
         wentLive = false
+        controlServer.resetTally()
         if (streamConfig.requiresUsb) streamClient.disconnect()
         highRoute = null
         pendingHighRoute = null
@@ -3823,6 +3839,23 @@ class MainActivity : Activity() {
 
     // ─────────────────────────── Display off (screen off while streaming) ───────────────────────────
 
+    private fun renderTally() {
+        if (!::controlServer.isInitialized || !::tallyBorder.isInitialized) return
+        val state = if (tallyEnabled && phoneConnected) controlServer.tally else Tally.OFF
+        if (state == Tally.OFF) {
+            tallyBorder.visibility = View.GONE
+            return
+        }
+        val program = state == Tally.PROGRAM
+        tallyBorder.background = GradientDrawable().apply {
+            setStroke((resources.displayMetrics.density * 5).toInt(),
+                if (program) 0xFFFF3030.toInt() else 0xFF26EF76.toInt())
+        }
+        tallyBorder.contentDescription = if (program) "OBS Program" else "OBS Preview"
+        tallyBorder.alpha = if (displayOff) 0.45f else 1f
+        tallyBorder.visibility = View.VISIBLE
+    }
+
     private fun updateFramingVisibility() {
         framingGrid.visibility = if (framingGrid.enabledGuides && !displayOff && !screenCaptureActive) {
             View.VISIBLE
@@ -3833,6 +3866,7 @@ class MainActivity : Activity() {
 
     private fun toggleDisplayOff() {
         displayOff = !displayOff
+        renderTally()
         findViewById<TextView>(R.id.safetyBadge).visibility = View.GONE
         updateFramingVisibility()
         if (displayOff) {

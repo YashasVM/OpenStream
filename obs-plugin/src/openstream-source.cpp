@@ -1184,6 +1184,10 @@ struct OpenStreamSource {
   bool enabled = false;
   std::atomic<bool> listener_running = false;
   std::atomic<bool> phone_connected = false;
+  std::mutex tally_mutex;
+  Tally desired_tally = Tally::Off;
+  std::shared_ptr<TallyState> tally;
+  std::optional<PhoneDevice> tally_phone;
   std::atomic<bool> slot_busy = false;
   std::atomic<bool> stop_requested = false;
   std::atomic<bool> renegotiate_requested = false;
@@ -1366,6 +1370,33 @@ bool send_control_command(const std::string &host, int port,
                           std::string *response_body_out = nullptr,
                           std::string *error_body_out = nullptr);
 std::optional<PhoneDevice> control_phone(OpenStreamSource *ctx);
+
+std::string tally_body(Tally state, const std::string &token) {
+  return std::string("{\"state\":\"") + tally_name(state) +
+         "\",\"reservationToken\":\"" + json_escape(token) + "\"}";
+}
+
+bool send_tally(const PhoneDevice &phone, Tally state) {
+  const auto &host = phone.host;
+  const int port = phone.control_port;
+  const auto body = tally_body(state, phone.reservation_token);
+  return send_control_command(host, port, "/tally", body);
+}
+
+// Caller holds tally_mutex. Never target an unreserved/manual SRT address.
+void flush_tally_locked(OpenStreamSource *ctx) {
+  if (!ctx->tally_phone) return;
+  ctx->tally->desired = ctx->desired_tally;
+  ctx->tally->flush([&] {
+    // Drop queued updates if the media connection ends before they run.
+    std::weak_ptr<TallyState> session = ctx->tally;
+    return ctx->camera_controls->post([session, phone = *ctx->tally_phone] {
+      if (auto tally = session.lock()) {
+        tally->deliver([&](Tally state) { return send_tally(phone, state); });
+      }
+    });
+  });
+}
 
 bool queue_control_command(OpenStreamSource *ctx, const std::string &path,
                            const std::string &body) {
@@ -1917,7 +1948,11 @@ void queue_release_phone(OpenStreamSource *ctx, const PhoneDevice &phone) {
   const std::string source_instance_id = ctx->instance_id;
   const std::string reservation_token = phone.reservation_token;
   const bool queued = client->post_urgent(
-      [host, port, source_instance_id, reservation_token] {
+      [host, port, source_instance_id, reservation_token, reset = true]() mutable {
+        if (reset) {
+          reset = false;
+          send_control_command(host, port, "/tally", tally_body(Tally::Off, reservation_token));
+        }
         const std::string body =
             "{\"sourceInstanceId\":\"" + json_escape(source_instance_id) +
             "\",\"reservationToken\":\"" + json_escape(reservation_token) + "\"}";
@@ -3627,11 +3662,28 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
            audio_par->ch_layout.nb_channels);
     }
 
+    {
+      std::lock_guard<std::mutex> lock(ctx->tally_mutex);
+      ctx->tally_phone = reserved_phone;
+      ctx->tally = std::make_shared<TallyState>();
+      flush_tally_locked(ctx);
+    }
     uint64_t reconnect_attempt_audio_frames = 0;
     const uint64_t reconnect_attempt_video_frames =
         decode_packets(ctx, format_ctx.get(), video_stream_index, &video_decoder_ctx,
                        &video_hw_state, audio_stream_index, audio_decoder_ctx.get(),
                        &reconnect_attempt_audio_frames);
+    {
+      std::lock_guard<std::mutex> lock(ctx->tally_mutex);
+      // A reconnect holds its reservation. Normal stop resets in the urgent release.
+      if (!ctx->stop_requested.load() && ctx->tally_phone) {
+        ctx->camera_controls->post([phone = *ctx->tally_phone] {
+          send_tally(phone, Tally::Off);
+        });
+      }
+      ctx->tally.reset();
+      ctx->tally_phone.reset();
+    }
     ctx->phone_connected = false;
     const bool renegotiating = ctx->renegotiate_requested.exchange(false);
     {
@@ -4278,6 +4330,14 @@ auto forward_to_camera(obs_source_t *source, Fn &&fn)
     return fn(empty);
   }
   return fn(lookup_source_context(source));
+}
+
+void openstream_set_tally(obs_source_t *source, Tally state) {
+  const auto owned = lookup_source_context(source);
+  if (!owned) return;
+  std::lock_guard<std::mutex> lock(owned->tally_mutex);
+  owned->desired_tally = state;
+  flush_tally_locked(owned.get());
 }
 
 namespace {
