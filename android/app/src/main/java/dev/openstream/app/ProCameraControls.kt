@@ -20,7 +20,43 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import dev.openstream.app.camera.Camera2Controller
+import dev.openstream.app.camera.OrientationLock
 import java.util.Locale
+
+internal fun bindFrameControls(row: LinearLayout, camera: Camera2Controller) {
+    val context = row.context
+    val settings = camera.frameSettings
+    row.removeAllViews()
+    fun choice(label: String, selected: Boolean, action: () -> Unit) {
+        val button = TextView(context).apply {
+            text = label
+            textSize = 13f
+            gravity = Gravity.CENTER
+            isSelected = selected
+            setBackgroundResource(R.drawable.bg_lens_item)
+            setTextColor(context.getColor(if (selected) R.color.os_accent_on else R.color.os_text_secondary))
+            isFocusable = true
+            setOnClickListener {
+                action()
+                bindFrameControls(row, camera)
+            }
+        }
+        row.addView(button, LinearLayout.LayoutParams(0, MATCH_PARENT, if (label == "Mirror") 1.4f else 1f))
+    }
+    if (!camera.supportsFrameTransform) {
+        row.addView(TextView(context).apply {
+            text = "Rotation and mirror unavailable for this capture mode"
+            setTextColor(context.getColor(R.color.os_text_secondary))
+        })
+        return
+    }
+    for (mode in OrientationLock.entries) {
+        choice(mode.degrees?.let { "$it°" } ?: "Auto", settings.orientation == mode) {
+            camera.setFrameSettings(orientation = mode)
+        }
+    }
+    choice("Mirror", settings.mirror) { camera.setFrameSettings(mirror = !settings.mirror) }
+}
 
 /** Uses the active lens capabilities every time the frosted Pro Controls sheet opens. */
 internal fun showProCameraControls(context: Context, camera: Camera2Controller) {
@@ -157,6 +193,10 @@ internal fun showProCameraControls(context: Context, camera: Camera2Controller) 
     }
 
     // ── Exposure ──
+    val frameRow = LinearLayout(context)
+    section("Orientation").addView(frameRow, LinearLayout.LayoutParams(MATCH_PARENT, dp(44)))
+    bindFrameControls(frameRow, camera)
+
     val exposurePanel = section("01 · Exposure")
     val evReadout = exposurePanel.label(
         String.format(Locale.ROOT, "EV · %+.1f", state.exposureCompensation * caps.exposureStep),

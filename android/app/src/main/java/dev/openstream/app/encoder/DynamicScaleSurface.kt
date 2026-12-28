@@ -1,6 +1,9 @@
 package dev.openstream.app.encoder
 
 import android.graphics.SurfaceTexture
+import dev.openstream.app.camera.FrameTransform
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -37,6 +40,7 @@ class DynamicScaleSurface(
     private val captureWidth: Int,
     private val captureHeight: Int,
     private val sensorUsesRealtimeClock: Boolean = true,
+    private val frameTransform: () -> FrameTransform = { FrameTransform() },
 ) {
     private val released = AtomicBoolean(false)
     private val outputPaused = AtomicBoolean(false)
@@ -60,6 +64,10 @@ class DynamicScaleSurface(
     private var aTexCoordLoc: Int = -1
     private var uTexMatrixLoc: Int = -1
     private val texMatrix = FloatArray(16)
+    private var appliedTransform: FrameTransform? = null
+    private val coordinates = floatBufferOf(*FloatArray(8))
+    private var viewportWidth = 0
+    private var viewportHeight = 0
 
     private var surfaceTexture: SurfaceTexture? = null
     @Volatile private var cameraInputSurface: Surface? = null
@@ -256,8 +264,24 @@ class DynamicScaleSurface(
         check(EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
             "eglMakeCurrent(encoder) failed"
         }
+        appliedTransform = null
         outputWidth = width
         outputHeight = height
+    }
+
+    private fun updateGeometry(transform: FrameTransform) {
+        if (transform == appliedTransform) return
+        val (w, h) = transform.fit(captureWidth.toFloat() / captureHeight, outputWidth.toFloat() / outputHeight)
+        viewportWidth = (outputWidth * w).roundToInt()
+        viewportHeight = (outputHeight * h).roundToInt()
+        coordinates.clear()
+        // GL triangle strip starts at bottom left. Sensor coordinates start at top left.
+        for (y in 1 downTo 0) for (x in 0..1) {
+            val (u, v) = checkNotNull(transform.sensorPoint(x.toFloat(), y.toFloat()))
+            coordinates.put(u).put(v)
+        }
+        coordinates.rewind()
+        appliedTransform = transform
     }
 
     private fun drawLatestFrameOnGlThread() {
@@ -268,7 +292,22 @@ class DynamicScaleSurface(
             st.updateTexImage()
             if (outputPaused.get() || encoderEglSurface == EGL14.EGL_NO_SURFACE) return
             st.getTransformMatrix(texMatrix)
-            GLES20.glViewport(0, 0, outputWidth, outputHeight)
+            // Preserve the producer crop and remove any HAL rotation, reflection and GL Y flip.
+            // The quad already samples in raw top-left sensor coordinates.
+            for (axis in 0..1) {
+                val dx = texMatrix[axis]
+                val dy = texMatrix[axis + 4]
+                texMatrix[12 + axis] += minOf(0f, dx) + minOf(0f, dy)
+                texMatrix[axis] = if (axis == 0) abs(dx) + abs(dy) else 0f
+                texMatrix[axis + 4] = if (axis == 1) abs(dx) + abs(dy) else 0f
+            }
+            updateGeometry(frameTransform())
+            if (viewportWidth != outputWidth || viewportHeight != outputHeight) {
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            }
+            GLES20.glViewport((outputWidth - viewportWidth) / 2, (outputHeight - viewportHeight) / 2,
+                viewportWidth, viewportHeight)
             if (flashFramesRemaining.getAndUpdate { if (it > 0) it - 1 else 0 } > 0) {
                 GLES20.glClearColor(1.0f, 1.0f, 1.0f, 1.0f)
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -280,7 +319,7 @@ class DynamicScaleSurface(
                 GLES20.glEnableVertexAttribArray(aPositionLoc)
                 GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, QUAD_POSITIONS)
                 GLES20.glEnableVertexAttribArray(aTexCoordLoc)
-                GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, QUAD_TEXCOORDS)
+                GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, coordinates)
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             }
             val ptsNs = if (sensorUsesRealtimeClock && st.timestamp > 0L) {
@@ -357,12 +396,6 @@ class DynamicScaleSurface(
             -1f, -1f,
             1f, -1f,
             -1f, 1f,
-            1f, 1f,
-        )
-        private val QUAD_TEXCOORDS: FloatBuffer = floatBufferOf(
-            0f, 0f,
-            1f, 0f,
-            0f, 1f,
             1f, 1f,
         )
 

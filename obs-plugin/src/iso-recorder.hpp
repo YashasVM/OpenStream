@@ -1,6 +1,7 @@
 #pragma once
 
 #include "iso-recorder-utils.hpp"
+#include "iso-timeline.hpp"
 #include "openstream-control-api.hpp"
 
 #include <atomic>
@@ -69,6 +70,7 @@ class IsoRecorder {
     AVPacket *pkt = nullptr;
     bool is_video = false;
     uint64_t generation = 0;
+    int64_t offset_us = 0;
   };
 
   struct StreamTemplate {
@@ -78,6 +80,8 @@ class IsoRecorder {
     int video_tb_den = 90000;
     int audio_tb_num = 1;
     int audio_tb_den = 90000;
+    int fps_num = 0;
+    int fps_den = 0;
     bool valid = false;
 
     void clear();
@@ -92,7 +96,7 @@ class IsoRecorder {
                                       const StreamTemplate &tmpl,
                                       uint64_t generation);
   void close_output_file_writer();
-  void write_packet_writer(AVPacket *pkt,
+  void write_packet_writer(AVPacket *pkt, int64_t offset_us,
                            bool is_video,
                            const OpenStreamIsoRecordConfig &cfg,
                            const std::string &camera_label,
@@ -141,6 +145,8 @@ class IsoRecorder {
   int64_t last_out_audio_dts_ = kNoPts;
   std::string active_output_path_;
   IsoTimestampRebaser rebaser_;
+  std::shared_ptr<IsoTimeline> active_timeline_;
+  IsoClip active_clip_;
 };
 
 }  // namespace openstream::iso

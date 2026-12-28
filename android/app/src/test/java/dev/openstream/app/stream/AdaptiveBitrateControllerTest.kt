@@ -26,6 +26,34 @@ class AdaptiveBitrateControllerTest {
         queueDroppedFrames = queueDrops,
     )
 
+    @Test fun congestionCutsTheThermallyLimitedOutputAndSurvivesCooling() {
+        val max = 8_000_000
+        val policy = ThermalSafety()
+        val video = SafetyBitrate(max)
+        val control = AdaptiveBitrateController(max)
+        val applied = mutableListOf<Int>()
+        control.evaluate(sample(0), 0)
+        policy.sample(4, null, null, 100)
+        assertTrue(video.limit(policy.bitrateCap(max, true), applied::add))
+
+        val decision = control.evaluate(sample(1, srtDrops = 1), 300, video.cap)
+        assertEquals(1_000_000, decision.bitrate)
+        assertTrue(video.request(requireNotNull(decision.bitrate), applied::add))
+        assertTrue(video.limit(null, applied::add))
+        assertEquals(listOf(2_000_000, 1_000_000), applied)
+        assertEquals(1_700_000, control.congestionCeilingBitrate)
+    }
+
+    @Test fun capDuringProbePreventsRollbackAboveActualOutput() {
+        val control = AdaptiveBitrateController(8_000_000, initialBitrate = 4_000_000)
+        for (i in 0..6) control.evaluate(sample(i), i * 250L)
+        assertTrue(control.currentBitrate > 4_000_000)
+        val busy = sample(9).copy(sendBufferMs = 100.0)
+        assertEquals(1_440_000, control.evaluate(busy, 2250, 2_000_000).bitrate)
+        for (i in 10..60) control.evaluate(sample(i), i * 250L, 2_000_000)
+        assertEquals(2_000_000, control.currentBitrate)
+    }
+
     @Test fun severeCongestionCutsImmediatelyAndRecoversQuickly() {
         val control = AdaptiveBitrateController(4_000_000)
         assertNull(control.update(sample(0, true), 0))

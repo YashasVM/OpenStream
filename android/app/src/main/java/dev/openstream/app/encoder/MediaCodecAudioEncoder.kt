@@ -14,6 +14,8 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Process
 import android.util.Log
+import dev.openstream.app.audio.AudioRouting
+import dev.openstream.app.audio.PcmProcessor
 import java.nio.ByteBuffer
 import kotlin.math.max
 
@@ -32,6 +34,9 @@ class MediaCodecAudioEncoder(
     private val context = context.applicationContext
     private var codec: MediaCodec? = null
     private var audioRecord: AudioRecord? = null
+    private var routing: AudioRouting? = null
+    @Volatile internal var meter: PcmProcessor? = null
+        private set
     private var captureThread: Thread? = null
     @Volatile private var captureGeneration = 0L
     private val lifecycleLock = Any()
@@ -83,7 +88,11 @@ class MediaCodecAudioEncoder(
 
             val recorder = createRecorder(channelConfig, bufferSize)
             audioRecord = recorder
+            val processor = PcmProcessor(sampleRate, channelCount)
+            routing = AudioRouting(context, recorder, processor)
+            routing?.start()
             recorder.startRecording()
+            meter = processor
 
             val generation = synchronized(deliveryLock) {
                 val nextGeneration = captureGeneration + 1
@@ -125,8 +134,8 @@ class MediaCodecAudioEncoder(
                                 onSilenceStateChanged?.invoke(silencedNow)
                             }
                         }
-                        if (bytesRead > 0 && muted) pcmBuffer.fill(0, 0, bytesRead)
                         if (bytesRead > 0) {
+                            processor.process(pcmBuffer, bytesRead, muted)
                             val samplesRead = bytesRead / bytesPerSampleFrame()
                             val inputIndex = encoder.dequeueInputBuffer(10_000)
                             if (captureGeneration != generation) break
@@ -187,6 +196,9 @@ class MediaCodecAudioEncoder(
         synchronized(deliveryLock) {
             captureGeneration += 1
         }
+        meter = null
+        runCatching { routing?.close() }
+        routing = null
         val recorder = audioRecord
         audioRecord = null
         runCatching { recorder?.stop() }

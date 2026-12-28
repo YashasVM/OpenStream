@@ -10,6 +10,18 @@ SRT_CLIENT = Path(
 )
 
 
+def test_audio_routing_and_processing_follow_recorder_lifetime():
+    source = AUDIO_ENCODER.read_text(encoding="utf-8")
+    start = block_after(source, "fun start()")
+    stop = block_after(source, "fun stop()")
+    assert start.index("routing?.start()") < start.index("recorder.startRecording()")
+    assert stop.index("routing?.close()") < stop.index("recorder?.release()")
+    assert start.index("recorder.read(") < start.index(
+        "processor.process(pcmBuffer, bytesRead, muted)"
+    ) < start.index("inputBuffer.put(pcmBuffer, 0, bytesRead)")
+    assert "meter = null" in stop
+
+
 def test_audio_capture_generation_serializes_invalidation_with_delivery():
     source = AUDIO_ENCODER.read_text(encoding="utf-8")
 

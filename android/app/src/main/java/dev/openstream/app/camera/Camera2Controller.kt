@@ -43,15 +43,8 @@ data class CameraControlState(
 )
 
 internal fun previewFocusPoint(x: Float, y: Float, sensorOrientation: Int, displayRotationDegrees: Int, frontFacing: Boolean): Pair<Float, Float>? {
-    if (!x.isFinite() || !y.isFinite() || x !in 0f..1f || y !in 0f..1f) return null
-    val rotation = ((sensorOrientation + (if (frontFacing) displayRotationDegrees else -displayRotationDegrees)) % 360 + 360) % 360
-    val px = if (frontFacing) 1f - x else x
-    return when (rotation) {
-        90 -> y to (1f - px)
-        180 -> (1f - px) to (1f - y)
-        270 -> (1f - y) to px
-        else -> px to y
-    }
+    return FrameSettings(mirror = frontFacing).resolve(sensorOrientation, -displayRotationDegrees, frontFacing)
+        .sensorPoint(x, y)
 }
 
 internal fun selectPreferredLogicalBackCameraId(
@@ -125,6 +118,8 @@ class Camera2Controller(
     private val targetFps: Int = 30,
     /** Extra reopen attempts after an in-use error (e.g. another screen still releasing the camera). */
     private val inUseRetryDelaysMs: List<Long> = emptyList(),
+    private val preparePreviewBuffer: () -> Unit = {},
+    private val isScreenCaptureActive: () -> Boolean = { false },
 ) {
     private val appContext = context.applicationContext
     private val cameraManager: CameraManager? =
@@ -201,8 +196,28 @@ class Camera2Controller(
     private var meteringRegion: MeteringRectangle? = null
     private var afModes = emptyList<Int>()
     private var aeRegionsAvailable = false
-    private var sensorOrientation = 0
-    private var frontFacing = false
+    @Volatile var frameSettings = FrameSettings()
+        private set
+    @Volatile var cameraTransformsAvailable = false
+    val supportsFrameTransform: Boolean
+        get() = frameTransformsSupported(cameraTransformsAvailable, isScreenCaptureActive())
+    @Volatile var frameTransform = FrameTransform()
+    var onFrameSettingsChanged: (() -> Unit)? = null
+
+    fun resetFrameTransformSupport() = synchronized(lifecycleLock) {
+        cameraTransformsAvailable = false
+        frameSettings = FrameSettings()
+        frameTransform = FrameTransform()
+        onFrameSettingsChanged?.invoke()
+    }
+
+    fun setFrameSettings(orientation: OrientationLock? = null, mirror: Boolean? = null): Boolean = synchronized(lifecycleLock) {
+        if (!supportsFrameTransform) return@synchronized false
+        frameSettings = frameSettings.updated(orientation, mirror)
+        onFrameSettingsChanged?.invoke()
+        true
+    }
+
     val controlCapabilities: CameraControlCapabilities get() = synchronized(lifecycleLock) { proCapabilities }
     val controlState: CameraControlState get() = synchronized(lifecycleLock) { proState }
 
@@ -235,9 +250,9 @@ class Camera2Controller(
         true
     }
 
-    fun focusAtPreview(x: Float, y: Float, displayRotationDegrees: Int = 0, previewAspectRatio: Float = 16f / 9f): Boolean = synchronized(lifecycleLock) {
+    fun focusAtPreview(x: Float, y: Float, previewAspectRatio: Float = 16f / 9f): Boolean = synchronized(lifecycleLock) {
         if (session == null || exclusiveStreamingOutput) return@synchronized false
-        val (sx, sy) = previewFocusPoint(x, y, sensorOrientation, displayRotationDegrees, frontFacing)
+        val (sx, sy) = frameTransform.sensorPoint(x, y)
             ?: return@synchronized false
         val sensor = sensorRect ?: return@synchronized false
         if (!previewAspectRatio.isFinite() || previewAspectRatio <= 0f) return@synchronized false
@@ -298,6 +313,7 @@ class Camera2Controller(
     }
 
     fun resetControls() = synchronized(lifecycleLock) {
+        setFrameSettings(OrientationLock.Auto, false)
         proState = CameraControlState()
         meteringRegion = null
         rebuildRepeatingRequest(CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
@@ -829,8 +845,6 @@ class Camera2Controller(
             Log.w(TAG, "Could not read characteristics for camera $cameraId", error)
             return
         }
-        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-        frontFacing = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
         afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty()
         val manualSensor = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
             ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
@@ -1012,6 +1026,7 @@ class Camera2Controller(
                     }
                 }
             }
+            if (!exclusiveStreamingOutput) preparePreviewBuffer()
             if (streamingHdr && Build.VERSION.SDK_INT >= 33) {
                 val chars = checkNotNull(cameraManager).getCameraCharacteristics(device.id)
                 check(chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
@@ -1152,8 +1167,16 @@ class Camera2Controller(
                     cropRight = crop.right,
                     cropBottom = crop.bottom,
                     streamAspectRatio = streamAspectRatio,
-                    mirrorHorizontal = false,
-                )
+                )?.let { face ->
+                    val transform = if (supportsFrameTransform) frameTransform else FrameTransform()
+                    val (w, h) = transform.fit(streamAspectRatio, streamAspectRatio)
+                    val (x1, y1) = transform.outputPoint(face.left, face.top)
+                    val (x2, y2) = transform.outputPoint(face.right, face.bottom)
+                    NormalizedFaceRect(
+                        .5f + (minOf(x1, x2) - .5f) * w, .5f + (minOf(y1, y2) - .5f) * h,
+                        .5f + (maxOf(x1, x2) - .5f) * w, .5f + (maxOf(y1, y2) - .5f) * h,
+                    )
+                }
             }
             if (HeroRoiMapper.hasMovedSignificantly(lastDispatchedFace, normalized)) {
                 lastDispatchedFace = normalized
