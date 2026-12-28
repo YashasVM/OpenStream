@@ -601,7 +601,7 @@ struct SrtUrl {
   std::string localInterface;
   std::string requiredPeer;
   // Android network that reaches OBS when it is not the default one.
-  net_handle_t networkHandle = NETWORK_UNSPECIFIED;
+  uint64_t networkHandle = 0;
   // Feature #4: Native libsrt 1.5.7 multi-path bonding (Wi-Fi + 5G/LTE).
   std::string bondingMode;
   std::string backupAddress;
@@ -935,7 +935,7 @@ class NativeSender {
         releaseAttemptSocket(socket, attempt);
         return false;
       }
-    } else if (parsed->networkHandle != NETWORK_UNSPECIFIED) {
+    } else if (parsed->networkHandle != 0) {
       sockaddr_in local{};
       local.sin_family = AF_INET;
       bindNetworkSocket(socket, *parsed, local);
@@ -1230,7 +1230,9 @@ class NativeSender {
   // Hotspots without internet are not the default network. Without this, replies
   // to OBS would leave over mobile data. Failure falls back to normal routing.
   bool bindNetworkSocket(int socket, const SrtUrl &url, const sockaddr_in &address) {
-    if (url.networkHandle == NETWORK_UNSPECIFIED) return false;
+#ifdef __ANDROID__
+    static_assert(sizeof(net_handle_t) == sizeof(url.networkHandle));
+    if (url.networkHandle == 0) return false;
     const int udp = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
     if (udp < 0) return false;
     if (android_setsocknetwork(url.networkHandle, udp) == 0 &&
@@ -1238,6 +1240,10 @@ class NativeSender {
         srt_bind_acquire(socket, udp) != SRT_ERROR) return true;
     ::close(udp);
     logInfo("Could not use the selected network; using Android's default route");
+#else
+    // Host tests compile this file without Android networks.
+    (void)socket, (void)url, (void)address;
+#endif
     return false;
   }
 
