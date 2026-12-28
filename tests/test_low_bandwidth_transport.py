@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from _helpers import read_text
+from _helpers import obs_source, read_text
 
 
 def test_native_sender_low_bandwidth_shedding_coalescing_and_rich_telemetry(tmp_path):
@@ -174,7 +174,7 @@ int main() {
 
 
 def test_obs_low_bandwidth_decoder_and_srt_options():
-    source = read_text("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     assert 'av_dict_set(&options, "probesize", "65536", 0);' in source
     assert 'av_dict_set(&options, "analyzeduration", "250000", 0);' in source
     assert 'av_dict_set(&options, "fpsprobesize", "0", 0);' in source
@@ -251,7 +251,7 @@ def test_capture_timestamp_sei_roundtrip_h264_and_hevc(tmp_path):
         pytest.skip("SEI round-trip test requires a C++ compiler")
 
     android_src = read_text("android/app/src/main/cpp/openstream_srt.cpp")
-    obs_src = read_text("obs-plugin/src/openstream-source.cpp")
+    obs_src = obs_source()
 
     mux_slice = android_src[android_src.index("enum class VideoCodec") : android_src.index("struct SrtUrl")]
     sei_start = obs_src.index("struct OpenStreamCaptureSei")
@@ -491,7 +491,7 @@ int main() {
 
 
 def test_advanced_features_1_3_4_5_7_contracts():
-    obs = read_text("obs-plugin/src/openstream-source.cpp")
+    obs = obs_source()
     dock = read_text("obs-plugin/src/openstream-dock.cpp")
     control = read_text("android/app/src/main/java/dev/openstream/app/control/CameraControlServer.kt")
     main = read_text("android/app/src/main/java/dev/openstream/app/MainActivity.kt")

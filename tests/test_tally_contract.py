@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from _helpers import obs_source
+
 
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT / "android/app/src/main"
@@ -9,7 +11,7 @@ OBS = ROOT / "obs-plugin/src"
 
 def test_tally_frontend_and_control_contract():
     dock = (OBS / "openstream-dock.cpp").read_text(encoding="utf-8")
-    source = (OBS / "openstream-source.cpp").read_text(encoding="utf-8")
+    source = obs_source()
     server = (APP / "control/CameraControlServer.kt").read_text(encoding="utf-8")
     for event in ("SCENE_CHANGED", "PREVIEW_SCENE_CHANGED", "STUDIO_MODE_ENABLED", "STUDIO_MODE_DISABLED"):
         assert f"OBS_FRONTEND_EVENT_{event}" in dock

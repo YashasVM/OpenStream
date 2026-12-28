@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from _helpers import ROOT, block_after, function_body, read_text as read
+from _helpers import block_after, function_body, obs_source, read_text as read, ROOT
 
 SERVER = Path(
     "android/app/src/main/java/dev/openstream/app/control/CameraControlServer.kt"
@@ -73,7 +73,7 @@ def test_reservation_renewal_invalidates_an_already_started_expiry() -> None:
 
 
 def test_reservation_release_is_bound_to_generation_token() -> None:
-    source = read("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     control = read("android/app/src/main/java/dev/openstream/app/control/CameraControlServer.kt")
 
     assert "std::string reservation_token" in source

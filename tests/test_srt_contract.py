@@ -1,13 +1,12 @@
 import re
 from pathlib import Path
 
-from _helpers import block_after
+from _helpers import block_after, obs_source
 
 SRT_CLIENT = Path(
     "android/app/src/main/java/dev/openstream/app/stream/SrtStreamClient.kt"
 )
 SRT_NATIVE = Path("android/app/src/main/cpp/openstream_srt.cpp")
-OBS_PLUGIN_SOURCE = Path("obs-plugin/src/openstream-source.cpp")
 SRT_PROBE = Path("tools/srt_timeout_probe.py")
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -343,7 +342,7 @@ def test_probe_cannot_block_on_unread_ffmpeg_stderr():
 
 
 def test_obs_srt_input_has_bounded_io_and_connect_timeouts():
-    source = OBS_PLUGIN_SOURCE.read_text(encoding="utf-8")
+    source = obs_source()
 
     assert "constexpr int64_t kSrtIoTimeoutUs = 4'500'000;" in source
     assert "constexpr int64_t kSrtConnectTimeoutMs = 2'000;" in source
