@@ -2,6 +2,7 @@
 
 #include "iso-recorder-utils.hpp"
 #include "iso-timeline.hpp"
+#include "iso-video-params.hpp"
 #include "openstream-control-api.hpp"
 
 #include <atomic>
@@ -35,14 +36,15 @@ class IsoRecorder {
   IsoRecorder &operator=(const IsoRecorder &) = delete;
 
   // Arm recording for this camera. If a stream is already open, recording
-  // begins on the next clean video keyframe. Thread-safe (may be called from
-  // UI or lifecycle threads).
+  // begins on the next clean video keyframe with known dimensions and
+  // complete codec parameter sets. Thread-safe (may be called from UI or
+  // lifecycle threads).
   bool start(const OpenStreamIsoRecordConfig &config,
              const std::string &camera_label);
 
   // Stop recording and finalize the container cleanly. Non-blocking for the
-  // live decode thread; joins the writer thread only if stop_and_join() is
-  // called on teardown.
+  // live decode thread; joins the writer thread only if shutdown() is called
+  // on teardown.
   void stop();
 
   // Finalize and join the writer thread (called from openstream_destroy).
@@ -52,6 +54,11 @@ class IsoRecorder {
   void on_stream_opened(const AVStream *video_stream,
                         const AVStream *audio_stream);
   void on_stream_closed();
+
+  // Optional fallback dimensions / audio format observed by the decoders when
+  // the MPEG-TS demuxer opened before stream probing saw parameters.
+  void on_video_dimensions(int width, int height);
+  void on_audio_format(int sample_rate, int channels);
 
   // Called by decode_packets() right after av_read_frame(). Never blocks on
   // disk I/O: drops recording packets if the bounded queue is full.
@@ -95,7 +102,10 @@ class IsoRecorder {
                                       int segment_index,
                                       const StreamTemplate &tmpl,
                                       uint64_t generation);
-  void close_output_file_writer();
+  void close_output_file_writer(bool increment_segment_if_written = false);
+  void reset_writer_stream_state();
+  void init_writer_params_from_template(const StreamTemplate &tmpl);
+  bool has_audio_params_writer(const StreamTemplate &tmpl) const;
   void write_packet_writer(AVPacket *pkt, int64_t offset_us,
                            bool is_video,
                            const OpenStreamIsoRecordConfig &cfg,
@@ -121,6 +131,10 @@ class IsoRecorder {
   std::atomic<uint64_t> bytes_written_{0};
   std::atomic<uint64_t> duration_ms_{0};
   std::atomic<uint64_t> dropped_packets_{0};
+  std::atomic<int> fallback_video_width_{0};
+  std::atomic<int> fallback_video_height_{0};
+  std::atomic<int> fallback_audio_sample_rate_{0};
+  std::atomic<int> fallback_audio_channels_{0};
 
   OpenStreamIsoRecordConfig config_;
   std::string camera_label_ = "Camera";
@@ -128,6 +142,7 @@ class IsoRecorder {
   std::string current_file_;
   std::string last_error_;
   uint64_t generation_ = 0;
+  uint64_t session_id_ = 0;
   int segment_index_ = 0;
 
   StreamTemplate stream_template_;
@@ -139,12 +154,22 @@ class IsoRecorder {
   AVBSFContext *aac_bsf_ = nullptr;
   int out_video_index_ = -1;
   int out_audio_index_ = -1;
+  int active_width_ = 0;
+  int active_height_ = 0;
   uint64_t active_generation_ = 0;
+  uint64_t active_session_id_ = 0;
   uint64_t prior_segments_duration_ms_ = 0;
   int64_t last_out_video_dts_ = kNoPts;
   int64_t last_out_audio_dts_ = kNoPts;
   std::string active_output_path_;
   IsoTimestampRebaser rebaser_;
+  VideoStreamParams local_video_params_;
+  AdtsAudioParams local_audio_params_;
+  bool pending_resolution_split_ = false;
+  bool pending_audio_split_ = false;
+  int64_t audio_wait_start_us_ = kNoPts;
+  int64_t audio_wait_start_steady_ns_ = 0;
+  IsoOpenBackoff open_backoff_;
   std::shared_ptr<IsoTimeline> active_timeline_;
   IsoClip active_clip_;
 };

@@ -22,6 +22,7 @@
 #include <QCryptographicHash>
 
 #include "async-control-client.hpp"
+#include "deferred-audio.hpp"
 #include "iso-recorder.hpp"
 #include "openstream-control-api.hpp"
 #include "media-clock.hpp"
