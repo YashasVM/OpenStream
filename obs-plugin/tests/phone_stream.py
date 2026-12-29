@@ -1,0 +1,177 @@
+"""Streams from a stand-in phone into the real OBS source, start to finish.
+
+The phone announces itself, accepts the reservation, sends H.264 and AAC over
+SRT with ffmpeg, drops off the network once, comes back, and is released.
+Usage: phone_stream.py <openstream-phone-stream-host>. Exits 77 to skip.
+"""
+
+import json
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SKIP = 77
+DISCOVERY_PORT = 51615
+
+
+def free_udp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+class Phone:
+    def __init__(self):
+        self.media_port = free_udp_port()
+        self.calls = []
+        self.limit_kbps = 0
+        self.owner = ""
+        self.started = time.monotonic()
+        self.sender = None
+        self.running = True
+        phone = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def reply(self, body):
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self.reply(phone.status())
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+                phone.calls.append((self.path, body))
+                self.reply(phone.handle(self.path, body))
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.announce, daemon=True).start()
+
+    def status(self):
+        elapsed_ms = int((time.monotonic() - self.started) * 1000)
+        return {
+            "bitrateLimitKbps": self.limit_kbps,
+            # A steady 8 Mbps.
+            "link": {"session": 1, "atMs": elapsed_ms, "bytes": elapsed_ms * 1000,
+                     "packets": elapsed_ms, "lost": 0, "rttMs": 4.5},
+        }
+
+    def handle(self, path, body):
+        if path == "/reserve":
+            self.owner = body["sourceInstanceId"]
+            return {"ok": True, "reservedBy": self.owner, "session": {
+                "codec": "video/avc", "width": 640, "height": 360, "fps": 30, "dynamicRange": "sdr"}}
+        if path == "/bitrate-limit":
+            self.limit_kbps = body["limitKbps"]
+        if path == "/release":
+            self.owner = ""
+        if path == "/mic-only":
+            return {"ok": True, "micOnly": body["enabled"]}
+        return {"ok": True}
+
+    def announce(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
+            while self.running:
+                beacon = {"type": "dev.shin.phone", "version": 1, "name": "Synthetic phone",
+                          "instanceId": "synthetic-phone", "listenerPort": self.media_port,
+                          "controlPort": self.server.server_port, "latencyMs": 80,
+                          "busy": bool(self.owner), "reservedBy": self.owner}
+                out.sendto(b"SHIN_PHONE/1 " + json.dumps(beacon).encode(), ("127.0.0.1", DISCOVERY_PORT))
+                time.sleep(0.3)
+
+    def start_camera(self):
+        self.sender = subprocess.Popen(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-re",
+             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
+             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-ac", "1", "-f", "mpegts",
+             f"srt://127.0.0.1:{self.media_port}?mode=listener&latency=80000"],
+            stdin=subprocess.DEVNULL)
+
+    def stop_camera(self):
+        if self.sender:
+            self.sender.kill()
+            self.sender.wait()
+
+    def count(self, path):
+        return sum(1 for called, _ in self.calls if called == path)
+
+
+class Host:
+    """The OBS side. [seen] is the newest report."""
+
+    def __init__(self, program):
+        self.seen = {}
+        self.process = subprocess.Popen([program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.process.stdout:
+            if line.startswith("{"):
+                self.seen = json.loads(line)
+
+    def wait(self, what, condition, seconds=15):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            assert self.process.poll() is None, f"the source crashed before {what}"
+            if self.seen and condition(self.seen):
+                return dict(self.seen)
+            time.sleep(0.05)
+        raise AssertionError(f"timed out waiting for {what}: {self.seen}")
+
+
+def main():
+    if not shutil.which("ffmpeg"):
+        print("ffmpeg is not installed")
+        return SKIP
+    protocols = subprocess.run(["ffmpeg", "-hide_banner", "-protocols"], capture_output=True, text=True).stdout
+    if "srt" not in protocols.split():
+        print("this ffmpeg has no SRT")
+        return SKIP
+
+    phone = Phone()
+    phone.start_camera()
+    host = Host(sys.argv[1])
+    try:
+        live = host.wait("video and audio", lambda s: s["video"] >= 45 and s["audio"] >= 48000)
+        assert live["width"] == 640, live
+        host.wait("link figures", lambda s: 7.5 < s["mbps"] < 8.5 and s["rtt"] == 4.5)
+        host.wait("the shared bitrate limit", lambda s: phone.limit_kbps == 6000)
+        token = next(body["reservationToken"] for path, body in phone.calls if path == "/reserve")
+
+        phone.stop_camera()
+        lost = host.wait("the drop to be noticed", lambda s: not s["connected"])
+        assert phone.count("/release") == 0, "a short drop gave the phone up"
+        phone.start_camera()
+        host.wait("video after the drop", lambda s: s["video"] >= lost["video"] + 45)
+        # A limit the phone already holds is not sent again.
+        assert phone.count("/bitrate-limit") == 1, phone.calls
+
+        host.process.stdin.close()
+        assert host.process.wait(timeout=10) == 0
+        releases = [body for path, body in phone.calls if path == "/release"]
+        assert releases and releases[-1]["reservationToken"] == token, phone.calls[-3:]
+        print("streamed, recovered and released", live, host.seen)
+        return 0
+    finally:
+        phone.running = False
+        phone.stop_camera()
+        if host.process.poll() is None:
+            host.process.kill()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

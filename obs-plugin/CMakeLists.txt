@@ -292,6 +292,19 @@ if (BUILD_TESTING AND UNIX AND NOT APPLE)
     target_compile_definitions(openstream-source-settings-tests PRIVATE OPENSTREAM_VERSION="${OPENSTREAM_VERSION}")
     add_test(NAME openstream-source-settings-tests COMMAND openstream-source-settings-tests)
 
+    # A stand-in phone streams into the real source over discovery, HTTP and SRT.
+    find_package(Python3 COMPONENTS Interpreter)
+    if (Python3_FOUND)
+        add_executable(openstream-phone-stream-host
+            tests/phone_stream_host.cpp src/async-control-client.cpp src/iso-recorder.cpp)
+        target_include_directories(openstream-phone-stream-host PRIVATE ${_plugin_includes})
+        target_link_libraries(openstream-phone-stream-host PRIVATE ${_plugin_libraries} Threads::Threads)
+        target_compile_definitions(openstream-phone-stream-host PRIVATE OPENSTREAM_VERSION="${OPENSTREAM_VERSION}")
+        add_test(NAME openstream-phone-stream COMMAND Python3::Interpreter
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/phone_stream.py $<TARGET_FILE:openstream-phone-stream-host>)
+        set_tests_properties(openstream-phone-stream PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+    endif()
+
     # The test provides its own cameras, so it does not link libobs.
     add_executable(openstream-camera-overview-tests tests/test_camera_overview.cpp src/camera-overview.cpp)
     target_include_directories(openstream-camera-overview-tests PRIVATE src ${_plugin_includes})
