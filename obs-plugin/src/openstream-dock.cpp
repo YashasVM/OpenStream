@@ -1657,7 +1657,9 @@ class OpenStreamDock final : public QWidget {
                          .arg(sources_.size())
                          .arg(formatDurationMs(max_duration_ms))
                          .arg(formatCompactBytes(total_bytes));
-      if (waiting_count > 0 && total_bytes == 0) {
+      if (!first_error.isEmpty()) {
+        text += QStringLiteral(" \u00b7 error: ") + first_error;
+      } else if (waiting_count > 0 && total_bytes == 0) {
         text += QStringLiteral(" \u00b7 waiting for keyframe");
       }
       iso_status_label_->setText(text);

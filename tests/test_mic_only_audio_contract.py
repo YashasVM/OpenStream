@@ -27,7 +27,8 @@ def test_obs_receiver_supports_audio_only_and_syncs_both_profile_states() -> Non
     assert "previous_audio_only" in source
     assert "const bool has_video = video_stream_index >= 0 && video_decoder_ctx != nullptr;" in source
     assert "const bool has_audio = audio_stream_index >= 0 && audio_decoder_ctx != nullptr;" in source
-    assert "if (!has_video && !has_audio)" in source
+    assert "const bool has_pending_audio = audio_stream_index >= 0 && audio_decoder_ctx == nullptr;" in source
+    assert "if (!has_video && !has_audio && !has_pending_audio)" in source
     assert 'set_slot_status(ctx, "Live (Audio Only)")' in source
     assert "obs_source_output_video(ctx->source, nullptr)" in source
     assert "requiresForeground" in source

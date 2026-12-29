@@ -265,7 +265,8 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       open_video_decoder(format_ctx.get(), &video_stream_index, &video_decoder_ctx,
                          ctx->active_hardware_decode ? &video_hw_state : nullptr,
                          /*stream_info_ready=*/true, expect_audio_only);
-      open_audio_decoder(format_ctx.get(), &audio_stream_index, &audio_decoder_ctx);
+      open_audio_decoder(format_ctx.get(), &audio_stream_index, &audio_decoder_ctx,
+                         video_stream_index);
     } else {
       blog(LOG_WARNING,
            "[OpenStream] Could not read stream info: %s",
@@ -274,7 +275,8 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
 
     const bool has_video = video_stream_index >= 0 && video_decoder_ctx != nullptr;
     const bool has_audio = audio_stream_index >= 0 && audio_decoder_ctx != nullptr;
-    if (!has_video && !has_audio) {
+    const bool has_pending_audio = audio_stream_index >= 0 && audio_decoder_ctx == nullptr;
+    if (!has_video && !has_audio && !has_pending_audio) {
       ctx->phone_connected = false;
       const bool renegotiating = ctx->renegotiate_requested.exchange(false);
       {
@@ -311,7 +313,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
            codecpar->width,
            codecpar->height,
            avcodec_get_name(codecpar->codec_id),
-           has_audio ? " + audio" : "");
+           has_audio ? " + audio" : (has_pending_audio ? " + pending audio" : ""));
     } else {
       obs_source_output_video(ctx->source, nullptr);
       set_slot_status(ctx, "Receiving audio");
@@ -333,7 +335,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     uint64_t reconnect_attempt_audio_frames = 0;
     const uint64_t reconnect_attempt_video_frames =
         decode_packets(ctx, format_ctx.get(), video_stream_index, &video_decoder_ctx,
-                       &video_hw_state, audio_stream_index, audio_decoder_ctx.get(),
+                       &video_hw_state, audio_stream_index, &audio_decoder_ctx,
                        buffer_ms, &reconnect_attempt_audio_frames);
     {
       std::lock_guard<std::mutex> lock(ctx->tally_mutex);

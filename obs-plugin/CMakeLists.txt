@@ -293,6 +293,18 @@ if (BUILD_TESTING AND UNIX AND NOT APPLE)
     target_compile_definitions(openstream-source-settings-tests PRIVATE OPENSTREAM_VERSION="${OPENSTREAM_VERSION}")
     add_test(NAME openstream-source-settings-tests COMMAND openstream-source-settings-tests)
 
+    add_executable(openstream-iso-recorder-tests
+        tests/test_iso_recorder.cpp src/iso-recorder.cpp)
+    target_include_directories(openstream-iso-recorder-tests PRIVATE src ${_plugin_includes})
+    target_link_libraries(openstream-iso-recorder-tests PRIVATE
+        Qt6::Core
+        ${AVFORMAT_LIBRARY}
+        ${AVCODEC_LIBRARY}
+        ${AVUTIL_LIBRARY}
+        Threads::Threads)
+    add_test(NAME openstream-iso-recorder-tests COMMAND openstream-iso-recorder-tests)
+    set_tests_properties(openstream-iso-recorder-tests PROPERTIES TIMEOUT 60)
+
     # A stand-in phone streams into the real source over discovery, HTTP and SRT.
     find_package(Python3 COMPONENTS Interpreter)
     if (Python3_FOUND)
