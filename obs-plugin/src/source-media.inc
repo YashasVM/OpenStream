@@ -343,21 +343,21 @@ bool queue_clock_sync(OpenStreamSource *ctx, bool force = false) {
       const int64_t t1_us = static_cast<int64_t>(os_gettime_ns() / 1000ULL);
       std::ostringstream req;
       req << "{\"t1Us\":" << t1_us << "}";
-      std::string response;
+      QJsonObject response;
       if (!send_control_request(host, port, "POST", "/clock-sync", req.str(), &response)) {
         continue;
       }
       const int64_t t4_us = static_cast<int64_t>(os_gettime_ns() / 1000ULL);
-      const auto t2_val = control_json_value(response, "t2Us");
-      const auto t3_val = control_json_value(response, "t3Us");
+      const auto t2_val = response.value("t2Us");
+      const auto t3_val = response.value("t3Us");
       if (!t2_val.isDouble() || !t3_val.isDouble()) continue;
       const int64_t t2_us = static_cast<int64_t>(t2_val.toDouble());
       const int64_t t3_us = static_cast<int64_t>(t3_val.toDouble());
       const int64_t rtt_us = (t4_us - t1_us) - (t3_us - t2_us);
       if (rtt_us >= 0 && rtt_us < best_rtt_us) {
         best_rtt_us = rtt_us;
-        const double rtt = control_json_value(response, "srtRttMs").toDouble();
-        const double queued = control_json_value(response, "srtSendBufferMs").toDouble();
+        const double rtt = response.value("srtRttMs").toDouble();
+        const double queued = response.value("srtSendBufferMs").toDouble();
         transport_ms = std::clamp(rtt / 2 + queued, 0.0, 2000.0);
         best_offset_us = ((t2_us - t1_us) + (t3_us - t4_us)) / 2;
       }

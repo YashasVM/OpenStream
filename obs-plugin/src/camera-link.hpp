@@ -24,8 +24,8 @@ struct CameraLink {
   std::optional<double> loss_percent;
 };
 
-inline std::optional<LinkSample> parse_link_sample(const std::string &json) {
-  const auto link = control_json_value(json, "link").toObject();
+inline std::optional<LinkSample> parse_link_sample(const QJsonObject &json) {
+  const auto link = json.value("link").toObject();
   for (const char *key : {"session", "atMs", "bytes", "packets", "lost", "rttMs"})
     if (!link.value(key).isDouble() || link.value(key).toDouble() < 0) return std::nullopt;
   return LinkSample{link.value("session").toInteger(), link.value("atMs").toInteger(),

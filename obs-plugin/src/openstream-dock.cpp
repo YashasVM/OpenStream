@@ -2165,7 +2165,7 @@ class OpenStreamDock final : public QWidget {
   QJsonObject last_manual_state_;
 
   void refreshProState(obs_source_t *source) {
-    const auto state = QJsonDocument::fromJson(openstream_camera_pro_state(source)).object();
+    const auto state = openstream_camera_pro_state(source);
     pro_body_->setEnabled(!state.isEmpty());
     const bool can_transform = frame_controls_supported(state);
     orientation_lock_->setEnabled(can_transform);

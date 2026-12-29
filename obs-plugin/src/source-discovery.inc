@@ -472,7 +472,7 @@ class PhoneDiscoveryReceiver {
         continue;
       }
       const char *prefix = current_protocol ? kPhoneDiscoveryPrefix : kLegacyPhoneDiscoveryPrefix;
-      const std::string json = payload.substr(std::strlen(prefix));
+      const auto json = parse_control_json(std::string_view(payload).substr(std::strlen(prefix)));
       const std::string type = json_string_value(json, "type").value_or("");
       if (type != "dev.shin.phone" && type != "dev.openstream.phone") {
         continue;
@@ -574,15 +574,15 @@ std::string receiver_capabilities_json() {
       (hevc ? ",\"hlg10\"" : "") + "]}";
 }
 
-bool accept_receiver_session(const std::string &response, PhoneDevice &phone) {
-  const auto value = control_json_value(response, "session");
+bool accept_receiver_session(const QJsonObject &response, PhoneDevice &phone) {
+  const auto value = response.value("session");
   if (value.isUndefined()) {
     phone.session_codec.clear();
     phone.session_dynamic_range.clear();
     return true; // Legacy phones remain SDR compatible.
   }
   if (!value.isObject()) return false;
-  const std::string session = QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact).toStdString();
+  const auto session = value.toObject();
   const auto codec = json_string_value(session, "codec");
   const auto range = json_string_value(session, "dynamicRange");
   const auto width = json_int_value(session, "width");

@@ -77,7 +77,7 @@ QJsonObject snapshot(obs_source_t *source) {
   openstream_camera_torch_state(source, &available, &torch);
   state["torchAvailable"] = available;
   state["torch"] = torch;
-  const auto pro = QJsonDocument::fromJson(openstream_camera_pro_state(source)).object();
+  const auto pro = openstream_camera_pro_state(source);
   for (const auto *key : {"focusLock", "aeLock", "focusLocked", "aeLocked"})
     state[key] = pro.value(key).toBool();
   return state;

@@ -171,11 +171,11 @@ void test_async_camera_status_loads_phone_lenses_and_zoom_range() {
           "phone zoom value or per-lens limits were not applied");
   require(context->camera_torch_available && !context->camera_torch_enabled,
           "torch availability or state was not parsed from phone status");
-  const auto controls = QJsonDocument::fromJson(QByteArray::fromStdString(context->camera_pro_state)).object();
+  const auto controls = context->camera_pro_state;
   require(controls.value("exposureMin").toInt() == -12 && controls.value("aeLock").toBool(),
           "pro control capabilities were not preserved in the dock status cache");
   set_active_phone(context.get(), std::nullopt);
-  require(context->camera_pro_state == "{}", "pro controls from the prior phone leaked into a new selection");
+  require(context->camera_pro_state.isEmpty(), "pro controls from the prior phone leaked into a new selection");
   context->camera_controls->stop();
 }
 
@@ -448,7 +448,7 @@ void test_reserve_phone_uses_destination_bound_rebind_proof() {
     const size_t body_pos = raw_request.find("\r\n\r\n");
     const std::string req_body =
         body_pos == std::string::npos ? "" : raw_request.substr(body_pos + 4);
-    const std::string next_token = json_string_value(req_body, "reservationToken").value_or("");
+    const std::string next_token = json_string_value(parse_control_json(req_body), "reservationToken").value_or("");
     const std::string ack = compute_rebind_ack(first_token, "127.0.0.1", next_token);
     return "{\"ok\":true,\"reservedBy\":\"source-rebind\",\"rebindAck\":\"" + ack + "\"}";
   }, /*expected_requests=*/2);
@@ -540,16 +540,16 @@ void test_hdr_preserves_ten_bit_output() {
 
 void test_receiver_session_negotiation() {
   PhoneDevice phone;
-  require(accept_receiver_session("{\"ok\":true}", phone), "Legacy SDR phone rejected");
-  require(accept_receiver_session("{\"session\":{\"codec\":\"video/avc\",\"width\":1920,\"height\":1080,\"fps\":60,\"dynamicRange\":\"sdr\"}}", phone), "Existing 1080p60 SDR rejected");
+  require(accept_receiver_session(parse_control_json("{\"ok\":true}"), phone), "Legacy SDR phone rejected");
+  require(accept_receiver_session(parse_control_json("{\"session\":{\"codec\":\"video/avc\",\"width\":1920,\"height\":1080,\"fps\":60,\"dynamicRange\":\"sdr\"}}"), phone), "Existing 1080p60 SDR rejected");
   const std::string session = "{\"session\":{\"codec\":\"video/hevc\",\"width\":3840,\"height\":2160,\"fps\":30,\"dynamicRange\":\"hlg10\"}}";
-  require(accept_receiver_session(session, phone), "Supported UHD HLG session rejected");
+  require(accept_receiver_session(parse_control_json(session), phone), "Supported UHD HLG session rejected");
   require(phone.width == 3840 && phone.height == 2160 && phone.fps == 30, "Negotiated dimensions lost");
   for (const std::string invalid : {
       "{\"session\":null}",
       "{\"session\":{\"codec\":\"video/avc\",\"width\":3840,\"height\":2160,\"fps\":30,\"dynamicRange\":\"hlg10\"}}",
       "{\"session\":{\"codec\":\"video/hevc\",\"width\":7680,\"height\":2160,\"fps\":30,\"dynamicRange\":\"sdr\"}}"})
-    require(!accept_receiver_session(invalid, phone), "Unsupported session accepted");
+    require(!accept_receiver_session(parse_control_json(invalid), phone), "Unsupported session accepted");
 }
 
 int main() {

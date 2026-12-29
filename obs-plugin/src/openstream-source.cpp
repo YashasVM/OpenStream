@@ -764,10 +764,9 @@ struct PresetTarget {
   }
 
   QJsonObject status() const {
-    std::string body;
-    if (!active() || !send_control_request(phone.host, phone.control_port, "GET", "/status", "", &body) ||
-        body.size() > 8192) return {};
-    return QJsonDocument::fromJson(QByteArray::fromStdString(body)).object();
+    QJsonObject body;
+    if (active()) send_control_request(phone.host, phone.control_port, "GET", "/status", "", &body);
+    return body;
   }
 
   bool post(const char *path, const QJsonObject &data) const {
@@ -1112,15 +1111,12 @@ void openstream_set_bitrate_limit(obs_source_t *source, int kbps) {
   });
 }
 
-const char *openstream_camera_pro_state(obs_source_t *source) {
-  thread_local std::string state;
-  state = "{}";
-  forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) {
-    if (!owned) return;
+QJsonObject openstream_camera_pro_state(obs_source_t *source) {
+  return forward_to_camera(source, [](const std::shared_ptr<OpenStreamSource> &owned) {
+    if (!owned) return QJsonObject{};
     std::lock_guard<std::mutex> lock(owned->settings_mutex);
-    state = owned->camera_pro_state;
+    return owned->camera_pro_state;
   });
-  return state.c_str();
 }
 
 bool openstream_calibrate_external_mic_sync(obs_source_t *source,
@@ -1197,7 +1193,7 @@ bool openstream_calibrate_external_mic_sync(obs_source_t *source,
     if (owned->clock_sync_generation.load(std::memory_order_acquire) != sync_gen) return;
     owned->mic_sync_armed.store(true, std::memory_order_release);
 
-    std::string response;
+    QJsonObject response;
     const bool pulsed = send_control_request(
         host, port, "POST", "/sync-pulse", R"({"durationMs":80})", &response);
     if (!pulsed) {
@@ -1205,7 +1201,7 @@ bool openstream_calibrate_external_mic_sync(obs_source_t *source,
       owned->mic_sync_status_msg = "Phone did not acknowledge sync pulse";
       return;
     }
-    const auto pulse_val = control_json_value(response, "pulseTimeUs");
+    const auto pulse_val = response.value("pulseTimeUs");
     if (pulse_val.isDouble() && pulse_val.toDouble() > 0.0) {
       owned->mic_sync_pulse_time_us.store(
           static_cast<uint64_t>(pulse_val.toDouble()), std::memory_order_release);

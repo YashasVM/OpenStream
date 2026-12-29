@@ -11,25 +11,24 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 
 // Control/discovery payloads are bounded by their transport before parsing.
 // Use Qt's existing JSON parser so types, escaping, nesting and malformed
 // packets cannot make a field consume digits or keys from another value.
-inline QJsonValue control_json_value(const std::string &json, const std::string &key) {
-  if (json.size() > 8192) return QJsonValue(QJsonValue::Undefined);
-  const auto document = QJsonDocument::fromJson(QByteArray(json.data(), static_cast<int>(json.size())));
-  if (!document.isObject()) return QJsonValue(QJsonValue::Undefined);
-  return document.object().value(QString::fromStdString(key));
+inline QJsonObject parse_control_json(std::string_view json) {
+  if (json.size() > 8192) return {};
+  return QJsonDocument::fromJson(QByteArray::fromRawData(json.data(), json.size())).object();
 }
 
-inline std::optional<std::string> json_string_value(const std::string &json, const std::string &key) {
-  const auto value = control_json_value(json, key);
+inline std::optional<std::string> json_string_value(const QJsonObject &json, const char *key) {
+  const auto value = json.value(QLatin1String(key));
   if (!value.isString()) return std::nullopt;
   return value.toString().toUtf8().toStdString();
 }
 
-inline std::optional<int> json_int_value(const std::string &json, const std::string &key) {
-  const auto value = control_json_value(json, key);
+inline std::optional<int> json_int_value(const QJsonObject &json, const char *key) {
+  const auto value = json.value(QLatin1String(key));
   if (!value.isDouble()) return std::nullopt;
   const double number = value.toDouble();
   if (!std::isfinite(number) || std::trunc(number) != number ||
@@ -38,8 +37,8 @@ inline std::optional<int> json_int_value(const std::string &json, const std::str
   return static_cast<int>(number);
 }
 
-inline std::optional<bool> json_bool_value(const std::string &json, const std::string &key) {
-  const auto value = control_json_value(json, key);
+inline std::optional<bool> json_bool_value(const QJsonObject &json, const char *key) {
+  const auto value = json.value(QLatin1String(key));
   if (!value.isBool()) return std::nullopt;
   return value.toBool();
 }
@@ -50,12 +49,12 @@ inline bool frame_controls_supported(const QJsonObject &state) {
          (mode == "auto" || mode == "0" || mode == "90" || mode == "180" || mode == "270");
 }
 
-inline CameraSafety parse_camera_safety(const std::string &json) {
+inline CameraSafety parse_camera_safety(const QJsonObject &json) {
   CameraSafety state;
   const auto tier = json_string_value(json, "thermalTier").value_or("");
   if (tier == "nominal" || tier == "warm" || tier == "hot" || tier == "critical")
     state.tier = tier;
-  const auto temp = control_json_value(json, "batteryTemperatureC");
+  const auto temp = json.value("batteryTemperatureC");
   if (temp.isDouble()) state.temperature = temp.toDouble();
   const auto percent = json_int_value(json, "batteryPercent");
   if (percent && *percent >= 0 && *percent <= 100) state.percent = percent;

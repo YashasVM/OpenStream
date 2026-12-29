@@ -51,6 +51,6 @@ def test_clock_response_supplies_optional_transport_fallback():
         encoding="utf-8")
     for key in ("srtRttMs", "srtSendBufferMs"):
         assert f'.put("{key}"' in phone
-        assert f'control_json_value(response, "{key}")' in SOURCE
+        assert f'response.value("{key}")' in SOURCE
     assert "measured ? measured_ms : estimate" in SOURCE
     assert "buffer_ms = effective_latency_ms" in SOURCE

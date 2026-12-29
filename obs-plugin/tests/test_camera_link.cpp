@@ -9,12 +9,12 @@ LinkSample sample(int64_t at_ms, int64_t bytes, int64_t packets, int64_t lost, i
 }  // namespace
 
 int main() {
-  const auto parsed = parse_link_sample(
-      R"({"link":{"session":3,"atMs":5000000000,"bytes":10,"packets":2,"lost":1,"rttMs":3.5}})");
+  const auto parsed = parse_link_sample(parse_control_json(
+      R"({"link":{"session":3,"atMs":5000000000,"bytes":10,"packets":2,"lost":1,"rttMs":3.5}})"));
   check(parsed && parsed->session == 3 && parsed->at_ms == 5000000000 && parsed->rtt_ms == 3.5);
-  check(!parse_link_sample("{}"));
-  check(!parse_link_sample(R"({"link":{"session":3,"atMs":1,"bytes":-1,"packets":2,"lost":1,"rttMs":3}})"));
-  check(!parse_link_sample(R"({"link":{"session":3,"atMs":1,"bytes":"1","packets":2,"lost":1,"rttMs":3}})"));
+  check(!parse_link_sample(parse_control_json("{}")));
+  check(!parse_link_sample(parse_control_json(R"({"link":{"session":3,"atMs":1,"bytes":-1,"packets":2,"lost":1,"rttMs":3}})")));
+  check(!parse_link_sample(parse_control_json(R"({"link":{"session":3,"atMs":1,"bytes":"1","packets":2,"lost":1,"rttMs":3}})")));
 
   LinkMeter meter;
   meter.add(sample(0, 0, 0, 0));
