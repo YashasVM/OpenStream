@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import "./styles.css";
+import { markViewBox, markPath, lensPath } from "./mark.js";
 import {
   releaseVersion,
   links,
@@ -89,15 +89,24 @@ function PullEmoji() {
 
 /* ───────── Brand ───────── */
 
-function Tally({ size = "md", pulse = false }) {
-  return <i className={`tally tally-${size}${pulse ? " pulse" : ""}`} aria-hidden="true" />;
+function Tally({ size = "md" }) {
+  return <i className={`tally tally-${size}`} aria-hidden="true" />;
+}
+
+function Mark({ height, live = false, className = "" }) {
+  return (
+    <svg className={`mark ${className}`} height={height} viewBox={markViewBox} fill="currentColor" aria-hidden="true">
+      <path fillRule="evenodd" d={markPath} />
+      {live && <path className="mark-lens" d={lensPath} />}
+    </svg>
+  );
 }
 
 function Wordmark({ version = false }) {
   return (
     <span className="wordmark">
-      <Tally pulse />
-      <span className="wordmark-text">openstream</span>
+      <Mark height={20} live />
+      <span className="wordmark-text">OpenStream</span>
       {version && <span className="wordmark-ver">{releaseVersion}</span>}
     </span>
   );
@@ -212,11 +221,7 @@ function Hero({ platform }) {
 
   return (
     <section className="hero" id="top">
-      <div className="glass" aria-hidden="true">
-        <div className="glass-glow" />
-        <div className="glass-ribs" />
-        <div className="glass-fade" />
-      </div>
+      <Mark className="hero-mark" />
 
       <div className="container hero-inner">
         <div className="hero-chip rise" style={{ "--d": "0ms" }}>
@@ -924,7 +929,7 @@ function Footer() {
         </div>
 
         <div className="footer-giant" aria-hidden="true" onMouseLeave={onLeaveWord}>
-          {"openstream".split("").map((ch, i) => (
+          {"OpenStream".split("").map((ch, i) => (
             <span
               key={i}
               data-ch={ch}

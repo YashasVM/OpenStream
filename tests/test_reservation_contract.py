@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from _helpers import ROOT, function_body, read_text as read
+from _helpers import ROOT, block_after, function_body, read_text as read
 
 SERVER = Path(
     "android/app/src/main/java/dev/openstream/app/control/CameraControlServer.kt"
@@ -88,12 +88,15 @@ def test_reservation_release_is_bound_to_generation_token() -> None:
 
 def test_android_disconnect_clears_selection_without_restarting_listener() -> None:
     source = read("android/app/src/main/java/dev/openstream/app/MainActivity.kt")
-    button = source[source.index("btnStop.setOnClickListener") :]
-    button = button[: button.index("// Tap the screen-off overlay")]
+    button = source[source.index("private fun endSession()") :]
+    button = button[: button.index("private fun openSheet(")]
     assert "stopPhoneServer(clearReservation = true)" in button
     assert "startPreviewIfAllowed()" in button
     assert "startPhoneServerIfAllowed()" not in button
-    assert 'android:text="Disconnect"' in read("android/app/src/main/res/layout/activity_main.xml")
+    # Ending, cancelling, and giving up on a lost connection all take the same path.
+    assert "endSession()" in block_after(source, "override fun onMain(action: DeckMain)")
+    assert "override fun onStopTrying() = endSession()" in source
+    assert 'End("End stream")' in read("android/app/src/main/java/dev/openstream/app/deck/DeckState.kt")
 
 
 def test_android_reservation_timeouts_update_the_visible_state() -> None:
@@ -284,12 +287,10 @@ def test_duplicate_reserve_retry_cannot_reach_android_lease_scheduler():
     assert reserve_for_source < generation < schedule
 
 
-def test_obs_slot_render_cache_renders_initial_empty_state_and_tracks_bitrate():
-    source = MAIN_ACTIVITY.read_text(encoding="utf-8")
-
-    assert "private var lastObsSlotRenderKeys: List<String>? = null" in source
-    assert (
-        '"${device.sourceInstanceId}|${device.displayLabel}|${device.isUsb}|'
-        '${device.bitrateMbps}|${slotAvailabilityLabel(device, advertisedReservationId == device.sourceInstanceId)}"'
-        in source
-    )
+def test_deck_render_cache_draws_the_initial_state_and_every_change():
+    deck = read("android/app/src/main/java/dev/openstream/app/deck/ControlDeck.kt")
+    assert "private var rendered = false" in deck
+    assert "if (rendered && next == state) return" in deck
+    state = read("android/app/src/main/java/dev/openstream/app/deck/DeckState.kt")
+    assert "internal data class DeckState(" in state
+    assert "internal data class DeckComputer(" in state

@@ -30,5 +30,4 @@ def test_tally_above_dim_overlay_and_enabled_by_default():
     assert layout.index("@+id/screenOffOverlay") < layout.index("@+id/tallyBorder")
     assert "tallyBorder.alpha = if (displayOff)" in activity
     assert "getBoolean(SettingsActivity.KEY_TALLY, true)" in activity
-    assert "getBoolean(KEY_TALLY, true)" in settings
-    assert "putBoolean(KEY_TALLY, tallySwitch.isChecked)" in settings
+    assert 'toggle("Show tally lights from OBS", KEY_TALLY, true)' in settings

@@ -23,6 +23,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import dev.openstream.app.deck.DeckStyle
 import kotlin.math.max
 import kotlin.math.min
 
@@ -36,7 +37,7 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
         val targetView: () -> View?,
         val title: String,
         val description: String,
-        val nextLabel: String = "Next →",
+        val nextLabel: String = "Next",
         val paddingDp: Float = 8f,
         val cornerRadiusDp: Float = 16f,
         val onBeforeShow: (() -> Unit)? = null,
@@ -52,15 +53,10 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
     private val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
     }
-    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.parseColor("#44EF5A00")
-        strokeWidth = 5f * density
-    }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = Color.parseColor("#EF5A00")
-        strokeWidth = 1.6f * density
+        strokeWidth = 2f * density
     }
 
     private val currentRect = RectF()
@@ -94,18 +90,15 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
         isFocusable = true
         isFocusableInTouchMode = true
 
-        val monoFont = resources.getFont(R.font.geist_mono)
-        val sansFont = resources.getFont(R.font.geist_sans)
-        val pixelFont = resources.getFont(R.font.geist_pixel)
+        val strong = DeckStyle.face(context, 600)
+        val plain = DeckStyle.face(context, 500)
 
         tooltipCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F5151517"))
+                setColor(context.getColor(R.color.deck_panel))
                 cornerRadius = 20f * density
-                setStroke((1f * density).toInt(), Color.parseColor("#323238"))
             }
-            elevation = 16f * density
             val p = dp(18)
             setPadding(p, dp(16), p, dp(16))
         }
@@ -117,16 +110,10 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
         }
 
         badgeText = TextView(context).apply {
-            typeface = monoFont
-            textSize = 10.5f
-            letterSpacing = 0.08f
-            setTextColor(Color.parseColor("#FF8A3D"))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#24EF5A00"))
-                cornerRadius = 99f * density
-                setStroke((1f * density).toInt(), Color.parseColor("#55EF5A00"))
-            }
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            typeface = plain
+            textSize = 14f
+            fontFeatureSettings = "tnum"
+            setTextColor(context.getColor(R.color.deck_ink_soft))
         }
         topRow.addView(badgeText)
 
@@ -137,10 +124,12 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
 
         skipBtn = TextView(context).apply {
             text = "Skip"
-            typeface = sansFont
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#8C8981"))
-            setPadding(dp(10), dp(4), dp(4), dp(4))
+            typeface = strong
+            textSize = 15f
+            setTextColor(context.getColor(R.color.deck_ink))
+            gravity = Gravity.CENTER
+            minHeight = dp(40)
+            setPadding(dp(12), 0, dp(4), 0)
             setOnClickListener { dismiss(skipped = true) }
         }
         topRow.addView(skipBtn)
@@ -154,22 +143,22 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
 
         // Title
         titleText = TextView(context).apply {
-            typeface = pixelFont
-            textSize = 18f
+            typeface = strong
+            textSize = 22f
             letterSpacing = -0.02f
-            setTextColor(Color.parseColor("#F2F1EC"))
+            setTextColor(context.getColor(R.color.deck_ink))
             layoutParams = LinearLayout.LayoutParams(
                 LayoutParams.MATCH_PARENT,
                 LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(12) }
+            ).apply { topMargin = dp(6) }
         }
         bodyContainer.addView(titleText)
 
         // Description
         descText = TextView(context).apply {
-            typeface = sansFont
-            textSize = 13f
-            setTextColor(Color.parseColor("#B5B2A8"))
+            typeface = plain
+            textSize = 15f
+            setTextColor(context.getColor(R.color.deck_ink_soft))
             setLineSpacing(dp(3).toFloat(), 1f)
             layoutParams = LinearLayout.LayoutParams(
                 LayoutParams.MATCH_PARENT,
@@ -215,10 +204,12 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
 
         backBtn = TextView(context).apply {
             text = "Back"
-            typeface = sansFont
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#B5B2A8"))
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            typeface = strong
+            textSize = 15f
+            setTextColor(context.getColor(R.color.deck_ink))
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            setPadding(dp(14), 0, dp(14), 0)
             setOnClickListener {
                 if (currentIndex > 0) {
                     currentIndex--
@@ -230,15 +221,16 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
         bottomRow.addView(backBtn)
 
         nextBtn = TextView(context).apply {
-            typeface = sansFont
-            textSize = 13f
-            setTextColor(Color.parseColor("#0B0B0C"))
+            typeface = strong
+            textSize = 15f
+            setTextColor(context.getColor(R.color.deck_on_orange))
+            minHeight = dp(48)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#EF5A00"))
                 cornerRadius = 12f * density
             }
-            setPadding(dp(16), dp(9), dp(16), dp(9))
+            setPadding(dp(18), 0, dp(18), 0)
             layoutParams = LinearLayout.LayoutParams(
                 LayoutParams.WRAP_CONTENT,
                 LayoutParams.WRAP_CONTENT,
@@ -342,7 +334,7 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
         for (i in 0 until total) {
             val dot = View(context).apply {
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#3A3A40"))
+                    setColor(context.getColor(R.color.deck_tick))
                     cornerRadius = 99f * density
                 }
                 layoutParams = LinearLayout.LayoutParams(dp(5), dp(5)).apply {
@@ -362,7 +354,7 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
         postDelayed({
             if (parent == null) return@postDelayed
             val globalStep = globalOffset + currentIndex + 1
-            badgeText.text = "STEP $globalStep OF $globalTotal"
+            badgeText.text = "$globalStep of $globalTotal"
             titleText.text = step.title
             descText.text = step.description
             nextBtn.text = step.nextLabel
@@ -371,17 +363,22 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
 
             val target = step.targetView()
             if (target != null && target.isAttachedToWindow && target.width > 0 && target.height > 0) {
-                val overlayLoc = IntArray(2)
-                val targetLoc = IntArray(2)
-                getLocationInWindow(overlayLoc)
-                target.getLocationInWindow(targetLoc)
+                // Works for turned views too, such as the dial in landscape.
+                val overlayBox = android.graphics.Rect()
+                val targetBox = android.graphics.Rect()
+                getGlobalVisibleRect(overlayBox)
+                target.getGlobalVisibleRect(targetBox)
                 val pad = step.paddingDp * density
                 targetRect.set(
-                    targetLoc[0] - overlayLoc[0] - pad,
-                    targetLoc[1] - overlayLoc[1] - pad,
-                    targetLoc[0] - overlayLoc[0] + target.width + pad,
-                    targetLoc[1] - overlayLoc[1] + target.height + pad,
+                    targetBox.left - overlayBox.left - pad,
+                    targetBox.top - overlayBox.top - pad,
+                    targetBox.right - overlayBox.left + pad,
+                    targetBox.bottom - overlayBox.top + pad,
                 )
+                // Keeps the outline of a full-width target on screen.
+                val edge = 4f * density
+                targetRect.left = max(targetRect.left, edge)
+                targetRect.right = min(targetRect.right, width - edge)
                 val endRadius = step.cornerRadiusDp * density
                 if (!animated || !hasCutout) {
                     currentRect.set(targetRect)
@@ -398,6 +395,11 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
                 positionTooltipCard(null, animated)
             }
         }, if (step.onBeforeShow != null) 120L else 0L)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (oldw > 0 && steps.isNotEmpty()) renderStep(animated = false)
     }
 
     private fun morphSpotlight(from: RectF, to: RectF, fromR: Float, toR: Float) {
@@ -503,11 +505,11 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
             val targetW = dp(if (active) 16 else 5)
             val gd = dot.background as? GradientDrawable
             gd?.setColor(
-                Color.parseColor(
+                context.getColor(
                     when {
-                        active -> "#EF5A00"
-                        i < activeIdx -> "#8C451C"
-                        else -> "#3A3A40"
+                        active -> R.color.deck_orange
+                        i < activeIdx -> R.color.deck_ink
+                        else -> R.color.deck_tick
                     },
                 ),
             )
@@ -547,7 +549,6 @@ class SpotlightTourOverlay(context: Context) : FrameLayout(context) {
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
         if (hasCutout) {
             canvas.drawRoundRect(currentRect, currentRadius, currentRadius, clearPaint)
-            canvas.drawRoundRect(currentRect, currentRadius, currentRadius, glowPaint)
             canvas.drawRoundRect(currentRect, currentRadius, currentRadius, borderPaint)
         }
     }

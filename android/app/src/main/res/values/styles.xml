@@ -29,10 +29,34 @@
         <item name="android:alertDialogTheme">@style/OpenStreamAlertDialog</item>
     </style>
 
-    <style name="OpenStreamAlertDialog" parent="android:style/Theme.Material.Dialog.Alert">
-        <item name="android:windowBackground">@drawable/bg_dialog</item>
-        <item name="android:colorAccent">@color/os_brand_orange</item>
-        <item name="android:fontFamily">@font/geist_sans</item>
+    <style name="OpenStreamAlertDialog" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/bg_deck_dialog</item>
+        <item name="android:colorAccent">@color/deck_ink</item>
+        <item name="android:textColorPrimary">@color/deck_ink</item>
+        <item name="android:textColorSecondary">@color/deck_ink_soft</item>
+        <item name="android:textColorAlertDialogListItem">@color/deck_ink</item>
+        <item name="android:fontFamily">@font/instrument_sans</item>
+        <item name="android:textViewStyle">@style/DeckDialogText</item>
+        <item name="android:buttonBarButtonStyle">@style/DeckDialogButton</item>
+    </style>
+
+    <style name="DeckDialogText" parent="android:style/Widget.Material.Light.TextView">
+        <item name="android:fontFamily">@font/instrument_sans</item>
+    </style>
+
+    <style name="DeckDialogButton" parent="android:style/Widget.Material.Light.Button.Borderless.Colored">
+        <item name="android:fontFamily">@font/instrument_sans</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:letterSpacing">0</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:textColor">@color/deck_ink</item>
+    </style>
+
+    <style name="SettingsTheme" parent="AppTheme">
+        <item name="android:windowBackground">@color/deck_panel</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorControlHighlight">#1F161617</item>
     </style>
 
     <style name="MinimalDialogTheme" parent="android:style/Theme.Material.Dialog.NoActionBar">

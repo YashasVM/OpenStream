@@ -19,9 +19,9 @@
     <string name="btn_back">BACK</string>
 
     <!-- Status -->
-    <string name="status_ready">Ready for OBS</string>
+    <string name="status_ready">Ready</string>
     <string name="status_waiting">Choose your OBS computer</string>
-    <string name="status_streaming">Live → %1$s</string>
+    <string name="status_streaming">Live on %1$s</string>
     <string name="status_stopped">Disconnected</string>
     <string name="status_no_slots">NO OBS FOUND</string>
 
@@ -62,17 +62,18 @@
     <string name="zoom_label">%1$.1f×</string>
 
     <!-- Settings labels -->
+    <string name="settings_done">Done</string>
     <string name="settings_title">Settings</string>
     <string name="settings_latency">LATENCY (ms)</string>
     <string name="settings_listening_port">LISTENING PORT</string>
-    <string name="screen_off_overlay_description">Screen dimmed. Tap to restore controls.</string>
+    <string name="screen_off_overlay_description">Screen blacked out. Tap to wake.</string>
     <string name="settings_save">Save Settings</string>
 
     <!-- IRL Live (Beta): phone streams straight to a platform, no PC. -->
     <string name="irl_entry">IRL Live · Beta</string>
     <string name="torch_turn_on">Turn on torch</string>
     <string name="torch_turn_off">Turn off torch</string>
-    <string name="preview_paused_usb">Phone preview paused in this USB mode.\nVideo is streaming to OBS.</string>
+    <string name="preview_paused_usb">The preview is off in this USB mode.\nThe video is going to OBS.</string>
     <string name="irl_entry_description">Open IRL Live (Beta): stream directly to Twitch, YouTube, Kick, Facebook or a custom server</string>
     <string name="irl_title">IRL Live</string>
     <string name="irl_beta">BETA</string>
@@ -105,6 +106,19 @@
     <string name="irl_service_unavailable">IRL streaming is not available in this build.</string>
     <string name="irl_continues_in_notification">Still live. Control the stream from the notification.</string>
     <string name="usb_tethering_title">Turn on USB tethering</string>
-    <string name="usb_tethering_message">Connect your phone to the OBS computer with a USB data cable, turn on USB tethering in Android Settings, then return here and tap Save.</string>
+    <string name="usb_tethering_message">Connect your phone to the OBS computer with a USB data cable, turn on USB tethering in Android Settings, then come back to OpenStream.</string>
     <string name="usb_tethering_open_settings">Open Android Settings</string>
+
+    <!-- Control deck -->
+    <string name="status_looking">Looking for OBS</string>
+    <string name="status_live">Live</string>
+    <string name="status_reconnecting">Reconnecting</string>
+    <string name="deck_lost">Lost %1$s</string>
+    <string name="deck_tools">All tools</string>
+    <string name="deck_hide">Hide controls</string>
+    <string name="deck_show">Show controls</string>
+    <string name="source_mic_only">Mic only</string>
+    <string name="mic_only_note">The camera is off. Sound keeps going even with the screen locked.</string>
+    <string name="screen_off_idle">Tap to wake.</string>
+    <string name="screen_off_hint">Still live. Tap to wake.</string>
 </resources>
