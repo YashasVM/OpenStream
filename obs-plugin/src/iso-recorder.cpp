@@ -205,6 +205,7 @@ bool IsoRecorder::start(const OpenStreamIsoRecordConfig &config,
   last_error_.clear();
   current_file_.clear();
   clear_queue_locked();
+  ++session_id_;
   ++generation_;
   bytes_written_.store(0, std::memory_order_release);
   duration_ms_.store(0, std::memory_order_release);
@@ -417,7 +418,27 @@ void IsoRecorder::reset_writer_stream_state() {
   local_video_params_.reset();
   local_audio_params_ = {};
   pending_resolution_split_ = false;
+  pending_audio_split_ = false;
+  audio_wait_start_us_ = kNoPts;
+  audio_wait_start_steady_ns_ = 0;
   open_backoff_.reset();
+}
+
+bool IsoRecorder::has_audio_params_writer(const StreamTemplate &tmpl) const {
+  if (!tmpl.audio_par) return false;
+  if (tmpl.audio_par->sample_rate > 0 &&
+      tmpl.audio_par->ch_layout.nb_channels > 0) {
+    return true;
+  }
+  if (local_audio_params_.valid && local_audio_params_.sample_rate > 0 &&
+      local_audio_params_.channels > 0) {
+    return true;
+  }
+  const int fb_sr =
+      fallback_audio_sample_rate_.load(std::memory_order_acquire);
+  const int fb_ch =
+      fallback_audio_channels_.load(std::memory_order_acquire);
+  return fb_sr > 0 && fb_ch > 0;
 }
 
 void IsoRecorder::init_writer_params_from_template(const StreamTemplate &tmpl) {
@@ -688,6 +709,9 @@ bool IsoRecorder::open_output_file_locked_writer(
   active_output_path_ = output_path;
   open_backoff_.reset();
   pending_resolution_split_ = false;
+  pending_audio_split_ = false;
+  audio_wait_start_us_ = kNoPts;
+  audio_wait_start_steady_ns_ = 0;
   register_active_path(active_output_path_);
   rebaser_.reset();
   {
@@ -752,6 +776,14 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
     }
   }
 
+  // If the current segment opened video-only while audio parameters were still
+  // unknown and audio parameters have now arrived, roll over to a new segment
+  // on the next clean video keyframe so sound is included.
+  if (out_ctx_ && out_audio_index_ < 0 && cfg.include_audio && tmpl.audio_par &&
+      has_audio_params_writer(tmpl)) {
+    pending_audio_split_ = true;
+  }
+
   // Mid-recording resolution change: finalize the current segment and start a
   // new segment on the first keyframe carrying complete parameter sets for the
   // new resolution. Drop non-keyframes while waiting for that split point so
@@ -774,6 +806,24 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
                                         next_seg, tmpl, generation)) {
       av_packet_free(&pkt);
       return;
+    }
+  }
+
+  // Deferred audio arrival: keep writing video into the current segment until
+  // the next clean keyframe, then start a new segment with both video & audio.
+  if (out_ctx_ && pending_audio_split_ && is_video && is_keyframe &&
+      local_video_params_.is_ready_to_open()) {
+    if (open_backoff_.can_attempt(steady_now_ns())) {
+      int next_seg = 0;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        next_seg = ++segment_index_;
+      }
+      if (!open_output_file_locked_writer(cfg, camera_label, session_stamp,
+                                          next_seg, tmpl, generation)) {
+        av_packet_free(&pkt);
+        return;
+      }
     }
   }
 
@@ -806,6 +856,33 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
     if (!is_keyframe || !local_video_params_.is_ready_to_open()) {
       av_packet_free(&pkt);
       return;
+    }
+    // When audio is requested and the programme declares an audio stream whose
+    // parameters have not arrived yet, wait up to 2 s of media before opening
+    // video-only so we don't permanently omit sound when video starts first.
+    if (cfg.include_audio && tmpl.audio_par && !has_audio_params_writer(tmpl)) {
+      constexpr int64_t kMaxAudioWaitMediaUs = 2'000'000LL;
+      constexpr int64_t kMaxAudioWaitSteadyNs = 2'500'000'000LL;
+      const AVRational vtb{tmpl.video_tb_num, tmpl.video_tb_den};
+      const int64_t ts_us =
+          to_microseconds(pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts, vtb);
+      const int64_t now_ns = steady_now_ns();
+      if (audio_wait_start_steady_ns_ == 0) {
+        audio_wait_start_steady_ns_ = now_ns;
+      }
+      if (audio_wait_start_us_ == kNoPts && ts_us != kNoPts) {
+        audio_wait_start_us_ = ts_us;
+      }
+      const bool media_timed_out =
+          audio_wait_start_us_ != kNoPts && ts_us != kNoPts &&
+          ts_us >= audio_wait_start_us_ &&
+          (ts_us - audio_wait_start_us_) >= kMaxAudioWaitMediaUs;
+      const bool steady_timed_out =
+          (now_ns - audio_wait_start_steady_ns_) >= kMaxAudioWaitSteadyNs;
+      if (!media_timed_out && !steady_timed_out) {
+        av_packet_free(&pkt);
+        return;
+      }
     }
     if (!open_backoff_.can_attempt(steady_now_ns())) {
       av_packet_free(&pkt);
@@ -941,6 +1018,7 @@ void IsoRecorder::writer_loop() {
     std::string label_copy;
     std::string stamp_copy;
     uint64_t current_gen = 0;
+    uint64_t current_session = 0;
     bool armed_now = false;
     bool shutdown_now = false;
     bool template_reloaded = false;
@@ -956,6 +1034,7 @@ void IsoRecorder::writer_loop() {
       shutdown_now = shutdown_requested_;
       armed_now = armed_.load(std::memory_order_relaxed);
       current_gen = generation_;
+      current_session = session_id_;
       cfg_copy = config_;
       label_copy = camera_label_;
       stamp_copy = session_stamp_;
@@ -1009,25 +1088,32 @@ void IsoRecorder::writer_loop() {
       return;
     }
 
+    const bool new_session = (active_session_id_ != current_session);
     if (out_ctx_ && (!armed_now || active_generation_ != current_gen)) {
-      // Increment the segment counter on mid-session reconnects so the next
-      // connection creates _part02 and preserves prior_segments_duration_ms_.
-      close_output_file_writer(/*increment_segment_if_written=*/armed_now);
-      if (!armed_now) {
+      // Increment the segment counter ONLY on mid-session reconnects. A quick
+      // stop()+start() advances session_id_ and must start cleanly at segment 0
+      // with zero carried-over duration.
+      const bool mid_session_reconnect = armed_now && !new_session;
+      close_output_file_writer(
+          /*increment_segment_if_written=*/mid_session_reconnect);
+      if (!armed_now || new_session) {
         prior_segments_duration_ms_ = 0;
-        reset_writer_stream_state();
-        local_tmpl.clear();
-        local_tmpl_gen = 0;
-      } else if (!template_reloaded) {
+        active_session_id_ = armed_now ? current_session : 0;
+      }
+      if (!armed_now || !template_reloaded) {
         reset_writer_stream_state();
         local_tmpl.clear();
         local_tmpl_gen = 0;
       }
     } else if (!armed_now) {
       prior_segments_duration_ms_ = 0;
+      active_session_id_ = 0;
       reset_writer_stream_state();
       local_tmpl.clear();
       local_tmpl_gen = 0;
+    } else if (new_session) {
+      prior_segments_duration_ms_ = 0;
+      active_session_id_ = current_session;
     }
 
     if (template_reloaded) {

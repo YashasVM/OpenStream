@@ -105,6 +105,7 @@ class IsoRecorder {
   void close_output_file_writer(bool increment_segment_if_written = false);
   void reset_writer_stream_state();
   void init_writer_params_from_template(const StreamTemplate &tmpl);
+  bool has_audio_params_writer(const StreamTemplate &tmpl) const;
   void write_packet_writer(AVPacket *pkt, int64_t offset_us,
                            bool is_video,
                            const OpenStreamIsoRecordConfig &cfg,
@@ -141,6 +142,7 @@ class IsoRecorder {
   std::string current_file_;
   std::string last_error_;
   uint64_t generation_ = 0;
+  uint64_t session_id_ = 0;
   int segment_index_ = 0;
 
   StreamTemplate stream_template_;
@@ -155,6 +157,7 @@ class IsoRecorder {
   int active_width_ = 0;
   int active_height_ = 0;
   uint64_t active_generation_ = 0;
+  uint64_t active_session_id_ = 0;
   uint64_t prior_segments_duration_ms_ = 0;
   int64_t last_out_video_dts_ = kNoPts;
   int64_t last_out_audio_dts_ = kNoPts;
@@ -163,6 +166,9 @@ class IsoRecorder {
   VideoStreamParams local_video_params_;
   AdtsAudioParams local_audio_params_;
   bool pending_resolution_split_ = false;
+  bool pending_audio_split_ = false;
+  int64_t audio_wait_start_us_ = kNoPts;
+  int64_t audio_wait_start_steady_ns_ = 0;
   IsoOpenBackoff open_backoff_;
   std::shared_ptr<IsoTimeline> active_timeline_;
   IsoClip active_clip_;

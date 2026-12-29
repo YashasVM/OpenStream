@@ -1,3 +1,4 @@
+#include "../src/deferred-audio.hpp"
 #include "../src/iso-recorder.hpp"
 #include "contract_helpers.hpp"
 
@@ -700,6 +701,467 @@ void test_real_mpegts_over_srt_zero_dimensions() {
   }
 }
 
+// Finding #1: When the first video keyframe arrives before audio format is
+// known, wait up to 2 s of media for audio params; if audio arrives later
+// after a video-only segment opened, roll over to a new segment with sound
+// at the next clean keyframe.
+void test_deferred_audio_wait_and_late_audio_segment_split() {
+  EncodedSegment seg;
+  // 90 frames at 30 fps = 3.0 s, keyframe every 15 frames (0.5 s).
+  check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 90, 15, 90000, &seg));
+  check(seg.video_packets.size() >= 85 && seg.audio_packets.size() >= 60);
+
+  // Case 1A: Audio arrives 0.4 s after the first video keyframe (< 2 s wait):
+  // recorder waits and opens a single file containing BOTH video and audio.
+  {
+    TempDir dir("audio_wait_short");
+    AVStream *vs = nullptr;
+    AVStream *as = nullptr;
+    AVFormatContext *tmpl_ctx = make_unprobed_template(AV_CODEC_ID_H264, true, &vs, &as);
+    IsoRecorder recorder;
+    OpenStreamIsoRecordConfig cfg;
+    cfg.output_dir = dir.path.string();
+    cfg.container = "mkv";
+    cfg.include_audio = true;
+    recorder.on_stream_opened(vs, as);
+    check(recorder.start(cfg, "WaitAudio"));
+
+    // Push first 12 video frames (0.4 s, starting with keyframe 0) without audio.
+    for (size_t i = 0; i < 12; ++i) {
+      recorder.push_packet(seg.video_packets[i], true);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    check(list_files(dir.path).empty());
+
+    // Now audio arrives alongside frames 12..45 (keyframe at 15 opens with audio).
+    size_t ai = 0;
+    for (size_t vi = 12; vi < 45; ++vi) {
+      const int64_t vpts = seg.video_packets[vi]->pts;
+      while (ai < seg.audio_packets.size() && seg.audio_packets[ai]->pts <= vpts) {
+        recorder.push_packet(seg.audio_packets[ai++], false);
+      }
+      recorder.push_packet(seg.video_packets[vi], true);
+    }
+    wait_for_writer_drain(recorder);
+    recorder.stop();
+    recorder.shutdown();
+    avformat_free_context(tmpl_ctx);
+
+    const auto files = list_files(dir.path);
+    check(files.size() == 1);
+    const auto p = verify_playable_file(files[0]);
+    check(p.width == 640 && p.height == 360);
+    check(p.decoded_video_frames >= 25);
+    check(p.decoded_audio_frames > 0);
+    std::cout << "PASS audio_wait_short: 1 file with " << p.decoded_video_frames
+              << "v/" << p.decoded_audio_frames << "a\n";
+  }
+
+  // Case 1B: Audio arrives AFTER >2.2 s of video: segment 1 opens video-only
+  // after the 2 s bound, then when audio arrives later, segment 2 (_part02)
+  // starts at the next keyframe WITH sound.
+  {
+    TempDir dir("audio_late_split");
+    AVStream *vs = nullptr;
+    AVStream *as = nullptr;
+    AVFormatContext *tmpl_ctx = make_unprobed_template(AV_CODEC_ID_H264, true, &vs, &as);
+    IsoRecorder recorder;
+    OpenStreamIsoRecordConfig cfg;
+    cfg.output_dir = dir.path.string();
+    cfg.container = "mkv";
+    cfg.include_audio = true;
+    recorder.on_stream_opened(vs, as);
+    check(recorder.start(cfg, "LateAudio"));
+
+    // Push 72 video-only frames (2.4 s -> keyframe at frame 60 is >= 2.0 s,
+    // so segment 1 opens video-only at frame 60).
+    for (size_t i = 0; i < 72; ++i) {
+      recorder.push_packet(seg.video_packets[i], true);
+    }
+    wait_for_writer_drain(recorder);
+    const uint64_t after_seg1 = recorder.status().bytes_written;
+    check(after_seg1 > 0);
+
+    // Now audio packets arrive at frame 72+, and frame 75 is the next keyframe
+    // which must roll over to _part02 with audio!
+    size_t ai = 0;
+    while (ai < seg.audio_packets.size() &&
+           seg.audio_packets[ai]->pts < seg.video_packets[72]->pts) {
+      ++ai;
+    }
+    for (size_t vi = 72; vi < seg.video_packets.size(); ++vi) {
+      const int64_t vpts = seg.video_packets[vi]->pts;
+      while (ai < seg.audio_packets.size() && seg.audio_packets[ai]->pts <= vpts) {
+        recorder.push_packet(seg.audio_packets[ai++], false);
+      }
+      recorder.push_packet(seg.video_packets[vi], true);
+    }
+    wait_for_writer_drain(recorder, after_seg1 + 1);
+    recorder.stop();
+    recorder.shutdown();
+    avformat_free_context(tmpl_ctx);
+
+    const auto files = list_files(dir.path);
+    check(files.size() == 2);
+    check(files[1].filename().string().find("_part02.mkv") != std::string::npos);
+    const auto p1 = verify_playable_file(files[0]);
+    const auto p2 = verify_playable_file(files[1]);
+    check(p1.decoded_video_frames >= 10 && p1.decoded_audio_frames == 0);
+    check(p2.decoded_video_frames >= 10 && p2.decoded_audio_frames > 0);
+    std::cout << "PASS audio_late_split: seg1 (" << p1.decoded_video_frames << "v/0a) -> seg2 ("
+              << p2.decoded_video_frames << "v/" << p2.decoded_audio_frames << "a)\n";
+  }
+}
+
+// Finding #4: A quick stop() followed immediately by start() must not carry
+// over the old segment_index (_part02) or prior_segments_duration_ms_.
+void test_quick_stop_and_start_resets_session_state() {
+  EncodedSegment seg1;
+  EncodedSegment seg2;
+  check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 45, 15, 90000, &seg1));
+  check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 15, 15, 90000, &seg2));
+
+  TempDir dir1("quick_restart_1");
+  TempDir dir2("quick_restart_2");
+  AVStream *vs = nullptr;
+  AVStream *as = nullptr;
+  AVFormatContext *tmpl_ctx = make_unprobed_template(AV_CODEC_ID_H264, true, &vs, &as);
+  IsoRecorder recorder;
+  recorder.on_stream_opened(vs, as);
+
+  OpenStreamIsoRecordConfig cfg1;
+  cfg1.output_dir = dir1.path.string();
+  cfg1.container = "mkv";
+  check(recorder.start(cfg1, "QuickCam"));
+  push_interleaved(recorder, seg1, 0);
+  wait_for_writer_drain(recorder);
+  const uint64_t dur1 = recorder.status().duration_ms;
+  check(dur1 >= 1000);
+
+  // Immediately stop and start a new recording with ZERO sleep so the writer
+  // thread sees armed_==true while closing session 1's out_ctx_.
+  OpenStreamIsoRecordConfig cfg2;
+  cfg2.output_dir = dir2.path.string();
+  cfg2.container = "mkv";
+  recorder.stop();
+  check(recorder.start(cfg2, "QuickCam"));
+  push_interleaved(recorder, seg2, 0);
+  wait_for_writer_drain(recorder);
+  const auto st2 = recorder.status();
+  recorder.stop();
+  recorder.shutdown();
+  avformat_free_context(tmpl_ctx);
+
+  const auto files1 = list_files(dir1.path);
+  const auto files2 = list_files(dir2.path);
+  check(files1.size() == 1 && files2.size() == 1);
+  check(files2[0].filename().string().find("_part02") == std::string::npos);
+  // Session 2 is ~0.5 s (15 frames at 30 fps); must NOT include session 1's >=1 s!
+  check(st2.duration_ms > 0 && st2.duration_ms < dur1);
+  verify_playable_file(files1[0]);
+  verify_playable_file(files2[0]);
+  std::cout << "PASS quick_stop_start: dur1=" << dur1 << "ms, dur2=" << st2.duration_ms
+            << "ms, file2=" << files2[0].filename().string() << "\n";
+}
+
+// Finding #5: When a 12 Mbps MPEG-TS stream starts with a 300 KB keyframe so
+// probesize=65536 ends before any AAC packet, find_audio_stream_index() still
+// finds the programme's audio stream, opens the live audio decoder from the
+// first ADTS packet, and feeds IsoRecorder. Also verifies audio-first streams
+// (video opens as 0x0) and true video-only streams.
+void test_mpegts_large_keyframe_and_audio_first_probing() {
+  EncodedSegment seg;
+  check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 45, 15, 90000, &seg));
+  check(seg.video_packets.size() >= 40 && seg.audio_packets.size() >= 40);
+
+  auto write_ts_file = [&](const fs::path &ts_path, bool include_audio,
+                           bool pad_first_keyframe_300kb, bool start_with_audio) {
+    AVFormatContext *out = nullptr;
+    check(avformat_alloc_output_context2(&out, nullptr, "mpegts", ts_path.c_str()) == 0);
+    AVStream *vs = avformat_new_stream(out, nullptr);
+    vs->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    vs->codecpar->codec_id = AV_CODEC_ID_H264;
+    vs->codecpar->width = 640;
+    vs->codecpar->height = 360;
+    vs->time_base = AVRational{1, 90000};
+    AVStream *as = nullptr;
+    if (include_audio) {
+      as = avformat_new_stream(out, nullptr);
+      as->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+      as->codecpar->codec_id = AV_CODEC_ID_AAC;
+      as->codecpar->sample_rate = 48000;
+      av_channel_layout_default(&as->codecpar->ch_layout, 1);
+      as->time_base = AVRational{1, 90000};
+    }
+    check(avio_open(&out->pb, ts_path.c_str(), AVIO_FLAG_WRITE) == 0);
+    check(avformat_write_header(out, nullptr) == 0);
+
+    if (start_with_audio && as) {
+      // Send initial audio + non-keyframe video (frames 1..14) before first IDR
+      // at frame 15 so audio probes immediately while video opens as 0x0.
+      size_t ai = 0;
+      for (size_t vi = 1; vi < seg.video_packets.size(); ++vi) {
+        const int64_t vpts = seg.video_packets[vi]->pts;
+        while (ai < seg.audio_packets.size() && seg.audio_packets[ai]->pts <= vpts) {
+          AVPacket *ap = av_packet_clone(seg.audio_packets[ai++]);
+          ap->stream_index = as->index;
+          av_interleaved_write_frame(out, ap);
+          av_packet_free(&ap);
+        }
+        AVPacket *vp = av_packet_clone(seg.video_packets[vi]);
+        vp->stream_index = vs->index;
+        av_interleaved_write_frame(out, vp);
+        av_packet_free(&vp);
+      }
+    } else {
+      // Start with frame 0 (keyframe), optionally padded to >=300 KB with a
+      // valid H.264 filler_data NAL (type 12) so 64 KB probe sees zero audio!
+      size_t ai = 0;
+      for (size_t vi = 0; vi < seg.video_packets.size(); ++vi) {
+        AVPacket *vp = av_packet_alloc();
+        if (vi == 0 && pad_first_keyframe_300kb) {
+          constexpr int kPadBytes = 300 * 1024;
+          const AVPacket *src = seg.video_packets[vi];
+          check(av_new_packet(vp, src->size + 6 + kPadBytes) == 0);
+          std::memcpy(vp->data, src->data, static_cast<size_t>(src->size));
+          uint8_t *filler = vp->data + src->size;
+          filler[0] = 0x00;
+          filler[1] = 0x00;
+          filler[2] = 0x00;
+          filler[3] = 0x01;
+          filler[4] = 0x0C;  // H.264 filler_data NAL
+          std::memset(filler + 5, 0xFF, kPadBytes);
+          filler[5 + kPadBytes] = 0x80;  // RBSP stop bit
+          vp->pts = src->pts;
+          vp->dts = src->dts;
+          vp->duration = src->duration;
+          vp->flags = src->flags;
+        } else {
+          check(av_packet_ref(vp, seg.video_packets[vi]) == 0);
+        }
+        vp->stream_index = vs->index;
+        av_write_frame(out, vp);
+        av_packet_free(&vp);
+
+        if (as && vi >= 2) {
+          const int64_t vpts = seg.video_packets[vi]->pts;
+          while (ai < seg.audio_packets.size() && seg.audio_packets[ai]->pts <= vpts) {
+            AVPacket *ap = av_packet_clone(seg.audio_packets[ai++]);
+            ap->stream_index = as->index;
+            av_write_frame(out, ap);
+            av_packet_free(&ap);
+          }
+        }
+      }
+    }
+    av_write_trailer(out);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+  };
+
+  struct NonSeekableTs {
+    std::vector<uint8_t> bytes;
+    size_t pos = 0;
+    AVIOContext *avio = nullptr;
+    AVFormatContext *fmt = nullptr;
+
+    static int read_packet(void *opaque, uint8_t *buf, int buf_size) {
+      auto *self = static_cast<NonSeekableTs *>(opaque);
+      if (self->pos >= self->bytes.size()) return AVERROR_EOF;
+      const size_t n = std::min<size_t>(static_cast<size_t>(buf_size),
+                                        self->bytes.size() - self->pos);
+      std::memcpy(buf, self->bytes.data() + self->pos, n);
+      self->pos += n;
+      return static_cast<int>(n);
+    }
+
+    explicit NonSeekableTs(const fs::path &ts_path) {
+      const size_t sz = static_cast<size_t>(fs::file_size(ts_path));
+      bytes.resize(sz);
+      FILE *fp = std::fopen(ts_path.c_str(), "rb");
+      check(fp != nullptr);
+      check(std::fread(bytes.data(), 1, sz, fp) == sz);
+      std::fclose(fp);
+
+      constexpr int kIoBuf = 4096;
+      auto *io_buf = static_cast<uint8_t *>(av_malloc(kIoBuf));
+      check(io_buf != nullptr);
+      avio = avio_alloc_context(io_buf, kIoBuf, 0, this, &read_packet, nullptr, nullptr);
+      check(avio != nullptr);
+      avio->seekable = 0;
+
+      fmt = avformat_alloc_context();
+      check(fmt != nullptr);
+      fmt->pb = avio;
+      fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+      AVDictionary *opts = nullptr;
+      av_dict_set(&opts, "flags", "low_delay", 0);
+      av_dict_set(&opts, "probesize", "65536", 0);
+      av_dict_set(&opts, "analyzeduration", "250000", 0);
+      av_dict_set(&opts, "fpsprobesize", "0", 0);
+      const AVInputFormat *mpegts_in = av_find_input_format("mpegts");
+      check(avformat_open_input(&fmt, nullptr, mpegts_in, &opts) == 0);
+      av_dict_free(&opts);
+      check(avformat_find_stream_info(fmt, nullptr) >= 0);
+    }
+
+    ~NonSeekableTs() {
+      avformat_close_input(&fmt);
+      if (avio) {
+        av_freep(&avio->buffer);
+        avio_context_free(&avio);
+      }
+    }
+  };
+
+  // Case 5A: 300 KB keyframe followed by AAC -> audio stream unprobed at open,
+  // deferred audio decoder opens from first ADTS packet, live audio decodes,
+  // and IsoRecorder records playable file WITH audio!
+  {
+    TempDir dir("big_kf_audio");
+    const fs::path ts_path = dir.path / "big_kf.ts";
+    write_ts_file(ts_path, true, true, false);
+    NonSeekableTs stream(ts_path);
+    AVFormatContext *in = stream.fmt;
+    const int vidx = av_find_best_stream(in, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    check(vidx >= 0);
+    // Reproduce the exact bug: av_find_best_stream skips the unprobed audio
+    // stream (or leaves sample_rate == 0), while find_audio_stream_index finds it.
+    bool needs_deferred = false;
+    const int aidx = openstream::find_audio_stream_index(in, vidx, &needs_deferred);
+    check(aidx >= 0 && needs_deferred);
+    check(in->streams[aidx]->codecpar->sample_rate == 0);
+
+    AVCodecParameters *audio_params = avcodec_parameters_alloc();
+    check(avcodec_parameters_copy(audio_params, in->streams[aidx]->codecpar) == 0);
+    AVCodecContext *adec = nullptr;
+
+    TempDir rec_dir("big_kf_iso");
+    IsoRecorder recorder;
+    OpenStreamIsoRecordConfig cfg;
+    cfg.output_dir = rec_dir.path.string();
+    cfg.container = "mkv";
+    cfg.include_audio = true;
+    recorder.on_stream_opened(in->streams[vidx], in->streams[aidx]);
+    check(recorder.start(cfg, "BigKf"));
+
+    int live_audio_decoded = 0;
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *aframe = av_frame_alloc();
+    while (av_read_frame(in, pkt) >= 0) {
+      if (pkt->stream_index == vidx) {
+        recorder.push_packet(pkt, true);
+      } else if (pkt->stream_index == aidx) {
+        recorder.push_packet(pkt, false);
+        if (!adec) {
+          adec = openstream::open_audio_decoder_from_params(audio_params, pkt);
+        }
+        if (adec && avcodec_send_packet(adec, pkt) == 0) {
+          while (avcodec_receive_frame(adec, aframe) == 0) {
+            ++live_audio_decoded;
+            av_frame_unref(aframe);
+          }
+        }
+      }
+      av_packet_unref(pkt);
+    }
+    av_frame_free(&aframe);
+    av_packet_free(&pkt);
+    check(adec != nullptr && adec->sample_rate == 48000 && live_audio_decoded > 10);
+    avcodec_free_context(&adec);
+    avcodec_parameters_free(&audio_params);
+
+    wait_for_writer_drain(recorder);
+    recorder.stop();
+    recorder.shutdown();
+
+    const auto files = list_files(rec_dir.path);
+    check(files.size() == 1);
+    const auto p = verify_playable_file(files[0]);
+    check(p.width == 640 && p.height == 360);
+    check(p.decoded_video_frames >= 15 && p.decoded_audio_frames > 0);
+    std::cout << "PASS 300KB_kf_deferred_audio: live=" << live_audio_decoded
+              << "a, iso=" << p.decoded_video_frames << "v/" << p.decoded_audio_frames << "a\n";
+  }
+
+  // Case 5B: Audio-first stream (audio probed immediately, video opens as 0x0).
+  {
+    TempDir dir("audio_first");
+    const fs::path ts_path = dir.path / "audio_first.ts";
+    write_ts_file(ts_path, true, false, true);
+    NonSeekableTs stream(ts_path);
+    AVFormatContext *in = stream.fmt;
+    const int vidx = av_find_best_stream(in, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    check(vidx >= 0);
+    check(in->streams[vidx]->codecpar->width == 0 &&
+          in->streams[vidx]->codecpar->height == 0);
+    bool needs_deferred = false;
+    const int aidx = openstream::find_audio_stream_index(in, vidx, &needs_deferred);
+    check(aidx >= 0 && !needs_deferred);
+    AVCodecContext *adec =
+        openstream::open_audio_decoder_from_params(in->streams[aidx]->codecpar);
+    check(adec != nullptr && adec->sample_rate == 48000);
+
+    TempDir rec_dir("audio_first_iso");
+    IsoRecorder recorder;
+    OpenStreamIsoRecordConfig cfg;
+    cfg.output_dir = rec_dir.path.string();
+    cfg.container = "mp4";
+    cfg.include_audio = true;
+    recorder.on_stream_opened(in->streams[vidx], in->streams[aidx]);
+    check(recorder.start(cfg, "AudioFirst"));
+
+    int live_audio_decoded = 0;
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *aframe = av_frame_alloc();
+    while (av_read_frame(in, pkt) >= 0) {
+      if (pkt->stream_index == vidx) {
+        recorder.push_packet(pkt, true);
+      } else if (pkt->stream_index == aidx) {
+        recorder.push_packet(pkt, false);
+        if (avcodec_send_packet(adec, pkt) == 0) {
+          while (avcodec_receive_frame(adec, aframe) == 0) {
+            ++live_audio_decoded;
+            av_frame_unref(aframe);
+          }
+        }
+      }
+      av_packet_unref(pkt);
+    }
+    av_frame_free(&aframe);
+    av_packet_free(&pkt);
+    avcodec_free_context(&adec);
+    check(live_audio_decoded > 10);
+
+    wait_for_writer_drain(recorder);
+    recorder.stop();
+    recorder.shutdown();
+
+    const auto files = list_files(rec_dir.path);
+    check(files.size() == 1);
+    const auto p = verify_playable_file(files[0]);
+    check(p.width == 640 && p.height == 360);
+    check(p.decoded_video_frames >= 15 && p.decoded_audio_frames > 0);
+    std::cout << "PASS audio_first_stream: live=" << live_audio_decoded
+              << "a, iso=" << p.decoded_video_frames << "v/" << p.decoded_audio_frames << "a\n";
+  }
+
+  // Case 5C: True video-only stream returns -1 (no audio stream).
+  {
+    TempDir dir("true_video_only");
+    const fs::path ts_path = dir.path / "video_only.ts";
+    write_ts_file(ts_path, false, false, false);
+    NonSeekableTs stream(ts_path);
+    AVFormatContext *in = stream.fmt;
+    const int vidx = av_find_best_stream(in, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    check(vidx >= 0);
+    bool needs_deferred = true;
+    check(openstream::find_audio_stream_index(in, vidx, &needs_deferred) == -1);
+    check(!needs_deferred);
+    std::cout << "PASS true_video_only: find_audio_stream_index == -1\n";
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -710,5 +1172,8 @@ int main() {
   test_reconnects_and_stop_before_keyframe();
   test_header_failure_deletes_file_and_backs_off();
   test_real_mpegts_over_srt_zero_dimensions();
+  test_deferred_audio_wait_and_late_audio_segment_split();
+  test_quick_stop_and_start_resets_session_state();
+  test_mpegts_large_keyframe_and_audio_first_probing();
   return 0;
 }

@@ -356,7 +356,8 @@ int main() {
         if (a) {
           check(*a > last_a);
           check(*a + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
-          check(*a <= now + static_cast<uint64_t>(MediaClock::kMaxAheadNs));
+          check(*a <= now + static_cast<uint64_t>(kAvOffsetNs) +
+                          static_cast<uint64_t>(MediaClock::kMaxAheadNs));
           last_a = *a;
         } else {
           ++dropped_a;
@@ -369,6 +370,157 @@ int main() {
       if (std::abs(drift_us_per_sec) <= 1000) {
         check(dropped_a == 0);
         check(clock.gap_count() == 0);
+      }
+    }
+
+    // 6. Steady inter-stream offsets of +/-50, 150, 300, and 1000 ms, started
+    // by audio first and by video first: neither healthy stream is ever
+    // dropped continuously, timestamps stay monotonic and >= now - kMaxLateNs,
+    // and A/V sync matches the steady offset.
+    for (int offset_ms : {-1000, -300, -150, -50, 50, 150, 300, 1000}) {
+      for (bool audio_first : {true, false}) {
+        MediaClock clock;
+        const uint64_t obs_base = 700'000 * ms;
+        const int64_t pts_base = 10'000 * static_cast<int64_t>(ms);
+        const int64_t offset_ns = static_cast<int64_t>(offset_ms) * static_cast<int64_t>(ms);
+        uint64_t last_v = 0, last_a = 0;
+        int emitted_v = 0, emitted_a = 0, synced_pairs = 0;
+
+        for (int i = 0; i < 200; ++i) {
+          const uint64_t wall_ns = static_cast<uint64_t>(i) * 20 * ms;
+          const uint64_t now = obs_base + wall_ns;
+          const int64_t pts_v = pts_base + static_cast<int64_t>(wall_ns);
+          const int64_t pts_a = pts_v + offset_ns;
+
+          std::optional<uint64_t> v, a;
+          if (audio_first) {
+            a = clock.map(pts_a, now, nullptr, Stream::Audio);
+            v = clock.map(pts_v, now, nullptr, Stream::Video);
+          } else {
+            v = clock.map(pts_v, now, nullptr, Stream::Video);
+            a = clock.map(pts_a, now, nullptr, Stream::Audio);
+          }
+          if (v) {
+            check(*v > last_v);
+            check(*v + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+            last_v = *v;
+            ++emitted_v;
+          }
+          if (a) {
+            check(*a > last_a);
+            check(*a + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+            last_a = *a;
+            ++emitted_a;
+          }
+          if (v && a && i >= 3) {
+            const int64_t av_diff = static_cast<int64_t>(*a) - static_cast<int64_t>(*v);
+            check(std::abs(av_diff - offset_ns) <= 1'000'000LL);
+            ++synced_pairs;
+          }
+        }
+        check(emitted_v >= 195);
+        check(emitted_a >= 195);
+        check(synced_pairs >= 195);
+        check(clock.gap_count() == 0);
+      }
+    }
+
+    // 7. Stall + permanent shift on top of a steady +/-300 ms A/V offset:
+    // re-anchors once and keeps exact +/-300 ms A/V sync without dropping
+    // either stream afterwards.
+    for (int offset_ms : {-300, 300}) {
+      MediaClock clock;
+      const uint64_t obs_base = 800'000 * ms;
+      const int64_t pts_base = 10'000 * static_cast<int64_t>(ms);
+      const int64_t offset_ns = static_cast<int64_t>(offset_ms) * static_cast<int64_t>(ms);
+      uint64_t last_v = 0, last_a = 0;
+      int64_t t_ms = 0;
+      for (; t_ms < 1000; t_ms += 20) {
+        const uint64_t now = obs_base + static_cast<uint64_t>(t_ms) * ms;
+        const int64_t pts_v = pts_base + t_ms * static_cast<int64_t>(ms);
+        if (auto v = clock.map(pts_v, now, nullptr, Stream::Video)) {
+          check(*v > last_v && *v + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+          last_v = *v;
+        }
+        if (auto a = clock.map(pts_v + offset_ns, now, nullptr, Stream::Audio)) {
+          check(*a > last_a && *a + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+          last_a = *a;
+        }
+      }
+      // 1 s stall with permanent +400 ms shift.
+      int synced_after = 0;
+      for (int i = 0; i < 60; ++i) {
+        const uint64_t now = obs_base + static_cast<uint64_t>(t_ms + 1000 + i * 20) * ms;
+        const int64_t pts_v = pts_base + (t_ms + 600 + i * 20) * static_cast<int64_t>(ms);
+        const auto v = clock.map(pts_v, now, nullptr, Stream::Video);
+        const auto a = clock.map(pts_v + offset_ns, now, nullptr, Stream::Audio);
+        if (v) {
+          check(*v > last_v && *v + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+          last_v = *v;
+        }
+        if (a) {
+          check(*a > last_a && *a + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+          last_a = *a;
+        }
+        if (v && a) {
+          const int64_t av_diff = static_cast<int64_t>(*a) - static_cast<int64_t>(*v);
+          check(std::abs(av_diff - offset_ns) <= 1'000'000LL);
+          ++synced_after;
+        }
+      }
+      check(clock.gap_count() == 1);
+      check(synced_after >= 45);
+    }
+
+    // 8. Untimed audio fallback draining after a 0.3/1/3 s stall: snaps out
+    // of staleness, drops excess backlog frames so timestamps never run more
+    // than kMaxUntimedAudioAheadNs ahead of now, never goes backwards, and
+    // resumes click-free in normal playback.
+    for (int stall_ms : {300, 1000, 3000}) {
+      constexpr uint64_t kFrameNs = 21'333'333ULL;
+      uint64_t audio_clock_ns = 0;
+      uint64_t last_out = 0;
+      uint64_t now = 900'000 * ms;
+      for (int i = 0; i < 50; ++i) {
+        const auto ts = MediaClock::next_untimed_audio_ns(audio_clock_ns, now, now);
+        check(ts.has_value());
+        check(*ts > last_out);
+        check(*ts + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+        check(*ts <= now + MediaClock::kMaxUntimedAudioAheadNs);
+        last_out = *ts;
+        audio_clock_ns = *ts + kFrameNs;
+        now += kFrameNs;
+      }
+      // Stall followed by a burst of backlog frames arriving in 5 ms.
+      now += static_cast<uint64_t>(stall_ms) * ms;
+      const int burst_frames = stall_ms / 20;
+      int dropped = 0;
+      for (int i = 0; i < burst_frames; ++i) {
+        const uint64_t burst_now =
+            now + static_cast<uint64_t>((i * 5) / std::max(1, burst_frames)) * ms;
+        const auto ts = MediaClock::next_untimed_audio_ns(audio_clock_ns, burst_now, burst_now);
+        if (ts) {
+          check(*ts > last_out);
+          check(*ts + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= burst_now);
+          check(*ts <= burst_now + MediaClock::kMaxUntimedAudioAheadNs);
+          last_out = *ts;
+          audio_clock_ns = *ts + kFrameNs;
+        } else {
+          ++dropped;
+        }
+      }
+      check(dropped > 0);
+      // Normal cadence resumes cleanly with zero drops once wall clock passes.
+      now += 100 * ms;
+      for (int i = 0; i < 30; ++i) {
+        const auto ts = MediaClock::next_untimed_audio_ns(audio_clock_ns, now, now);
+        check(ts.has_value());
+        check(*ts > last_out);
+        check(*ts + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+        check(*ts <= now + MediaClock::kMaxUntimedAudioAheadNs);
+        last_out = *ts;
+        audio_clock_ns = *ts + kFrameNs;
+        now += kFrameNs;
       }
     }
   }

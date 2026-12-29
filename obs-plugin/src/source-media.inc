@@ -580,9 +580,11 @@ bool open_video_decoder(AVFormatContext *format_ctx,
 
 bool open_audio_decoder(AVFormatContext *format_ctx,
                         int *audio_stream_index,
-                        CodecContextPtr *decoder_ctx) {
-  const int best_stream = av_find_best_stream(
-      format_ctx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+                        CodecContextPtr *decoder_ctx,
+                        int video_stream_index = -1) {
+  bool needs_deferred_open = false;
+  const int best_stream = openstream::find_audio_stream_index(
+      format_ctx, video_stream_index, &needs_deferred_open);
   if (best_stream < 0) {
     blog(LOG_INFO, "[OpenStream] No audio stream found (video-only mode)");
     *audio_stream_index = -1;
@@ -590,32 +592,24 @@ bool open_audio_decoder(AVFormatContext *format_ctx,
   }
 
   AVStream *stream = format_ctx->streams[best_stream];
-  const AVCodec *decoder = avcodec_find_decoder(stream->codecpar->codec_id);
-  if (!decoder) {
-    blog(LOG_WARNING,
-         "[OpenStream] No audio decoder found for codec id %d",
-         stream->codecpar->codec_id);
-    *audio_stream_index = -1;
-    return false;
+  if (needs_deferred_open) {
+    *audio_stream_index = best_stream;
+    decoder_ctx->reset();
+    blog(LOG_INFO,
+         "[OpenStream] Audio stream %d (%s) pending first packet parameters",
+         best_stream,
+         avcodec_get_name(stream->codecpar->codec_id));
+    return true;
   }
 
-  CodecContextPtr codec_ctx(avcodec_alloc_context3(decoder));
+  int err = 0;
+  CodecContextPtr codec_ctx(
+      openstream::open_audio_decoder_from_params(stream->codecpar, nullptr, &err));
   if (!codec_ctx) {
-    *audio_stream_index = -1;
-    return false;
-  }
-
-  int result = avcodec_parameters_to_context(codec_ctx.get(), stream->codecpar);
-  if (result < 0) {
-    *audio_stream_index = -1;
-    return false;
-  }
-
-  result = avcodec_open2(codec_ctx.get(), decoder, nullptr);
-  if (result < 0) {
     blog(LOG_WARNING,
-         "[OpenStream] Could not open audio decoder: %s",
-         av_error(result).c_str());
+         "[OpenStream] Could not open audio decoder (%s): %s",
+         avcodec_get_name(stream->codecpar->codec_id),
+         av_error(err).c_str());
     *audio_stream_index = -1;
     return false;
   }
@@ -945,19 +939,21 @@ uint64_t decode_packets(OpenStreamSource *ctx,
                         CodecContextPtr *video_decoder_ctx_ptr,
                         VideoDecoderHwState *video_hw_state,
                         int audio_stream_index,
-                        AVCodecContext *audio_decoder_ctx,
+                        CodecContextPtr *audio_decoder_ctx_ptr,
                         int buffer_ms, uint64_t *audio_frames_out = nullptr) {
   PacketPtr packet(av_packet_alloc());
   FramePtr frame(av_frame_alloc());
   FramePtr sw_frame(av_frame_alloc());
   FramePtr audio_frame(av_frame_alloc());
   if (!packet || !frame || !sw_frame || !audio_frame ||
-      ((!video_decoder_ctx_ptr || !*video_decoder_ctx_ptr) && !audio_decoder_ctx)) {
+      ((!video_decoder_ctx_ptr || !*video_decoder_ctx_ptr) &&
+       audio_stream_index < 0)) {
     blog(LOG_WARNING, "[OpenStream] Could not allocate decode packet/frame");
     return 0;
   }
 
   AVCodecContext *video_decoder_ctx = video_decoder_ctx_ptr ? video_decoder_ctx_ptr->get() : nullptr;
+  AVCodecContext *audio_decoder_ctx = audio_decoder_ctx_ptr ? audio_decoder_ctx_ptr->get() : nullptr;
   SwsContextPtr sws_ctx(nullptr);
   SwsContextPtr preview_sws_ctx(nullptr);
   std::vector<uint8_t> bgra_buffer;
@@ -997,21 +993,30 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       return 0;
     }
   }
+  std::unique_ptr<AVCodecParameters, AvDeleter> audio_params;
+  if (audio_stream) {
+    audio_params.reset(avcodec_parameters_alloc());
+    if (!audio_params || avcodec_parameters_copy(audio_params.get(), audio_stream->codecpar) < 0) {
+      audio_params.reset();
+    }
+  }
   uint64_t arrival_ns = 0, delay_ns = 0;
   ctx->srt_transport_ms = 0;
   ctx->measured_video_latency_ns = 0;
   const auto presentation = [&](const AVFrame *decoded, AVRational time_base,
-                                MediaClock::Stream kind, uint64_t fallback) -> std::optional<uint64_t> {
+                                MediaClock::Stream kind,
+                                std::optional<uint64_t> fallback) -> std::optional<uint64_t> {
     const auto pts = source_timestamp_ns(decoded, time_base);
     if (!pts || *pts < 0) return fallback;
     const uint64_t now_ns = os_gettime_ns();
-    // If decoding fell behind the PlaybackQueue deadline, advance obs_now_ns
-    // to match the actual output clock so MediaClock never emits timestamps
-    // further behind OBS's real clock than its lateness bound.
-    const uint64_t obs_now_ns =
-        now_ns > delay_ns ? std::max(arrival_ns, now_ns - delay_ns) : arrival_ns;
+    // If decoding fell behind the PlaybackQueue deadline, advance arrival_ns
+    // to match the actual pre-delay output clock so MediaClock never emits
+    // timestamps further behind OBS's real clock than its lateness bound.
+    if (now_ns > delay_ns && now_ns - delay_ns > arrival_ns) {
+      arrival_ns = now_ns - delay_ns;
+    }
     bool gap = false;
-    const auto mapped = media_clock.map(*pts, obs_now_ns, &gap, kind);
+    const auto mapped = media_clock.map(*pts, arrival_ns, &gap, kind);
     if (gap) blog(LOG_WARNING, "[OpenStream] Media timestamp discontinuity");
     if (!mapped) return std::nullopt;
     return MediaClock::present(*mapped, delay_ns);
@@ -1253,17 +1258,14 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       }
 
       // Missing AAC timestamps continue from the preceding sample boundary,
-      // clamped so a stall never feeds a stale fallback timestamp to OBS.
+      // snapped forward after stalls and capped so draining a backlog never
+      // runs untimed audio far ahead of real time.
       const uint64_t now_ns = os_gettime_ns();
       const uint64_t frame_duration_ns =
           static_cast<uint64_t>(audio_frame->nb_samples) * 1'000'000'000ULL /
           static_cast<uint64_t>(sample_rate);
-      uint64_t fallback_ns =
-          audio_clock_ns ? audio_clock_ns : std::max(arrival_ns + delay_ns, now_ns);
-      if (now_ns > fallback_ns &&
-          now_ns - fallback_ns > static_cast<uint64_t>(MediaClock::kMaxLateNs)) {
-        fallback_ns = now_ns;
-      }
+      const auto fallback_ns = MediaClock::next_untimed_audio_ns(
+          audio_clock_ns, now_ns, arrival_ns + delay_ns);
       const auto timestamp = presentation(audio_frame.get(), audio_time_base,
                                           MediaClock::Stream::Audio, fallback_ns);
       if (!timestamp) {
@@ -1460,6 +1462,20 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       }
       drain_video();
     } else if (audio_stream_index >= 0 && packet->stream_index == audio_stream_index) {
+      if (!audio_decoder_ctx && audio_decoder_ctx_ptr && audio_params) {
+        int open_err = 0;
+        CodecContextPtr opened(openstream::open_audio_decoder_from_params(
+            audio_params.get(), packet.get(), &open_err));
+        if (opened) {
+          blog(LOG_INFO,
+               "[OpenStream] Opened deferred audio decoder: %s, %d Hz, %d channels",
+               avcodec_get_name(opened->codec_id),
+               opened->sample_rate,
+               opened->ch_layout.nb_channels);
+          *audio_decoder_ctx_ptr = std::move(opened);
+          audio_decoder_ctx = audio_decoder_ctx_ptr->get();
+        }
+      }
       if (!audio_decoder_ctx) {
         av_packet_unref(packet.get());
         continue;
