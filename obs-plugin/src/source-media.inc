@@ -973,6 +973,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   // tracked per stream inside MediaClock so interleaved audio/video frames do
   // not look like timestamp rewinds.
   MediaClock media_clock;
+  SmoothPlayout smooth_playout;
   uint64_t video_frames_output = 0;
   uint64_t audio_frames_output = 0;
   struct Session {
@@ -1189,11 +1190,13 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       }
 
       const uint64_t now_ns = os_gettime_ns();
-      const auto timestamp = presentation(frame.get(), video_time_base,
-                                          MediaClock::Stream::Video, now_ns);
+      auto timestamp = presentation(frame.get(), video_time_base,
+                                    MediaClock::Stream::Video, now_ns);
       if (!timestamp) {
-        av_frame_unref(frame.get());
-        continue;
+        // Late video is still the newest picture: show it at once so a stall
+        // catches up visibly instead of freezing until the backlog is gone.
+        smooth_playout.restart();
+        timestamp = now_ns;
       }
       uint64_t out_timestamp_ns = *timestamp;
       if (last_video_out_ns != 0 && out_timestamp_ns <= last_video_out_ns) {
@@ -1204,6 +1207,8 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         }
         out_timestamp_ns = nudged;
       }
+      obs_source_set_async_unbuffered(
+          ctx->source, !smooth_playout.on_frame(now_ns, out_timestamp_ns));
       if (output_decoded_frame(ctx,
                                video_decoder_ctx,
                                frame_to_output,
