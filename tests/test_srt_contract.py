@@ -107,7 +107,8 @@ def test_srt_runtime_lifetime_is_process_scoped_and_disconnect_safe():
     assert "Could not create SRT socket\");\n      return false;" in connect
     assert "Could not resolve SRT host\");\n      releaseAttemptSocket(socket, attempt);\n      return false;" in connect
     assert "SRT connect failed: %s\", srt_getlasterror_str());\n      releaseAttemptSocket(socket, attempt);\n      return false;" in connect
-    assert "Could not create SRT listener socket\");\n      disconnect();\n      return false;" in listen
+    assert "Could not create SRT listener socket\");\n      return false;" in listen
+    assert listen.index("disconnectLifecycle(expectedLifecycleGeneration)") < listen.index("srt_create_socket()")
     assert "SRT bind failed: %s\", srt_getlasterror_str());\n      closeListenerSocket(listenerSocket);\n      return false;" in listen
     assert "SRT listen failed: %s\", srt_getlasterror_str());\n      closeListenerSocket(listenerSocket);\n      return false;" in listen
     assert "srt_epoll_uwait(epoll, &event, 1, kListenerAcceptPollMs)" in listen

@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstdint>
@@ -1039,7 +1040,7 @@ class NativeSender {
 
   bool listen(const std::string &url, uint64_t expectedLifecycleGeneration) {
 #if OPENSTREAM_HAVE_LIBSRT
-    disconnect();
+    if (!disconnectLifecycle(expectedLifecycleGeneration)) return false;
     const auto parsed = parseSrtUrl(url);
     if (!parsed) {
       logError("Invalid SRT listener URL");
@@ -1053,7 +1054,6 @@ class NativeSender {
     const SRTSOCKET listenerSocket = srt_create_socket();
     if (listenerSocket == SRT_INVALID_SOCK) {
       logError("Could not create SRT listener socket");
-      disconnect();
       return false;
     }
     if (!setListenerSocketForLifecycle(listenerSocket, expectedLifecycleGeneration)) {
@@ -1095,11 +1095,21 @@ class NativeSender {
       return false;
     }
 
+    // libsrt keeps a closed listener's UDP socket for about a second, and a new
+    // bind to the same port silently reuses it. After a network change that
+    // would leave the listener answering OBS over the old network for good.
+    const std::string route = parsed->localAddress + "|" + parsed->localInterface + "|" +
+                              std::to_string(parsed->networkHandle);
+    if (route != listenerRoute() && !waitForPortRelease(address, expectedLifecycleGeneration)) {
+      closeListenerSocket(listenerSocket);
+      return false;
+    }
     if (!bindRouteSocket(listenerSocket, *parsed, address)) {
       __android_log_print(ANDROID_LOG_ERROR, kTag, "SRT bind failed: %s", srt_getlasterror_str());
       closeListenerSocket(listenerSocket);
       return false;
     }
+    setListenerRoute(route);
     if (srt_listen(listenerSocket, 1) == SRT_ERROR) {
       __android_log_print(ANDROID_LOG_ERROR, kTag, "SRT listen failed: %s", srt_getlasterror_str());
       closeListenerSocket(listenerSocket);
@@ -1227,6 +1237,36 @@ class NativeSender {
   }
 
 #if OPENSTREAM_HAVE_LIBSRT
+  std::string listenerRoute() const {
+    std::lock_guard<std::mutex> lock(socketMutex_);
+    return listenerRoute_;
+  }
+
+  void setListenerRoute(const std::string &route) {
+    std::lock_guard<std::mutex> lock(socketMutex_);
+    listenerRoute_ = route;
+  }
+
+  // Returns false when the session was cancelled or the port never came free.
+  bool waitForPortRelease(const sockaddr_in &address, uint64_t expectedLifecycleGeneration) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(5);
+    while (isLifecycleCurrent(expectedLifecycleGeneration)) {
+      const int probe = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+      if (probe < 0) return false;
+      const bool free =
+          ::bind(probe, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0;
+      ::close(probe);
+      if (free) return isLifecycleCurrent(expectedLifecycleGeneration);
+      if (std::chrono::steady_clock::now() >= deadline) {
+        logError("SRT port is still in use after a network change");
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+  }
+
   // Hotspots without internet are not the default network. Without this, replies
   // to OBS would leave over mobile data. Failure falls back to normal routing.
   bool bindNetworkSocket(int socket, const SrtUrl &url, const sockaddr_in &address) {
@@ -1851,15 +1891,15 @@ class NativeSender {
     // DSCP AF41 (0x88) maps to 802.11e WMM VI (Video) on Wi-Fi routers for lower
     // channel contention delay under congestion. Leave SRTO_MAXBW at SRT's live
     // default (-1) so SRT's pacer never artificially delays IDR keyframes past
-    // tight 40-80 ms TLPKTDROP deadlines. Keep SRTO_SNDBUF bounded (384 KB for
-    // OBS) so congestion back-pressures into sendMedia() for GOP-clean video
-    // shedding and audio preservation instead of multi-MB blind bufferbloat.
+    // tight TLPKTDROP deadlines. Leave room in the OBS SRT buffer for both
+    // RTT flight bytes and an IDR burst. sendMedia() still bounds excess
+    // backlog for GOP-clean video shedding and audio preservation.
     const int ipTos = 0x88;
     const int lossMaxTtl = isIrl ? 20 : 10;
     const int nakReport = 1;
     const int overheadBw = isIrl ? 35 : 30;
     const int udpSndBuf = isIrl ? 1024 * 1024 : 512 * 1024;
-    const int srtSndBuf = isIrl ? 2 * 1024 * 1024 : 384 * 1024;
+    const int srtSndBuf = isIrl ? 2 * 1024 * 1024 : 768 * 1024;
     srt_setsockopt(socket, 0, SRTO_IPTOS, &ipTos, sizeof ipTos);
     srt_setsockopt(socket, 0, SRTO_LOSSMAXTTL, &lossMaxTtl, sizeof lossMaxTtl);
     srt_setsockopt(socket, 0, SRTO_NAKREPORT, &nakReport, sizeof nakReport);
@@ -2148,6 +2188,8 @@ class NativeSender {
   std::mutex ioMutex_;
   SRTSOCKET socket_ = SRT_INVALID_SOCK;
   SRTSOCKET listener_socket_ = SRT_INVALID_SOCK;
+  // Route of the last bound listener.
+  std::string listenerRoute_;
   BondingApi bondingApi_{};
   std::optional<SrtUrl> hotBackupRoute_;
   bool hotBackupAttempted_ = false;

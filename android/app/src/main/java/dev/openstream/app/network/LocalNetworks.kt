@@ -59,6 +59,20 @@ class LocalNetworks(context: Context) {
     /** Native handle for sockets that connect to [host], or 0 when Android already routes them correctly. */
     fun handleForHost(host: String): Long = handle(linkReaching(host, links()))
 
+    fun usesWifiForLocal(localAddress: String): Boolean {
+        val links = links()
+        val link = linkFor(localAddress, links)
+        if (link != null) return link.wifi
+        return UsbNetworkSupport.collectIpv4Endpoints().any {
+            it.hostAddress == localAddress && isHotspot(it, links)
+        }
+    }
+
+    fun usesWifiForHost(host: String): Boolean {
+        val links = links()
+        return (linkReaching(host, links) ?: links.firstOrNull { it.isDefault })?.wifi == true
+    }
+
     private fun handle(link: Link?): Long = link?.takeIf(::needsBinding)?.network?.networkHandle ?: 0L
 
     companion object {

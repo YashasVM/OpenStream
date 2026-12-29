@@ -92,14 +92,27 @@ class Phone:
                 time.sleep(0.3)
 
     def start_camera(self):
-        self.sender = subprocess.Popen(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-re",
-             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
-             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15", "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-ac", "1", "-f", "mpegts",
-             f"srt://127.0.0.1:{self.media_port}?mode=listener&latency=80000"],
-            stdin=subprocess.DEVNULL)
+        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-re",
+                   "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
+                   "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                   "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15", "-pix_fmt", "yuv420p",
+                   "-c:a", "aac", "-ac", "1", "-f", "mpegts"]
+        for attempt in range(5):
+            self.media_port = free_udp_port()
+            sender = subprocess.Popen(
+                [*command, f"srt://127.0.0.1:{self.media_port}?mode=listener&latency=80000"],
+                stdin=subprocess.DEVNULL)
+            # A port can be claimed after free_udp_port() closes its probe socket.
+            # Retry only if FFmpeg exits during listener startup; a live process is
+            # the long-running stream and the phone can announce this port safely.
+            deadline = time.monotonic() + 1.0
+            while sender.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if sender.poll() is None:
+                self.sender = sender
+                return
+            sender.wait()
+        raise RuntimeError("FFmpeg could not open an SRT listener after 5 port attempts")
 
     def stop_camera(self):
         if self.sender:
