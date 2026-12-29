@@ -20,7 +20,7 @@ def test_ingress_timing_and_iso_precede_shared_decode_queue():
     assert enqueue < decoder.index("avcodec_send_packet(audio_decoder_ctx")
     assert "camera_sync.remove(source)" in decoder
     queue = (SRC / "playback-queue.hpp").read_text(encoding="utf-8")
-    assert "bytes_ >=" in queue and "items_.size() >=" in queue
+    assert "bytes_ < 32 * 1024 * 1024" in queue and "items_.size() < 256" in queue
 
 
 def test_ingress_can_block_while_decoder_drains_until_eof():

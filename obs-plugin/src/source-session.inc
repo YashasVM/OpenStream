@@ -33,6 +33,14 @@ struct OpenStreamSource {
   std::atomic<bool> slot_busy = false;
   std::atomic<bool> stop_requested = false;
   std::atomic<bool> renegotiate_requested = false;
+  std::mutex playback_mutex;
+  openstream::PlaybackQueue<PacketPtr> *active_playback = nullptr;
+
+  void cancel_playback() {
+    std::lock_guard<std::mutex> lock(playback_mutex);
+    if (active_playback) active_playback->cancel();
+  }
+
   DiscoveryAdvertiser discovery;
   PhoneDiscoveryReceiver phone_discovery;
   std::thread worker;
@@ -452,6 +460,7 @@ bool apply_mic_only_profile(OpenStreamSource *ctx, const std::string &host, int 
     }
     if (trigger_renegotiate && ctx) {
       ctx->renegotiate_requested = true;
+      ctx->cancel_playback();
     }
     blog(LOG_INFO, "[OpenStream] Phone confirmed stream profile: %s",
          audio_only ? "Audio Only" : "Camera + Audio");

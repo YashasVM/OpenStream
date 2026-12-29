@@ -62,6 +62,7 @@ void openstream_stop_worker(OpenStreamSource *ctx) {
   // assign/join). Recursive mutex: start() calls stop() for restarts.
   std::lock_guard<std::recursive_mutex> lock(ctx->start_stop_mutex);
   ctx->phone_discovery.request_stop(ctx->stop_requested);
+  ctx->cancel_playback();
   ctx->listener_running = false;
   ctx->phone_connected = false;
   ctx->discovery.stop();
@@ -995,7 +996,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       return 0;
     }
   }
-  openstream::PlaybackQueue<PacketPtr> pending;
   uint64_t arrival_ns = 0, delay_ns = 0;
   ctx->srt_transport_ms = 0;
   ctx->measured_video_latency_ns = 0;
@@ -1272,6 +1272,19 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   const auto stopped = [&] {
     return ctx->stop_requested.load() || ctx->renegotiate_requested.load();
   };
+  openstream::PlaybackQueue<PacketPtr> pending;
+  struct ActivePlayback {
+    OpenStreamSource *source;
+    ~ActivePlayback() {
+      std::lock_guard<std::mutex> lock(source->playback_mutex);
+      source->active_playback = nullptr;
+    }
+  } active_playback{ctx};
+  {
+    std::lock_guard<std::mutex> lock(ctx->playback_mutex);
+    ctx->active_playback = &pending;
+    if (stopped()) pending.cancel();
+  }
   // Only ingress may block in FFmpeg. Keep ISO and capture measurements at
   // arrival while the decoder independently waits for the next A/V deadline.
   std::thread ingress([&, packet = std::move(packet)]() mutable {
@@ -1316,7 +1329,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
                                              measured, ctx->auto_sync.load(), ctx->manual_sync_ms.load());
       ctx->measured_video_latency_ns = measured ? int64_t(timing.latency_ms * 1'000'000) : 0;
       const auto bytes = static_cast<size_t>(packet->size);
-      if (!pending.push({std::move(packet), received_ns, timing.delay_ns, bytes}, stopped)) break;
+      if (!pending.push({std::move(packet), received_ns, timing.delay_ns, bytes})) break;
       packet.reset(av_packet_alloc());
       if (!packet) {
         blog(LOG_ERROR, "[OpenStream] Cannot allocate sync packet");
@@ -1326,7 +1339,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     pending.close();
   });
 
-  while (auto ready = pending.take(os_gettime_ns, stopped)) {
+  while (auto ready = pending.take(os_gettime_ns)) {
     packet = std::move(ready->packet);
     arrival_ns = ready->arrival_ns;
     delay_ns = ready->delay_ns;

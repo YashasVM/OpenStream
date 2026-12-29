@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -23,57 +22,65 @@ class PlaybackQueue {
     std::size_t bytes;
   };
 
-  template <class Stopped>
-  bool push(Item item, Stopped stopped) {
+  bool push(Item item) {
     std::unique_lock lock(mutex_);
-    while (!stopped() && !closed_ &&
-           (items_.size() >= 256 || bytes_ >= 32 * 1024 * 1024))
-      changed_.wait_for(lock, kStopPoll);
-    if (stopped() || closed_) return false;
+    space_.wait(lock, [&] {
+      return cancelled_ || closed_ || (items_.size() < 256 && bytes_ < 32 * 1024 * 1024);
+    });
+    if (cancelled_ || closed_) return false;
+    const bool was_empty = items_.empty();
     bytes_ += item.bytes;
     items_.push_back(std::move(item));
-    changed_.notify_one();
+    if (was_empty) ready_.notify_one();
     return true;
   }
 
-  template <class Now, class Stopped>
-  std::optional<Item> take(Now now, Stopped stopped) {
+  template <class Now>
+  std::optional<Item> take(Now now) {
     std::unique_lock lock(mutex_);
-    while (!stopped()) {
-      if (items_.empty()) {
-        if (closed_) break;
-        changed_.wait_for(lock, kStopPoll);
-        continue;
-      }
+    for (;;) {
+      ready_.wait(lock, [&] { return cancelled_ || closed_ || !items_.empty(); });
+      if (cancelled_ || items_.empty()) return std::nullopt;
       const auto &front = items_.front();
       const uint64_t deadline = front.arrival_ns + front.delay_ns;
       const uint64_t current = now();
       if (current < deadline) {
-        changed_.wait_for(lock, std::min(kStopPoll, std::chrono::nanoseconds(deadline - current)));
+        // The FIFO head cannot move until this consumer takes it. Only
+        // cancellation interrupts the deadline, even when ingress closes.
+        ready_.wait_for(lock, std::chrono::nanoseconds(deadline - current),
+                        [&] { return cancelled_; });
         continue;
       }
       Item ready = std::move(items_.front());
       items_.pop_front();
       bytes_ -= ready.bytes;
-      changed_.notify_one();
+      space_.notify_one();
       return ready;
     }
-    return std::nullopt;
   }
 
   void close() {
     std::lock_guard lock(mutex_);
     closed_ = true;
-    changed_.notify_all();
+    ready_.notify_one();
+    space_.notify_one();
+  }
+
+  void cancel() {
+    std::lock_guard lock(mutex_);
+    cancelled_ = true;
+    ready_.notify_one();
+    space_.notify_one();
   }
 
  private:
-  static constexpr std::chrono::nanoseconds kStopPoll = std::chrono::milliseconds(20);
   std::mutex mutex_;
-  std::condition_variable changed_;
+  std::condition_variable ready_;
+  std::condition_variable space_;
   std::deque<Item> items_;
   std::size_t bytes_ = 0;
   bool closed_ = false;
+  bool cancelled_ = false;
 };
 
 }  // namespace openstream
