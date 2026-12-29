@@ -3409,7 +3409,6 @@ class MainActivity : Activity() {
                 DynamicScaleSurface(
                     captureWidth = streamConfig.width,
                     captureHeight = streamConfig.height,
-                    captureFps = streamConfig.fps,
                     sensorUsesRealtimeClock = camera.sensorUsesRealtimeClock,
                     frameTransform = { camera.frameTransform },
                 ).also { scaler ->

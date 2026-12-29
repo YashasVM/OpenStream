@@ -39,14 +39,13 @@ import java.util.concurrent.atomic.AtomicInteger
 class DynamicScaleSurface(
     private val captureWidth: Int,
     private val captureHeight: Int,
-    private val captureFps: Int = 0,
     private val sensorUsesRealtimeClock: Boolean = true,
     private val frameTransform: () -> FrameTransform = { FrameTransform() },
 ) {
     private val released = AtomicBoolean(false)
     private val outputPaused = AtomicBoolean(false)
     private val flashFramesRemaining = AtomicInteger(0)
-    private val frameRateLimiter = FrameRateLimiter(captureFps)
+    private val frameRateLimiter = FrameRateLimiter()
     private var consecutiveSwapErrors = 0
     @Volatile var maxOutputFps = 0
     @Volatile var onFatalOutputError: ((String) -> Unit)? = null
