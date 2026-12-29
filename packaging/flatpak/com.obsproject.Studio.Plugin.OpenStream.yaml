@@ -1,0 +1,32 @@
+id: com.obsproject.Studio.Plugin.OpenStream
+branch: stable
+runtime: com.obsproject.Studio
+runtime-version: stable
+sdk: org.kde.Sdk//6.8
+build-extension: true
+separate-locales: false
+build-options:
+  prefix: /app/plugins/OpenStream
+
+modules:
+  - name: openstream-obs
+    buildsystem: cmake-ninja
+    builddir: true
+    subdir: obs-plugin
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - -DCMAKE_INSTALL_LIBDIR=lib
+      - -DBUILD_TESTING=OFF
+      - -DOPENSTREAM_VERSION=1.7.0
+    sources:
+      - type: git
+        url: https://github.com/YashasVM/OpenStream.git
+        tag: v1.7.0
+
+  - name: metainfo
+    buildsystem: simple
+    build-commands:
+      - install -Dm644 -t ${FLATPAK_DEST}/share/metainfo ${FLATPAK_ID}.metainfo.xml
+    sources:
+      - type: file
+        path: com.obsproject.Studio.Plugin.OpenStream.metainfo.xml

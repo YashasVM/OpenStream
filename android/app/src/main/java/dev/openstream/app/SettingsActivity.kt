@@ -117,14 +117,16 @@ class SettingsActivity : Activity() {
             }
         }
 
-        section("Updates")
-        card {
-            toggle("Check for new versions", KEY_UPDATE_CHECK, true) { on ->
-                prefs.edit().putBoolean(KEY_UPDATE_CHECK, on).apply()
-                renderValues()
-            }
-            updateValue = row("New version") {
-                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateCheck.RELEASE_PAGE))) }
+        if (!UpdateCheck.fromStore(this)) {
+            section("Updates")
+            card {
+                toggle("Check for new versions", KEY_UPDATE_CHECK, true) { on ->
+                    prefs.edit().putBoolean(KEY_UPDATE_CHECK, on).apply()
+                    renderValues()
+                }
+                updateValue = row("New version") {
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateCheck.RELEASE_PAGE))) }
+                }
             }
         }
 
@@ -312,7 +314,7 @@ class SettingsActivity : Activity() {
         val custom = prefs.getBoolean(KEY_LATENCY_CUSTOM, delay() != ConnectionTarget.DEFAULT_LATENCY_MS)
         delayValue.text = if (custom) "${delay()} ms" else "${StreamConfig.forQuality(current()).latencyMs} ms"
         portValue.text = port().toString()
-        updateValue.text = UpdateCheck.available(this) ?: "None"
+        if (::updateValue.isInitialized) updateValue.text = UpdateCheck.available(this) ?: "None"
         computerValue.text = prefs.getString(KEY_COMPUTER_ADDRESS, null) ?: "Automatic"
         phoneValue.text = phoneSummary()
     }

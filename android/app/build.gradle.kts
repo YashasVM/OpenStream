@@ -153,7 +153,9 @@ gradle.taskGraph.whenReady {
             task.path == ":app:bundleRelease" ||
             task.path == ":app:packageRelease"
     }
-    if (releaseTaskRequested && !hasReleaseSigning) {
+    // F-Droid builds unsigned and signs with its own key.
+    val unsignedAllowed = providers.gradleProperty("openstream.unsignedRelease").orNull == "true"
+    if (releaseTaskRequested && !hasReleaseSigning && !unsignedAllowed) {
         throw org.gradle.api.GradleException(
             "Release builds require OPENSTREAM_RELEASE_KEYSTORE, " +
                 "OPENSTREAM_RELEASE_STORE_PASSWORD, OPENSTREAM_RELEASE_KEY_ALIAS, " +

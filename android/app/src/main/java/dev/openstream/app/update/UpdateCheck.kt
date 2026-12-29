@@ -1,6 +1,7 @@
 package dev.openstream.app.update
 
 import android.content.Context
+import android.os.Build
 import dev.openstream.app.SettingsActivity
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -17,7 +18,7 @@ object UpdateCheck {
     /** The newest known release, if it is newer than this app and checks are on. */
     fun available(context: Context): String? {
         val prefs = prefs(context)
-        if (!prefs.getBoolean(SettingsActivity.KEY_UPDATE_CHECK, true)) return null
+        if (fromStore(context) || !prefs.getBoolean(SettingsActivity.KEY_UPDATE_CHECK, true)) return null
         val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: return null
         return prefs.getString(KEY_LATEST, null)?.takeIf { isNewer(it, installed) }
     }
@@ -26,7 +27,7 @@ object UpdateCheck {
     fun checkIfDue(context: Context, onFound: (String) -> Unit) {
         val app = context.applicationContext
         val prefs = prefs(app)
-        if (!prefs.getBoolean(SettingsActivity.KEY_UPDATE_CHECK, true)) return
+        if (fromStore(app) || !prefs.getBoolean(SettingsActivity.KEY_UPDATE_CHECK, true)) return
         val now = System.currentTimeMillis()
         if (now - prefs.getLong(KEY_LAST, 0) in 0 until DAY_MS) return
         Thread({
@@ -35,6 +36,19 @@ object UpdateCheck {
             prefs.edit().putLong(KEY_LAST, now).putString(KEY_LATEST, tag).apply()
             available(app)?.let(onFound)
         }, "OpenStreamUpdateCheck").apply { isDaemon = true; start() }
+    }
+
+    /** Stores update the app themselves, with their own signature. */
+    fun fromStore(context: Context): Boolean {
+        val installer = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                context.packageManager.getInstallSourceInfo(context.packageName).installingPackageName
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getInstallerPackageName(context.packageName)
+            }
+        }.getOrNull()
+        return installer == "com.android.vending" || installer?.startsWith("org.fdroid.") == true
     }
 
     private fun fetch(): String? {

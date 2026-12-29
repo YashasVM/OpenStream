@@ -71,12 +71,16 @@ Most Android phone-camera tools cap free users at 480p, charge $40/year for manu
 - **Host:** Windows x64 or Linux with OBS Studio
 - **Network:** Same LAN (5 GHz / Wi-Fi 6 recommended), a [phone or computer hotspot](docs/hotspot.md), or USB tethering
 
+See the [tested devices](docs/devices.md) for phones checked on real hardware.
+
 ### 1. Install
 - **Windows & Android:** Download the signed APK and Windows OBS installer from [GitHub Releases](https://github.com/YashasVM/OpenStream/releases/latest).
-- **Linux:** Build and install the plugin for your user:
+- **Linux:** Download `openstream-obs-linux-x86_64.tar.gz` from the same page, then install it for your user:
   ```bash
-  ./build_plugin_linux.sh --install-user
+  tar -xzf openstream-obs-linux-x86_64.tar.gz
+  ./openstream-obs-linux-x86_64/install-openstream-plugin-linux.sh
   ```
+  It is built on Ubuntu 24.04. If OBS does not load it on your system, [build it yourself](#building-from-source).
 
 ### 2. Connect
 1. Open **OpenStream** on each Android phone and grant camera access. Grant microphone access if you want audio.
@@ -118,6 +122,8 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 - [x] Preview tap-to-focus with orientation, mirror, and crop coordinate mapping
 - [x] **Orientation and mirror** in phone and OBS Pro controls. Auto follows the phone. Lock at 0°, 90°, 180° or 270° clockwise from the sensor, then optionally mirror horizontally. Portrait frames fit inside the negotiated video size with black side bars. Crop those bars in OBS for a vertical canvas. HLG10 and direct encoder fallback disable these controls.
 - [x] Synced capability and state reporting between the phone UI and the authenticated OBS HTTP control API
+- [x] Keeps streaming to OBS while the app is hidden or the phone is locked, with a Stop button in the notification
+- [x] Tally lights on the phone for program and preview
 - [x] Screen dim mode to cut battery drain and heat on long shoots
 - [x] Dedicated AAC audio stream arriving in its own OBS Audio Mixer channel
 - [x] 16 KB ELF / ZIP page-aligned builds across all four ABIs (`arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`)
@@ -155,8 +161,7 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 
 ### Planned
 - [ ] **Physical hardware validation:** Long-session thermal, battery, and sensor verification for multi-USB 4K SDR and 10-bit HLG10 HDR
-- [ ] **Linux & Android packaging:** Prebuilt `.deb`, `.rpm`, and OBS Flatpak packages plus Play Store / F-Droid releases
-- [ ] **Website update:** Bring [os.yash0.in](https://os.yash0.in) up to date with multi-cam, Linux, USB 4K/HDR, ABR, screen dim, and screen share
+- [ ] **Linux & Android packaging:** `.deb` and `.rpm` packages plus Flathub, F-Droid, and Play Store listings. Draft Flathub and F-Droid files are in [`packaging/`](packaging/README.md)
 
 ---
 
@@ -207,6 +212,7 @@ OpenStream/
 ├── openstream-irl/   # Self-hosted Tailscale HLS relay & companion IRL app
 ├── screen-share/     # Standalone scrcpy screen-share helper
 ├── website/          # Landing page (os.yash0.in)
+├── packaging/        # Draft Flathub and F-Droid files
 ├── docs/             # Architecture & release status notes
 ├── tests/            # Python contract & native pipeline tests
 └── tools/            # Build, verification, and alignment scripts
