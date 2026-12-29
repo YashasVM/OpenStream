@@ -111,7 +111,7 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src ubuntu:26.04 bash -euc '
             apt-get update
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-              ca-certificates cmake g++ pkg-config libobs-dev obs-studio xvfb xauth util-linux \
+              ca-certificates cmake g++ make pkg-config libobs-dev obs-studio xvfb xauth util-linux \
               libavformat-dev libavcodec-dev libavutil-dev libswscale-dev qt6-base-dev
             obs --version
             export OPENSTREAM_PLUGIN_PACKAGE_DIR=/src/artifacts

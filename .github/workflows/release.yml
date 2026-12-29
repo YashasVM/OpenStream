@@ -341,7 +341,7 @@ jobs:
             ubuntu:26.04 bash -euc '
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                ca-certificates cmake g++ pkg-config libobs-dev obs-studio xvfb xauth util-linux \
+                ca-certificates cmake g++ make pkg-config libobs-dev obs-studio xvfb xauth util-linux \
                 libavformat-dev libavcodec-dev libavutil-dev libswscale-dev qt6-base-dev
               obs --version
               ./build_plugin_linux.sh
@@ -432,7 +432,7 @@ jobs:
             *-beta.*|*-rc.*) RELEASE_FLAGS=(--prerelease --latest=false) ;;
           esac
           RELEASE_NOTES="docs/release/${TAG_NAME}.md"
-          RELEASE_ARGS=(
+          GH_RELEASE_ARGS=(
             dist/openstream-android.apk \
             dist/openstream-android.apk.sha256 \
             dist/openstream-obs-plugin-installer-windows-x64.exe \
@@ -445,11 +445,11 @@ jobs:
             dist/openstream-obs-linux-x86_64-ffmpeg8.tar.gz.sha256 \
           )
           if [[ -f "$RELEASE_NOTES" ]]; then
-            RELEASE_ARGS+=(--notes-file "$RELEASE_NOTES")
+            GH_RELEASE_ARGS+=(--notes-file "$RELEASE_NOTES")
           else
-            RELEASE_ARGS+=(--generate-notes)
+            GH_RELEASE_ARGS+=(--generate-notes)
           fi
-          gh release create "$TAG_NAME" "${RELEASE_ARGS[@]}" \
+          gh release create "$TAG_NAME" "${GH_RELEASE_ARGS[@]}" \
             --target "$RELEASE_COMMIT" \
             --title "OpenStream ${TAG_NAME}" \
             "${RELEASE_FLAGS[@]}"
