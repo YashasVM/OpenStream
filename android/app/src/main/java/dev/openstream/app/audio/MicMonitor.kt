@@ -41,7 +41,7 @@ internal class MicMonitor {
         if (device != null) record.preferredDevice = device
         wanted = true
         recorder = record
-        worker = Thread({ listen(record) }, "shinMicMonitor").apply { isDaemon = true; start() }
+        worker = Thread({ listen(record) }, "OpenStreamMicMonitor").apply { isDaemon = true; start() }
     }
 
     private fun listen(record: AudioRecord) {
@@ -58,7 +58,7 @@ internal class MicMonitor {
                 if (wanted) meter = processor
             }
         } catch (e: Exception) {
-            Log.w("shinMic", "Level check stopped", e)
+            Log.w("OpenStreamMic", "Level check stopped", e)
             retryAtMs = SystemClock.elapsedRealtime() + RETRY_MS
         } finally {
             meter = null

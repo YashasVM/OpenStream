@@ -216,7 +216,7 @@ class OnboardingActivity : Activity() {
                 this.text = text
                 textSize = 10.5f
                 letterSpacing = 0.12f
-                typeface = resources.getFont(R.font.geist_mono)
+                typeface = DeckStyle.face(this@OnboardingActivity, 600)
                 setTextColor(getColor(R.color.os_brand_orange_hi))
             },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) },
@@ -251,7 +251,7 @@ class OnboardingActivity : Activity() {
     }
 
     private fun addInfoCard(badge: String, title: String, desc: String) {
-        val monoFont = resources.getFont(R.font.geist_mono)
+        val monoFont = DeckStyle.face(this@OnboardingActivity, 600)
         val sansFont = DeckStyle.face(this@OnboardingActivity, 400)
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -305,7 +305,7 @@ class OnboardingActivity : Activity() {
         addLead("Stream low-latency video and studio microphone audio directly into OBS Studio over Wi-Fi or USB — no accounts, no cloud, no watermarks.")
 
         val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val monoFont = resources.getFont(R.font.geist_mono)
+        val monoFont = DeckStyle.face(this@OnboardingActivity, 600)
         listOf("SRT 1.5.7", "4K · HLG HDR", "WI-FI & USB").forEachIndexed { idx, label ->
             val chip = TextView(this).apply {
                 text = label

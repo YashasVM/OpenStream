@@ -5,10 +5,6 @@
     <!-- ── Core Carbon Surfaces ── -->
     <color name="os_black">#FF000000</color>
     <color name="os_background">#FF0B0B0C</color>
-    <color name="os_panel">#FF121213</color>
-    <color name="os_panel_2">#FF0F0F10</color>
-    <color name="os_raise">#FF18181A</color>
-    <color name="os_white">#FFFFFFFF</color>
     <color name="os_transparent">#00000000</color>
 
     <!-- ── Warm Bone Ink & Accents ── -->
@@ -24,23 +20,15 @@
     <color name="os_brand_orange_border">#66FF8A3D</color>
 
     <!-- ── Surfaces & Hairline Borders ── -->
-    <color name="os_dock_surface">#E8101012</color>
     <color name="os_dock_border">#26F2F1EC</color>
-    <color name="os_glass_surface">#0FF2F1EC</color>
-    <color name="os_glass_surface_pressed">#1FF2F1EC</color>
-    <color name="os_glass_border">#14F2F1EC</color>
     <color name="os_glass_border_strong">#26F2F1EC</color>
-    <color name="os_glass_surface_dark">#CC0B0B0C</color>
     <color name="os_card_surface">#FF121213</color>
     <color name="os_card_border">#1AF2F1EC</color>
 
     <!-- ── Status Colors (Exact os.yash0.in) ── -->
     <color name="os_live_red">#FFEF5A00</color>
-    <color name="os_live_red_surface">#26EF5A00</color>
-    <color name="os_live_red_border">#73FF8A3D</color>
     <color name="os_success">#FF46C97D</color>
     <color name="os_warning">#FFF2B34B</color>
-    <color name="os_info">#FF8FB8FF</color>
     <color name="os_destructive">#FFEF5A00</color>
 
     <!-- ── Text Hierarchy ── -->
@@ -50,8 +38,6 @@
 
     <!-- ── Overlays & Scrims ── -->
     <color name="os_overlay_dark">#D90B0B0C</color>
-    <color name="os_scrim_top">#B30B0B0C</color>
-    <color name="os_scrim_bottom">#E60B0B0C</color>
 
     <!-- ── IRL Live ── -->
     <color name="irl_warning_surface">#26F2B34B</color>

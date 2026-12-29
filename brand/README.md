@@ -47,7 +47,7 @@ Green, amber and blue in the products report status. They are not brand colours.
 ## Type
 
 - **Instrument Sans** for everything people read. Headlines are SemiBold (600) with -3% letter spacing. The name in the logo is set the same way.
-- **Geist Mono** for readouts: bitrate, ISO, timecode, ports.
+- **Geist Mono** for readouts on the website: bitrate, ISO, timecode, ports. The Android app uses Instrument Sans throughout.
 
 Both use the SIL Open Font License.
 

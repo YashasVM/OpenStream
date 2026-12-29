@@ -32,7 +32,7 @@
 
 namespace {
 
-constexpr const char *kTag = "shinSRT";
+constexpr const char *kTag = "OpenStreamSRT";
 constexpr int kMinSrtLatencyMs = 40;
 constexpr int kMaxSrtLatencyMs = 1000;
 constexpr int kListenerAcceptPollMs = 100;

@@ -327,7 +327,7 @@ class Camera2Controller(
     }
 
     companion object {
-        private const val TAG = "shinCamera"
+        private const val TAG = "OpenStreamCamera"
         private const val FACE_DISPATCH_INTERVAL_NS = 160_000_000L
         private const val BACK_DUAL_FOCAL_RATIO_THRESHOLD = 1.5f
         private const val CAMERA_THREAD_JOIN_TIMEOUT_MS = 500L
@@ -741,7 +741,7 @@ class Camera2Controller(
         thread?.let { dead -> runCatching { dead.quitSafely() } }
         thread = null
         handler = null
-        val fresh = HandlerThread("shinCamera").apply { start() }
+        val fresh = HandlerThread("OpenStreamCamera").apply { start() }
         thread = fresh
         handler = Handler(fresh.looper)
     }

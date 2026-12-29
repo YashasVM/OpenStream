@@ -487,7 +487,7 @@ private object SrtNativeBridge {
             // 16KB-page misalignment or missing ABI must surface as a warning,
             // never crash the app on first connect/listen/disconnect.
             loadError = error
-            android.util.Log.e("shinSrt", "Native SRT library failed to load", error)
+            android.util.Log.e("OpenStreamSrt", "Native SRT library failed to load", error)
         }
     }
 
@@ -497,7 +497,7 @@ private object SrtNativeBridge {
             block()
         } catch (error: UnsatisfiedLinkError) {
             loadError = error
-            android.util.Log.e("shinSrt", "Native SRT call failed; library unavailable", error)
+            android.util.Log.e("OpenStreamSrt", "Native SRT call failed; library unavailable", error)
             default
         }
     }
