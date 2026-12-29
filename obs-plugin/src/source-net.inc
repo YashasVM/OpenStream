@@ -186,142 +186,9 @@ std::string pairing_url_for_slot(const std::string &host,
   return url.str();
 }
 
-// One adapter-enumeration loop for local_ipv4_addresses() and
-// discovery_broadcast_addresses(). The platform boilerplate
-// (GetAdaptersAddresses buffer retry / getifaddrs lifetime) lives here;
-// callers differ only in their per-address tail. Callback receives the IPv4
-// address, the Win32 OnLinkPrefixLength (0 on POSIX), the POSIX broadcast
-// address (nullptr on Win32), and the POSIX ifa_flags (0 on Win32).
-template <typename Fn>
-void enum_ipv4_adapters(Fn &&callback) {
-#ifdef _WIN32
-  ULONG buffer_size = 15 * 1024;
-  std::vector<uint8_t> buffer(buffer_size);
-  IP_ADAPTER_ADDRESSES *adapters =
-      reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buffer.data());
-  ULONG result = GetAdaptersAddresses(AF_INET,
-                                      GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                                          GAA_FLAG_SKIP_DNS_SERVER,
-                                      nullptr,
-                                      adapters,
-                                      &buffer_size);
-  if (result == ERROR_BUFFER_OVERFLOW) {
-    buffer.assign(buffer_size, 0);
-    adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buffer.data());
-    result = GetAdaptersAddresses(AF_INET,
-                                  GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                                      GAA_FLAG_SKIP_DNS_SERVER,
-                                  nullptr,
-                                  adapters,
-                                  &buffer_size);
-  }
-  if (result != NO_ERROR) {
-    return;
-  }
-  for (auto *adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
-    if (adapter->OperStatus != IfOperStatusUp) {
-      continue;
-    }
-    for (auto *unicast = adapter->FirstUnicastAddress; unicast != nullptr;
-         unicast = unicast->Next) {
-      auto *addr = reinterpret_cast<sockaddr_in *>(unicast->Address.lpSockaddr);
-      if (!addr) {
-        continue;
-      }
-      callback(*addr, static_cast<unsigned>(unicast->OnLinkPrefixLength),
-               nullptr, 0u);
-    }
-  }
-#else
-  ifaddrs *interfaces = nullptr;
-  if (getifaddrs(&interfaces) != 0) {
-    return;
-  }
-  for (ifaddrs *iface = interfaces; iface != nullptr; iface = iface->ifa_next) {
-    if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_INET) {
-      continue;
-    }
-    const auto *broadaddr = iface->ifa_broadaddr
-                                ? reinterpret_cast<sockaddr_in *>(iface->ifa_broadaddr)
-                                : nullptr;
-    callback(*reinterpret_cast<sockaddr_in *>(iface->ifa_addr), 0u, broadaddr,
-             static_cast<unsigned>(iface->ifa_flags));
-  }
-  freeifaddrs(interfaces);
-#endif
-}
-
-std::vector<std::string> local_ipv4_addresses() {
-  std::vector<std::string> addresses;
-  enum_ipv4_adapters([&](const sockaddr_in &addr, unsigned, const sockaddr_in *,
-                         unsigned flags) {
-#ifdef _WIN32
-    (void)flags;
-    char host[INET_ADDRSTRLEN] = {};
-    if (inet_ntop(AF_INET, &addr.sin_addr, host, sizeof(host)) &&
-        std::strncmp(host, "127.", 4) != 0) {
-      addresses.emplace_back(host);
-    }
-#else
-    if ((flags & IFF_LOOPBACK) != 0) {
-      return;
-    }
-    char host[INET_ADDRSTRLEN] = {};
-    if (inet_ntop(AF_INET, &addr.sin_addr, host, sizeof(host))) {
-      addresses.emplace_back(host);
-    }
-#endif
-  });
-  if (addresses.empty()) {
-    addresses.emplace_back("0.0.0.0");
-  }
-  return addresses;
-}
-
-std::vector<std::string> discovery_broadcast_addresses() {
-  std::vector<std::string> addresses;
-  enum_ipv4_adapters([&](const sockaddr_in &addr, unsigned prefix,
-                         const sockaddr_in *broadaddr, unsigned flags) {
-#ifdef _WIN32
-    (void)broadaddr;
-    (void)flags;
-    if (prefix > 32) {
-      return;
-    }
-    const uint32_t ip = ntohl(addr.sin_addr.s_addr);
-    if ((ip >> 24u) == 127u) {
-      return;
-    }
-    const uint32_t mask =
-        prefix == 0 ? 0u : (0xffffffffu << (32u - prefix));
-    const uint32_t broadcast = (ip & mask) | ~mask;
-    in_addr broadcast_addr = {};
-    broadcast_addr.s_addr = htonl(broadcast);
-    char host[INET_ADDRSTRLEN] = {};
-    if (inet_ntop(AF_INET, &broadcast_addr, host, sizeof(host))) {
-      addresses.emplace_back(host);
-    }
-#else
-    (void)addr;
-    (void)prefix;
-    if ((flags & IFF_LOOPBACK) != 0 || (flags & IFF_BROADCAST) == 0 ||
-        !broadaddr) {
-      return;
-    }
-    char host[INET_ADDRSTRLEN] = {};
-    if (inet_ntop(AF_INET, &broadaddr->sin_addr, host, sizeof(host))) {
-      addresses.emplace_back(host);
-    }
-#endif
-  });
-  addresses.emplace_back("255.255.255.255");
-  std::sort(addresses.begin(), addresses.end());
-  addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
-  return addresses;
-}
-
-// A phone or laptop that shares its hotspot is the gateway of that network.
-std::vector<std::string> default_gateways() {
+openstream::DiscoveryNetwork read_discovery_network() {
+  openstream::DiscoveryNetwork network;
+  auto &broadcasts = network.discovery_broadcast_addresses;
 #ifdef _WIN32
   constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
                           GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
@@ -333,33 +200,68 @@ std::vector<std::string> default_gateways() {
     result = GetAdaptersAddresses(AF_INET, flags, nullptr,
                                   reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buffer.data()), &size);
   }
-  std::vector<std::string> gateways;
-  if (result != NO_ERROR) return gateways;
-  for (auto *adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buffer.data()); adapter;
-       adapter = adapter->Next) {
+  auto *adapters = result == NO_ERROR ? reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buffer.data()) : nullptr;
+  for (auto *adapter = adapters; adapter; adapter = adapter->Next) {
     if (adapter->OperStatus != IfOperStatusUp) continue;
+    for (auto *unicast = adapter->FirstUnicastAddress; unicast; unicast = unicast->Next) {
+      const auto *addr = reinterpret_cast<const sockaddr_in *>(unicast->Address.lpSockaddr);
+      if (!addr || addr->sin_family != AF_INET) continue;
+      const uint32_t ip = ntohl(addr->sin_addr.s_addr);
+      if ((ip >> 24u) == 127u) continue;
+      char host[INET_ADDRSTRLEN] = {};
+      if (inet_ntop(AF_INET, &addr->sin_addr, host, sizeof(host))) network.local_addresses.emplace_back(host);
+      const unsigned prefix = unicast->OnLinkPrefixLength;
+      if (prefix > 32) continue;
+      const uint32_t mask = prefix == 0 ? 0u : (0xffffffffu << (32u - prefix));
+      in_addr broadcast_addr = {};
+      broadcast_addr.s_addr = htonl((ip & mask) | ~mask);
+      if (inet_ntop(AF_INET, &broadcast_addr, host, sizeof(host))) broadcasts.emplace_back(host);
+    }
     for (auto *gateway = adapter->FirstGatewayAddress; gateway; gateway = gateway->Next) {
       const auto *address = reinterpret_cast<const sockaddr_in *>(gateway->Address.lpSockaddr);
       char host[INET_ADDRSTRLEN] = {};
       if (address && address->sin_family == AF_INET &&
           inet_ntop(AF_INET, &address->sin_addr, host, sizeof(host))) {
-        gateways.emplace_back(host);
+        network.gateways.emplace_back(host);
       }
     }
   }
-  return gateways;
 #else
-  std::ifstream routes("/proc/net/route");
-  return openstream::parse_route_gateways(routes);
-#endif
-}
-
-std::string first_pairing_host() {
-  for (const std::string &address : local_ipv4_addresses()) {
-    if (address != "0.0.0.0") {
-      return address;
+  ifaddrs *interfaces = nullptr;
+  if (getifaddrs(&interfaces) == 0) {
+    for (ifaddrs *iface = interfaces; iface; iface = iface->ifa_next) {
+      if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_INET ||
+          (iface->ifa_flags & IFF_LOOPBACK) != 0) continue;
+      const auto address = reinterpret_cast<sockaddr_in *>(iface->ifa_addr)->sin_addr;
+      char host[INET_ADDRSTRLEN] = {};
+      if (inet_ntop(AF_INET, &address, host, sizeof(host))) network.local_addresses.emplace_back(host);
+      if ((iface->ifa_flags & IFF_BROADCAST) != 0 && iface->ifa_broadaddr) {
+        const auto broadcast = reinterpret_cast<sockaddr_in *>(iface->ifa_broadaddr)->sin_addr;
+        if (inet_ntop(AF_INET, &broadcast, host, sizeof(host))) broadcasts.emplace_back(host);
+      }
+      if ((iface->ifa_flags & IFF_UP) != 0 && iface->ifa_name) {
+        const int ifindex = static_cast<int>(if_nametoindex(iface->ifa_name));
+        auto &active = network.multicast_interfaces;
+        if (ifindex != 0 && std::none_of(active.begin(), active.end(), [ifindex](const auto &item) {
+              return item.ifindex == ifindex;
+            })) {
+          active.push_back({ifindex, address.s_addr});
+        }
+      }
     }
+    freeifaddrs(interfaces);
   }
-  return "<OBS-PC-IP>";
+  // A phone or laptop that shares its hotspot is the gateway of that network.
+  std::ifstream routes("/proc/net/route");
+  network.gateways = openstream::parse_route_gateways(routes);
+#endif
+  broadcasts.emplace_back("255.255.255.255");
+  std::sort(broadcasts.begin(), broadcasts.end());
+  broadcasts.erase(std::unique(broadcasts.begin(), broadcasts.end()), broadcasts.end());
+  return network;
 }
 
+std::shared_ptr<const openstream::DiscoveryNetwork> discovery_network(bool refresh = false) {
+  static openstream::DiscoveryNetworkCache<> cache;
+  return cache.get(read_discovery_network, refresh);
+}

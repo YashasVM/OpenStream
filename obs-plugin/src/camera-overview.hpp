@@ -17,7 +17,7 @@ class CameraOverview final : public QWidget {
   explicit CameraOverview(QWidget *parent);
 
   // Called on the dock's timer. Also hands each phone its share of the budget.
-  void refresh(const std::vector<obs_source_t *> &sources);
+  void refresh(const std::vector<obs_source_t *> &sources, bool render);
 
  private:
   void set_all(bool connect);

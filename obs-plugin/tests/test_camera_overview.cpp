@@ -79,7 +79,7 @@ int main(int argc, char **argv) {
   auto *disconnect_all = view.findChild<QPushButton *>("openstreamDisconnectAll");
   auto *budget = view.findChild<QSpinBox *>("openstreamWifiBudget");
 
-  view.refresh(cameras);
+  view.refresh(cameras, true);
   check(side.limit == 0 && roam.limit == 0 && wide.limit == 0);
   check(side.status_requests == 1 && idle.status_requests == 0);
   check(text_of(view, "Side").contains("7.9 Mbps") && text_of(view, "Side").contains("Loss 0.4%"));
@@ -89,26 +89,29 @@ int main(int argc, char **argv) {
   check(text_of(view, "Idle").contains("Not connected"));
 
   budget->setValue(20);
-  view.refresh(cameras);
+  view.refresh(cameras, true);
   check(side.limit == 9000 && roam.limit == 9000);
   check(wide.limit == 0 && idle.limit == 0);
   if (argc > 1) view.grab().save(argv[1]);
 
   // A camera leaving Wi-Fi gives its share back.
   roam.status.phone_transport = "usb";
-  view.refresh(cameras);
+  view.refresh(cameras, false);
   check(side.limit == 18000 && roam.limit == 0);
+  check(text_of(view, "Roaming").contains("Hotspot"));
+  view.refresh(cameras, true);
+  check(text_of(view, "Roaming").contains("USB"));
 
   connect_all->click();
   check(idle.status.enabled);
-  view.refresh(cameras);
+  view.refresh(cameras, true);
   check(!connect_all->isEnabled() && disconnect_all->isEnabled());
   disconnect_all->click();
-  view.refresh(cameras);
+  view.refresh(cameras, true);
   for (auto *camera : cameras) check(!camera->status.enabled && camera->limit == 0);
   check(connect_all->isEnabled() && !disconnect_all->isEnabled());
 
   cameras.clear();
-  view.refresh(cameras);
+  view.refresh(cameras, true);
   check(text_of(view, "Side").isEmpty() && !connect_all->isEnabled());
 }

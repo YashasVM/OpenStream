@@ -31,12 +31,14 @@
 #include <QJsonArray>
 #include <QPromise>
 #include "network-routes.hpp"
+#include "discovery-network.hpp"
 #include "socket-send.hpp"
 #include <util/platform.h>
 
 #include <chrono>
 #include <atomic>
 #include <condition_variable>
+#include <string_view>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -53,6 +55,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 #include <algorithm>
@@ -149,7 +152,6 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   std::string instance_id;
   std::string slot_id;
   std::string slot_label;
-  std::string pairing_url;
   std::string selected_phone_id;
   std::string connection_transport;
   {
@@ -164,7 +166,6 @@ void openstream_start_worker(OpenStreamSource *ctx) {
     instance_id = ctx->instance_id;
     slot_id = ctx->slot_id;
     slot_label = ctx->slot_label;
-    pairing_url = ctx->pairing_url;
     selected_phone_id = ctx->selected_phone_id.empty()
                             ? PhoneDiscoveryReceiver::kAutoPhoneId
                             : ctx->selected_phone_id;
@@ -215,7 +216,6 @@ void openstream_start_worker(OpenStreamSource *ctx) {
                        instance_id,
                        slot_id,
                        slot_label,
-                       pairing_url,
                          &ctx->slot_busy);
   }
   ctx->worker = std::thread(openstream_worker, ctx, srt_url, selected_phone_id,
@@ -225,6 +225,7 @@ void openstream_start_worker(OpenStreamSource *ctx) {
 void openstream_update(void *data, obs_data_t *settings) {
   auto *ctx = static_cast<OpenStreamSource *>(data);
   ctx->discovery.set_phone_address(obs_data_get_string(settings, "phone_address"));
+  const auto pairing_host = discovery_network(/*refresh=*/true)->pairing_host();
   bool should_start = false;
   bool audio_only_changed = false;
   bool next_audio_only = false;
@@ -295,13 +296,9 @@ void openstream_update(void *data, obs_data_t *settings) {
               "?mode=listener&latency=" + std::to_string(ctx->latency_ms)
         : "shin:auto";
     obs_data_set_string(settings, "srt_url", ctx->srt_url.c_str());
-    ctx->pairing_url = pairing_url_for_slot(first_pairing_host(),
-                                            ctx->listener_port,
-                                            ctx->latency_ms,
-                                            ctx->bitrate_mbps,
-                                            ctx->slot_id,
-                                            ctx->slot_label,
-                                            ctx->instance_id);
+    const auto pairing_url = pairing_url_for_slot(pairing_host, ctx->listener_port, ctx->latency_ms,
+                                                   ctx->bitrate_mbps, ctx->slot_id, ctx->slot_label,
+                                                   ctx->instance_id);
     ctx->pairing_hint = "Open OpenStream on your phone, choose " + ctx->slot_label +
                         ", and connect over Wi-Fi or USB tethering. Pairing URL is in Advanced.";
     const std::vector<PhoneDevice> phones = ctx->phone_discovery.devices();
@@ -328,7 +325,7 @@ void openstream_update(void *data, obs_data_t *settings) {
     obs_data_set_string(settings, "slot_status", ctx->slot_status.c_str());
     obs_data_set_string(settings, "phone_target_hint", ctx->phone_target_hint.c_str());
     obs_data_set_string(settings, "pairing_hint", ctx->pairing_hint.c_str());
-    obs_data_set_string(settings, "pairing_url", ctx->pairing_url.c_str());
+    obs_data_set_string(settings, "pairing_url", pairing_url.c_str());
     should_start = ctx->enabled;
   }
   if (audio_only_changed && active_phone_for_mic.has_value()) {
@@ -762,10 +759,9 @@ struct PresetTarget {
   }
 
   QJsonObject status() const {
-    std::string body;
-    if (!active() || !send_control_request(phone.host, phone.control_port, "GET", "/status", "", &body) ||
-        body.size() > 8192) return {};
-    return QJsonDocument::fromJson(QByteArray::fromStdString(body)).object();
+    QJsonObject body;
+    if (active()) send_control_request(phone.host, phone.control_port, "GET", "/status", "", &body);
+    return body;
   }
 
   bool post(const char *path, const QJsonObject &data) const {
@@ -1110,15 +1106,12 @@ void openstream_set_bitrate_limit(obs_source_t *source, int kbps) {
   });
 }
 
-const char *openstream_camera_pro_state(obs_source_t *source) {
-  thread_local std::string state;
-  state = "{}";
-  forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) {
-    if (!owned) return;
+QJsonObject openstream_camera_pro_state(obs_source_t *source) {
+  return forward_to_camera(source, [](const std::shared_ptr<OpenStreamSource> &owned) {
+    if (!owned) return QJsonObject{};
     std::lock_guard<std::mutex> lock(owned->settings_mutex);
-    state = owned->camera_pro_state;
+    return owned->camera_pro_state;
   });
-  return state.c_str();
 }
 
 bool openstream_calibrate_external_mic_sync(obs_source_t *source,
@@ -1195,7 +1188,7 @@ bool openstream_calibrate_external_mic_sync(obs_source_t *source,
     if (owned->clock_sync_generation.load(std::memory_order_acquire) != sync_gen) return;
     owned->mic_sync_armed.store(true, std::memory_order_release);
 
-    std::string response;
+    QJsonObject response;
     const bool pulsed = send_control_request(
         host, port, "POST", "/sync-pulse", R"({"durationMs":80})", &response);
     if (!pulsed) {
@@ -1203,7 +1196,7 @@ bool openstream_calibrate_external_mic_sync(obs_source_t *source,
       owned->mic_sync_status_msg = "Phone did not acknowledge sync pulse";
       return;
     }
-    const auto pulse_val = control_json_value(response, "pulseTimeUs");
+    const auto pulse_val = response.value("pulseTimeUs");
     if (pulse_val.isDouble() && pulse_val.toDouble() > 0.0) {
       owned->mic_sync_pulse_time_us.store(
           static_cast<uint64_t>(pulse_val.toDouble()), std::memory_order_release);

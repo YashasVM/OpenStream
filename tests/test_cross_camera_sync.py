@@ -20,7 +20,7 @@ def test_ingress_timing_and_iso_precede_shared_decode_queue():
     assert enqueue < decoder.index("avcodec_send_packet(audio_decoder_ctx")
     assert "camera_sync.remove(source)" in decoder
     queue = (SRC / "playback-queue.hpp").read_text(encoding="utf-8")
-    assert "bytes_ >=" in queue and "items_.size() >=" in queue
+    assert "bytes_ < 32 * 1024 * 1024" in queue and "items_.size() < 256" in queue
 
 
 def test_ingress_can_block_while_decoder_drains_until_eof():
@@ -51,6 +51,6 @@ def test_clock_response_supplies_optional_transport_fallback():
         encoding="utf-8")
     for key in ("srtRttMs", "srtSendBufferMs"):
         assert f'.put("{key}"' in phone
-        assert f'control_json_value(response, "{key}")' in SOURCE
+        assert f'response.value("{key}")' in SOURCE
     assert "measured ? measured_ms : estimate" in SOURCE
     assert "buffer_ms = effective_latency_ms" in SOURCE

@@ -10,7 +10,6 @@ struct OpenStreamSource {
   std::string device_name;
   std::string phone_target_hint;
   std::string pairing_hint;
-  std::string pairing_url;
   std::string instance_id;
   std::string slot_id;
   std::string slot_label = "Phone Camera";
@@ -33,6 +32,22 @@ struct OpenStreamSource {
   std::atomic<bool> slot_busy = false;
   std::atomic<bool> stop_requested = false;
   std::atomic<bool> renegotiate_requested = false;
+  std::mutex playback_mutex;
+  openstream::PlaybackQueue<PacketPtr> *active_playback = nullptr;
+
+  void cancel_playback() {
+    std::lock_guard<std::mutex> lock(playback_mutex);
+    if (active_playback) active_playback->cancel();
+  }
+
+  void request_renegotiation() {
+    std::lock_guard<std::mutex> lock(playback_mutex);
+    // Queue replacement uses the same lock. An old request cannot cancel the
+    // replacement queue after the worker clears the flag and reconnects.
+    renegotiate_requested = true;
+    if (active_playback) active_playback->cancel();
+  }
+
   DiscoveryAdvertiser discovery;
   PhoneDiscoveryReceiver phone_discovery;
   std::thread worker;
@@ -70,7 +85,7 @@ struct OpenStreamSource {
   CameraSafety camera_safety;
   LinkMeter link_meter;
   std::atomic<int> bitrate_limit_kbps = 0;
-  std::string camera_pro_state = "{}";
+  QJsonObject camera_pro_state;
   bool camera_torch_available = false;
   bool camera_torch_enabled = false;
   bool camera_status_fetch_pending = false;
@@ -207,12 +222,12 @@ void run_lifecycle_worker(OpenStreamSource *ctx) {
 bool send_control_request(const std::string &host, int port,
                           const std::string &method, const std::string &path,
                           const std::string &body,
-                          std::string *response_body_out = nullptr,
-                          std::string *error_body_out = nullptr);
+                          QJsonObject *response_body_out = nullptr,
+                          QJsonObject *error_body_out = nullptr);
 bool send_control_command(const std::string &host, int port,
                           const std::string &path, const std::string &body,
-                          std::string *response_body_out = nullptr,
-                          std::string *error_body_out = nullptr);
+                          QJsonObject *response_body_out = nullptr,
+                          QJsonObject *error_body_out = nullptr);
 std::optional<PhoneDevice> control_phone(OpenStreamSource *ctx);
 
 std::string tally_body(Tally state, const std::string &token) {
@@ -271,8 +286,8 @@ void set_slot_status(OpenStreamSource *ctx, std::string status) {
 bool send_control_request(const std::string &host, int port,
                           const std::string &method, const std::string &path,
                           const std::string &body,
-                          std::string *response_body_out,
-                          std::string *error_body_out) {
+                          QJsonObject *response_body_out,
+                          QJsonObject *error_body_out) {
   if (port < 1 || port > 65535 || body.size() > 8192 || path.empty() || path.front() != '/') {
     return false;
   }
@@ -416,31 +431,32 @@ bool send_control_request(const std::string &host, int port,
   if (body_start > response.size() || response.size() - body_start < content_length) {
     return false;
   }
-  const std::string response_body = response.substr(body_start, content_length);
+  if (!status_ok && !error_body_out) return false;
+  auto response_body = parse_control_json(std::string_view(response).substr(body_start, content_length));
   if (!status_ok || (method != "GET" && !json_bool_value(response_body, "ok").value_or(false))) {
     if (error_body_out != nullptr) {
-      *error_body_out = response_body;
+      *error_body_out = std::move(response_body);
     }
     return false;
   }
   if (response_body_out != nullptr) {
-    *response_body_out = response_body;
+    *response_body_out = std::move(response_body);
   }
   return true;
 }
 
 bool send_control_command(const std::string &host, int port,
                           const std::string &path, const std::string &body,
-                          std::string *response_body_out,
-                          std::string *error_body_out) {
+                          QJsonObject *response_body_out,
+                          QJsonObject *error_body_out) {
   return send_control_request(host, port, "POST", path, body, response_body_out, error_body_out);
 }
 
 bool apply_mic_only_profile(OpenStreamSource *ctx, const std::string &host, int port,
                             bool audio_only, bool trigger_renegotiate) {
   const std::string body = audio_only ? "{\"enabled\":true}" : "{\"enabled\":false}";
-  std::string response_body;
-  std::string error_body;
+  QJsonObject response_body;
+  QJsonObject error_body;
   const bool ok = send_control_command(host, port, "/mic-only", body, &response_body, &error_body);
   const bool applied =
       ok &&
@@ -451,13 +467,13 @@ bool apply_mic_only_profile(OpenStreamSource *ctx, const std::string &host, int 
       obs_source_output_video(ctx->source, nullptr);
     }
     if (trigger_renegotiate && ctx) {
-      ctx->renegotiate_requested = true;
+      ctx->request_renegotiation();
     }
     blog(LOG_INFO, "[OpenStream] Phone confirmed stream profile: %s",
          audio_only ? "Audio Only" : "Camera + Audio");
     return true;
   }
-  const std::string &diag_body = !error_body.empty() ? error_body : response_body;
+  const auto &diag_body = ok ? response_body : error_body;
   const std::string phone_error = json_string_value(diag_body, "error").value_or("");
   // Older OpenStream Android builds (v1.4.0 and earlier) do not implement /mic-only
   // and always stream Camera + Audio. Accept "not found" when video mode is requested
@@ -498,7 +514,7 @@ void set_active_phone(OpenStreamSource *ctx, std::optional<PhoneDevice> phone) {
   if (changed) {
     ctx->available_camera_lenses.clear();
     ctx->current_camera_lens.clear();
-    ctx->camera_pro_state = "{}";
+    ctx->camera_pro_state = {};
     ctx->camera_safety = {};
     ctx->link_meter = {};
     ctx->camera_torch_available = false;
@@ -544,7 +560,7 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
     ctx->available_camera_lenses.clear();
     ctx->current_camera_lens.clear();
-    ctx->camera_pro_state = "{}";
+    ctx->camera_pro_state = {};
     ctx->camera_safety = {};
     ctx->link_meter = {};
     ctx->camera_torch_available = false;
@@ -560,9 +576,9 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
     ctx->camera_status_fetch_pending = true;
   }
   const bool queued = client->post([ctx, host, port] {
-    std::string response;
+    QJsonObject response;
     const bool received = send_control_request(host, port, "GET", "/status", "", &response);
-    const QJsonValue lenses_value = control_json_value(response, "availableLenses");
+    const QJsonValue lenses_value = response.value("availableLenses");
     std::vector<std::string> labels;
     if (lenses_value.isArray()) {
       const QJsonArray lenses = lenses_value.toArray();
@@ -578,14 +594,14 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
       }
     }
     const std::string current = json_string_value(response, "currentLens").value_or("");
-    const auto zoom_value = control_json_value(response, "zoom");
-    const auto zoom_min_value = control_json_value(response, "zoomMin");
-    const auto zoom_max_value = control_json_value(response, "zoomMax");
+    const auto zoom_value = response.value("zoom");
+    const auto zoom_min_value = response.value("zoomMin");
+    const auto zoom_max_value = response.value("zoomMax");
     const double zoom = zoom_value.isDouble() ? zoom_value.toDouble() : 1.0;
     const double zoom_min = zoom_min_value.isDouble() ? zoom_min_value.toDouble() : 1.0;
     const double zoom_max = zoom_max_value.isDouble() ? zoom_max_value.toDouble() : 10.0;
-    const auto torch_available_value = control_json_value(response, "torchAvailable");
-    const auto torch_enabled_value = control_json_value(response, "torchEnabled");
+    const auto torch_available_value = response.value("torchAvailable");
+    const auto torch_enabled_value = response.value("torchEnabled");
     {
       std::lock_guard<std::mutex> lock(ctx->settings_mutex);
       ctx->camera_status_fetch_pending = false;
@@ -595,15 +611,12 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
           ctx->active_phone->control_port != port) return;
       ctx->available_camera_lenses = received ? std::move(labels) : std::vector<std::string>{};
       ctx->current_camera_lens = received ? current : std::string{};
-      const auto pro = control_json_value(response, "cameraControls");
-      ctx->camera_pro_state = received && pro.isObject()
-          ? QJsonDocument(pro.toObject()).toJson(QJsonDocument::Compact).toStdString() : "{}";
+      ctx->camera_pro_state = response.value("cameraControls").toObject();
       ctx->camera_safety = received ? parse_camera_safety(response) : CameraSafety{};
       ctx->link_meter.add(received ? parse_link_sample(response) : std::nullopt);
       if (received && torch_available_value.isBool()) {
         ctx->camera_torch_available = torch_available_value.toBool();
       } else if (!received) {
-        ctx->camera_pro_state = "{}";
         ctx->camera_torch_available = false;
         ctx->camera_torch_enabled = false;
       }
@@ -744,7 +757,7 @@ bool reserve_phone(OpenStreamSource *ctx, PhoneDevice &phone) {
          << "\"bitrateMbps\":" << ctx->bitrate_mbps
          << ",\"receiverCapabilities\":" << receiver_capabilities_json() << "}";
   }
-  std::string response_body;
+  QJsonObject response_body;
   if (!send_control_command(phone.host, phone.control_port, "/reserve", body.str(), &response_body)) {
     return false;
   }

@@ -171,11 +171,11 @@ void test_async_camera_status_loads_phone_lenses_and_zoom_range() {
           "phone zoom value or per-lens limits were not applied");
   require(context->camera_torch_available && !context->camera_torch_enabled,
           "torch availability or state was not parsed from phone status");
-  const auto controls = QJsonDocument::fromJson(QByteArray::fromStdString(context->camera_pro_state)).object();
+  const auto controls = context->camera_pro_state;
   require(controls.value("exposureMin").toInt() == -12 && controls.value("aeLock").toBool(),
           "pro control capabilities were not preserved in the dock status cache");
   set_active_phone(context.get(), std::nullopt);
-  require(context->camera_pro_state == "{}", "pro controls from the prior phone leaked into a new selection");
+  require(context->camera_pro_state.isEmpty(), "pro controls from the prior phone leaked into a new selection");
   context->camera_controls->stop();
 }
 
@@ -448,7 +448,7 @@ void test_reserve_phone_uses_destination_bound_rebind_proof() {
     const size_t body_pos = raw_request.find("\r\n\r\n");
     const std::string req_body =
         body_pos == std::string::npos ? "" : raw_request.substr(body_pos + 4);
-    const std::string next_token = json_string_value(req_body, "reservationToken").value_or("");
+    const std::string next_token = json_string_value(parse_control_json(req_body), "reservationToken").value_or("");
     const std::string ack = compute_rebind_ack(first_token, "127.0.0.1", next_token);
     return "{\"ok\":true,\"reservedBy\":\"source-rebind\",\"rebindAck\":\"" + ack + "\"}";
   }, /*expected_requests=*/2);
@@ -540,19 +540,76 @@ void test_hdr_preserves_ten_bit_output() {
 
 void test_receiver_session_negotiation() {
   PhoneDevice phone;
-  require(accept_receiver_session("{\"ok\":true}", phone), "Legacy SDR phone rejected");
-  require(accept_receiver_session("{\"session\":{\"codec\":\"video/avc\",\"width\":1920,\"height\":1080,\"fps\":60,\"dynamicRange\":\"sdr\"}}", phone), "Existing 1080p60 SDR rejected");
+  require(accept_receiver_session(parse_control_json("{\"ok\":true}"), phone), "Legacy SDR phone rejected");
+  require(accept_receiver_session(parse_control_json("{\"session\":{\"codec\":\"video/avc\",\"width\":1920,\"height\":1080,\"fps\":60,\"dynamicRange\":\"sdr\"}}"), phone), "Existing 1080p60 SDR rejected");
   const std::string session = "{\"session\":{\"codec\":\"video/hevc\",\"width\":3840,\"height\":2160,\"fps\":30,\"dynamicRange\":\"hlg10\"}}";
-  require(accept_receiver_session(session, phone), "Supported UHD HLG session rejected");
+  require(accept_receiver_session(parse_control_json(session), phone), "Supported UHD HLG session rejected");
   require(phone.width == 3840 && phone.height == 2160 && phone.fps == 30, "Negotiated dimensions lost");
   for (const std::string invalid : {
       "{\"session\":null}",
       "{\"session\":{\"codec\":\"video/avc\",\"width\":3840,\"height\":2160,\"fps\":30,\"dynamicRange\":\"hlg10\"}}",
       "{\"session\":{\"codec\":\"video/hevc\",\"width\":7680,\"height\":2160,\"fps\":30,\"dynamicRange\":\"sdr\"}}"})
-    require(!accept_receiver_session(invalid, phone), "Unsupported session accepted");
+    require(!accept_receiver_session(parse_control_json(invalid), phone), "Unsupported session accepted");
+}
+
+void test_renegotiation_cancels_the_current_queue() {
+  using namespace std::chrono;
+  OpenStreamSource context;
+  openstream::PlaybackQueue<PacketPtr> current;
+  openstream::PlaybackQueue<PacketPtr> replacement;
+  std::unique_lock lock(context.playback_mutex);
+  context.active_playback = &current;
+  std::promise<void> requesting;
+  auto started = requesting.get_future();
+  auto control = std::async(std::launch::async, [&] {
+    requesting.set_value();
+    context.request_renegotiation();
+  });
+  require(started.wait_for(seconds(1)) == std::future_status::ready,
+          "Renegotiation request did not start");
+  require(control.wait_for(milliseconds(100)) == std::future_status::timeout,
+          "Renegotiation skipped the playback lock");
+  require(!context.renegotiate_requested.load(), "Renegotiation flag escaped the playback lock");
+  lock.unlock();
+  control.get();
+  require(context.renegotiate_requested.exchange(false), "Renegotiation was not requested");
+  require(!current.push({nullptr, 0, 0, 1}), "Renegotiation left the previous queue open");
+  context.active_playback = &replacement;
+  require(replacement.push({nullptr, 0, 0, 1}), "Renegotiation cancelled the replacement queue");
+  context.active_playback = nullptr;
+}
+
+void test_reservation_retry_survives_discovery_changes() {
+  using namespace std::chrono_literals;
+  ReservationRetries retries;
+  const auto now = ReservationRetries::Clock::time_point{};
+  PhoneDevice first;
+  first.instance_id = "first";
+  first.host = "192.168.42.10";
+  PhoneDevice second = first;
+  second.instance_id = "second";
+  second.host = "192.168.42.20";
+
+  retries.defer(first, now + 500ms);
+  require(retries.next_attempt(first, now + 10ms) == now + 500ms,
+          "Unrelated discovery change bypassed the first phone's retry deadline");
+  require(retries.next_attempt(second, now + 10ms) == now + 10ms,
+          "Different phone was delayed by the first phone's retry deadline");
+  retries.defer(second, now + 510ms);
+  require(retries.next_attempt(first, now + 20ms) == now + 500ms,
+          "A second failure overwrote the first phone's retry deadline");
+
+  auto fallback = first;
+  fallback.host = "192.168.43.10";
+  require(retries.next_attempt(fallback, now + 20ms) == now + 20ms,
+          "An alternate route was delayed by the primary route's retry deadline");
+  require(retries.next_attempt(first, now + 501ms) == now + 501ms,
+          "The first phone remained delayed past its retry deadline");
 }
 
 int main() {
+  test_renegotiation_cancels_the_current_queue();
+  test_reservation_retry_survives_discovery_changes();
   test_usb_route_preference_and_labeling();
   test_reserve_phone_uses_destination_bound_rebind_proof();
   test_hdr_preserves_ten_bit_output();

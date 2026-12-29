@@ -21,22 +21,72 @@ int main() {
     const auto now = [] {
       return uint64_t(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
     };
-    const auto running = [] { return false; };
     openstream::PlaybackQueue<std::unique_ptr<int>> queue;
     const auto start = now();
-    check(queue.push({std::make_unique<int>(1), start, 30'000'000, 1}, running));
-    check(queue.push({std::make_unique<int>(2), start, 80'000'000, 1}, running));
+    check(queue.push({std::make_unique<int>(1), start, 30'000'000, 1}));
+    check(queue.push({std::make_unique<int>(2), start, 80'000'000, 1}));
     // No subsequent ingress or EOF notification can wake the first packet.
-    auto playback = std::async(std::launch::async, [&] { return queue.take(now, running); });
+    auto playback = std::async(std::launch::async, [&] { return queue.take(now); });
     check(playback.wait_for(seconds(1)) == std::future_status::ready);
     const auto first = playback.get();
     check(first && *first->packet == 1);
     check(now() >= start + 30'000'000);
     queue.close();
-    const auto second = queue.take(now, running);
+    const auto second = queue.take(now);
     check(second && *second->packet == 2);
     check(now() >= start + 80'000'000);
-    check(!queue.take(now, running));
+    check(!queue.take(now));
+  }
+
+  {
+    using namespace std::chrono;
+    openstream::PlaybackQueue<int> queue;
+    check(queue.push({1, 0, 10'000'000'000, 32 * 1024 * 1024}));
+    std::promise<void> deadline_read;
+    auto started = deadline_read.get_future();
+    std::atomic<int> reads{0};
+    auto consumer = std::async(std::launch::async, [&] {
+      return queue.take([&] {
+        if (++reads == 1) deadline_read.set_value();
+        return uint64_t{0};
+      });
+    });
+    auto producer = std::async(std::launch::async, [&] { return queue.push({2, 0, 0, 1}); });
+    check(started.wait_for(seconds(1)) == std::future_status::ready);
+    check(producer.wait_for(milliseconds(100)) == std::future_status::timeout);
+    check(reads == 1);
+    queue.cancel();
+    check(consumer.wait_for(seconds(1)) == std::future_status::ready && !consumer.get());
+    check(producer.wait_for(seconds(1)) == std::future_status::ready && !producer.get());
+  }
+
+  {
+    using namespace std::chrono;
+    openstream::PlaybackQueue<int> queue;
+    auto consumer = std::async(std::launch::async, [&] { return queue.take([] { return 0; }); });
+    check(consumer.wait_for(milliseconds(20)) == std::future_status::timeout);
+    check(queue.push({3, 0, 0, 1}));
+    check(consumer.wait_for(seconds(1)) == std::future_status::ready && consumer.get()->packet == 3);
+  }
+
+  {
+    using namespace std::chrono;
+    openstream::PlaybackQueue<int> queue;
+    check(queue.push({4, 0, 0, 32 * 1024 * 1024}));
+    std::promise<void> pushing;
+    auto started = pushing.get_future();
+    auto producer = std::async(std::launch::async, [&] {
+      pushing.set_value();
+      return queue.push({5, 0, 0, 1});
+    });
+    check(started.wait_for(seconds(1)) == std::future_status::ready);
+    check(producer.wait_for(milliseconds(100)) == std::future_status::timeout);
+    check(queue.take([] { return 0; })->packet == 4);
+    check(producer.wait_for(seconds(1)) == std::future_status::ready && producer.get());
+    queue.close();
+    check(!queue.push({6, 0, 0, 1}));
+    check(queue.take([] { return 0; })->packet == 5);
+    check(!queue.take([] { return 0; }));
   }
 
   for (auto stream : {MediaClock::Stream::Video, MediaClock::Stream::Audio}) {

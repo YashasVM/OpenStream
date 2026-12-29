@@ -68,7 +68,7 @@ void openstream_set_camera_alignment(obs_source_t *source, bool automatic, int m
 void openstream_register_dock();
 void openstream_unregister_dock();
 
-const char *openstream_camera_pro_state(obs_source_t *source);
+QJsonObject openstream_camera_pro_state(obs_source_t *source);
 
 CameraSafety openstream_camera_safety(obs_source_t *source);
 CameraLink openstream_camera_link(obs_source_t *source);

@@ -27,6 +27,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
+#include <QDockWidget>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFont>
@@ -327,14 +328,7 @@ class OpenStreamDock final : public QWidget {
     preview_timer_ = new QTimer(this);
     preview_timer_->setInterval(200);  // ~5 FPS lightweight preview only while Recording tab is open
     connect(preview_timer_, &QTimer::timeout, this, [this] { refreshIsoPreview(); });
-    connect(tabs_, &QTabWidget::currentChanged, this, [this](int index) {
-      if (index == 1) {
-        preview_timer_->start();
-        refreshIsoPreview();
-      } else {
-        preview_timer_->stop();
-      }
-    });
+    connect(tabs_, &QTabWidget::currentChanged, this, [this] { updatePreviewTimer(); });
 
     obs_frontend_add_event_callback(&OpenStreamDock::onObsFrontendEvent, this);
 
@@ -363,6 +357,17 @@ class OpenStreamDock final : public QWidget {
     }
   }
 
+  void watchDockVisibility() {
+    auto *dock = qobject_cast<QDockWidget *>(parentWidget());
+    if (!dock) return;
+    // Qt may keep a tabified dock widget visible while another dock covers it.
+    connect(dock, &QDockWidget::visibilityChanged, this, [this](bool exposed) {
+      if (dock_exposed_ == exposed) return;
+      dock_exposed_ = exposed;
+      updateDockVisibility();
+    });
+  }
+
   ~OpenStreamDock() override {
     obs_frontend_remove_event_callback(&OpenStreamDock::onObsFrontendEvent, this);
     openstream_stop_all_iso_recordings();
@@ -370,6 +375,34 @@ class OpenStreamDock final : public QWidget {
   }
 
  private:
+  void showEvent(QShowEvent *event) override {
+    QWidget::showEvent(event);
+    widget_shown_ = true;
+    updateDockVisibility();
+  }
+
+  void hideEvent(QHideEvent *event) override {
+    widget_shown_ = false;
+    updatePreviewTimer();
+    QWidget::hideEvent(event);
+  }
+
+  bool dockVisible() const { return widget_shown_ && dock_exposed_; }
+
+  void updateDockVisibility() {
+    if (dockVisible()) refreshSources();
+    updatePreviewTimer();
+  }
+
+  void updatePreviewTimer() {
+    if (dockVisible() && tabs_->currentIndex() == 1) {
+      preview_timer_->start();
+      refreshIsoPreview();
+    } else {
+      preview_timer_->stop();
+    }
+  }
+
   // ---------------------------------------------------------------- layout
 
   void buildHeader(QWidget *parent, QVBoxLayout *layout) {
@@ -1291,7 +1324,7 @@ class OpenStreamDock final : public QWidget {
   }
 
   void refreshIsoPreview() {
-    if (!iso_preview_label_ || !tabs_ || tabs_->currentIndex() != 1) return;
+    if (!dockVisible() || tabs_->currentIndex() != 1) return;
     obs_source_t *source = previewedIsoSource();
     if (!source) {
       iso_preview_label_->setPixmap(QPixmap());
@@ -1405,7 +1438,8 @@ class OpenStreamDock final : public QWidget {
       const auto stamp = QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm-ss-zzz");
       timeline_->path = QDir(dir).absoluteFilePath("OpenStream_ISO_" + stamp + ".fcpxml");
       export_result_ = timeline_->result.get_future();
-      iso_export_status_->hide();
+      export_status_.clear();
+      if (dockVisible()) iso_export_status_->hide();
       auto initial = currentSceneCut();
       if (!initial.scene.empty()) timeline_->cuts.push_back(std::move(initial));
       capturing_cuts_.store(true);
@@ -1469,6 +1503,22 @@ class OpenStreamDock final : public QWidget {
 
   void refreshIsoStatus() {
     if (!iso_panel_) return;
+    if (timeline_ && !anySourceIsoRecording()) {
+      capturing_cuts_.store(false);
+      timeline_.reset();
+      export_status_ = "Finalizing FCPXML timeline...";
+    }
+    if (export_result_.valid() &&
+        export_result_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      export_status_ = export_result_.get();
+    }
+    if (!dockVisible()) return;
+    if (iso_export_status_->text() != export_status_) {
+      iso_export_status_->setText(export_status_);
+    }
+    if (iso_export_status_->isHidden() != export_status_.isEmpty()) {
+      iso_export_status_->setVisible(!export_status_.isEmpty());
+    }
     iso_empty_label_->setVisible(sources_.empty());
     iso_sources_box_->setVisible(!sources_.empty());
 
@@ -1587,17 +1637,6 @@ class OpenStreamDock final : public QWidget {
 
     const bool any_rec = recording_count > 0;
     iso_export_->setEnabled(!any_rec);
-    if (!any_rec && timeline_) {
-      capturing_cuts_.store(false);
-      timeline_.reset();
-      iso_export_status_->setText("Finalizing FCPXML timeline...");
-      iso_export_status_->show();
-    }
-    if (export_result_.valid() &&
-        export_result_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-      iso_export_status_->setText(export_result_.get());
-      iso_export_status_->show();
-    }
     iso_record_all_btn_->setEnabled(!sources_.empty() && (any_rec || selected_count > 0));
     iso_record_all_btn_->setText(
         any_rec ? QStringLiteral("\u25a0 Stop All ISO")
@@ -2126,7 +2165,7 @@ class OpenStreamDock final : public QWidget {
   QJsonObject last_manual_state_;
 
   void refreshProState(obs_source_t *source) {
-    const auto state = QJsonDocument::fromJson(openstream_camera_pro_state(source)).object();
+    const auto state = openstream_camera_pro_state(source);
     pro_body_->setEnabled(!state.isEmpty());
     const bool can_transform = frame_controls_supported(state);
     orientation_lock_->setEnabled(can_transform);
@@ -2229,7 +2268,8 @@ class OpenStreamDock final : public QWidget {
   }
 
   void refreshSources() {
-    const QString selected_uuid = displayed_source_uuid_;
+    const auto *selected = currentSource();
+    const QString selected_uuid = selected ? QString::fromUtf8(obs_source_get_uuid(selected)) : QString();
 
     releaseSources();
     obs_enum_sources(
@@ -2243,6 +2283,22 @@ class OpenStreamDock final : public QWidget {
 
     // Also reconcile visibility edits and newly added sources on the existing timer.
     refreshTally();
+    source_index_ = sources_.empty() ? -1 : 0;
+    if (!selected_uuid.isEmpty()) {
+      for (size_t i = 0; i < sources_.size(); ++i) {
+        if (QString::fromUtf8(obs_source_get_uuid(sources_[i])) == selected_uuid) {
+          source_index_ = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+    const bool visible = dockVisible();
+    if (visible) refreshSourceWidgets();
+    overview_->refresh(sources_, visible);
+    refreshIsoStatus();
+  }
+
+  void refreshSourceWidgets() {
     QStringList entries;
     for (obs_source_t *source : sources_) {
       const char *raw_name = obs_source_get_name(source);
@@ -2259,7 +2315,6 @@ class OpenStreamDock final : public QWidget {
         delete item->widget();
         delete item;
       }
-      source_index_ = entries.isEmpty() ? -1 : 0;
       int index = 0;
       for (const QString &entry : entries) {
         const qsizetype split = entry.indexOf('\n');
@@ -2272,11 +2327,10 @@ class OpenStreamDock final : public QWidget {
         choice->setToolTip(name.toHtmlEscaped());
         source_group_->addButton(choice, index);
         source_options_->addWidget(choice);
-        if (entry.left(split) == selected_uuid) source_index_ = index;
         ++index;
       }
-      if (auto *choice = source_group_->button(source_index_)) choice->setChecked(true);
     }
+    if (auto *choice = source_group_->button(source_index_)) choice->setChecked(true);
     for (int i = 0; i < static_cast<int>(sources_.size()); ++i) {
       auto *choice = source_group_->button(i);
       if (!choice) continue;
@@ -2290,18 +2344,18 @@ class OpenStreamDock final : public QWidget {
       choice->setText(label);
     }
     updateSelectedSource(false);
-    overview_->refresh(sources_);
     refreshExternalAudioSources();
-    refreshIsoStatus();
   }
+
+  struct AudioEntry {
+    QString uuid;
+    QString name;
+    bool isMic = false;
+    bool operator==(const AudioEntry &) const = default;
+  };
 
   void refreshExternalAudioSources() {
     if (!mic_source_combo_) return;
-    struct AudioEntry {
-      QString uuid;
-      QString name;
-      bool isMic = false;
-    };
     std::vector<AudioEntry> entries;
     obs_enum_sources(
         [](void *param, obs_source_t *src) {
@@ -2328,27 +2382,23 @@ class OpenStreamDock final : public QWidget {
       if (a.isMic != b.isMic) return a.isMic > b.isMic;
       return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
     });
-    const QString prev_uuid = mic_source_combo_->currentData(Qt::UserRole + 1).toString();
-    QSignalBlocker blocker(mic_source_combo_);
-    mic_source_combo_->clear();
-    if (entries.empty()) {
-      mic_source_combo_->addItem("No external mic", QString());
-    } else {
-      for (const auto &entry : entries) {
-        const QString label = entry.isMic ? entry.name : (entry.name + " (audio)");
-        mic_source_combo_->addItem(label, entry.name);
-        mic_source_combo_->setItemData(mic_source_combo_->count() - 1, entry.uuid, Qt::UserRole + 1);
-      }
-      int idx = -1;
-      if (!prev_uuid.isEmpty()) {
-        for (int i = 0; i < mic_source_combo_->count(); ++i) {
-          if (mic_source_combo_->itemData(i, Qt::UserRole + 1).toString() == prev_uuid) {
-            idx = i;
-            break;
-          }
+    if (entries != audio_entries_ || mic_source_combo_->count() == 0) {
+      audio_entries_ = std::move(entries);
+      constexpr int uuid_role = Qt::UserRole + 1;
+      const QString prev_uuid = mic_source_combo_->currentData(uuid_role).toString();
+      const QSignalBlocker blocker(mic_source_combo_);
+      mic_source_combo_->clear();
+      if (audio_entries_.empty()) {
+        mic_source_combo_->addItem("No external mic", QString());
+      } else {
+        for (const auto &entry : audio_entries_) {
+          const QString label = entry.isMic ? entry.name : (entry.name + " (audio)");
+          mic_source_combo_->addItem(label, entry.name);
+          mic_source_combo_->setItemData(mic_source_combo_->count() - 1, entry.uuid, uuid_role);
         }
+        const int idx = mic_source_combo_->findData(prev_uuid, uuid_role);
+        if (idx >= 0) mic_source_combo_->setCurrentIndex(idx);
       }
-      if (idx >= 0) mic_source_combo_->setCurrentIndex(idx);
     }
     if (obs_source_t *source = currentSource(); source && sync_status_) {
       const OpenStreamConnectionStatus conn = openstream_camera_connection_status(source);
@@ -2477,6 +2527,7 @@ class OpenStreamDock final : public QWidget {
   std::atomic<bool> capturing_cuts_{false};
   std::shared_ptr<TimelineExport> timeline_;
   std::future<QString> export_result_;
+  QString export_status_;
   QCheckBox *iso_export_ = nullptr;
   QLabel *iso_export_status_ = nullptr;
   QCheckBox *iso_sync_obs_ = nullptr;
@@ -2497,7 +2548,10 @@ class OpenStreamDock final : public QWidget {
   QLineEdit *name_ = nullptr;
 
   QTimer *refresh_ = nullptr;
+  bool widget_shown_ = false;
+  bool dock_exposed_ = true;
   QStringList source_entries_;
+  std::vector<AudioEntry> audio_entries_;
   std::vector<obs_source_t *> sources_;
 };
 
@@ -2517,6 +2571,7 @@ void openstream_register_dock() {
     delete g_dock.data();
     g_dock = nullptr;
   } else {
+    g_dock->watchDockVisibility();
     openstream_register_automation();
   }
 }

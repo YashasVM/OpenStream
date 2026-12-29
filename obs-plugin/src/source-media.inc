@@ -61,7 +61,8 @@ void openstream_stop_worker(OpenStreamSource *ctx) {
   // Serialize start/stop (AGENTS.md: no UI network work, no torn worker
   // assign/join). Recursive mutex: start() calls stop() for restarts.
   std::lock_guard<std::recursive_mutex> lock(ctx->start_stop_mutex);
-  ctx->stop_requested = true;
+  ctx->phone_discovery.request_stop(ctx->stop_requested);
+  ctx->cancel_playback();
   ctx->listener_running = false;
   ctx->phone_connected = false;
   ctx->discovery.stop();
@@ -342,21 +343,21 @@ bool queue_clock_sync(OpenStreamSource *ctx, bool force = false) {
       const int64_t t1_us = static_cast<int64_t>(os_gettime_ns() / 1000ULL);
       std::ostringstream req;
       req << "{\"t1Us\":" << t1_us << "}";
-      std::string response;
+      QJsonObject response;
       if (!send_control_request(host, port, "POST", "/clock-sync", req.str(), &response)) {
         continue;
       }
       const int64_t t4_us = static_cast<int64_t>(os_gettime_ns() / 1000ULL);
-      const auto t2_val = control_json_value(response, "t2Us");
-      const auto t3_val = control_json_value(response, "t3Us");
+      const auto t2_val = response.value("t2Us");
+      const auto t3_val = response.value("t3Us");
       if (!t2_val.isDouble() || !t3_val.isDouble()) continue;
       const int64_t t2_us = static_cast<int64_t>(t2_val.toDouble());
       const int64_t t3_us = static_cast<int64_t>(t3_val.toDouble());
       const int64_t rtt_us = (t4_us - t1_us) - (t3_us - t2_us);
       if (rtt_us >= 0 && rtt_us < best_rtt_us) {
         best_rtt_us = rtt_us;
-        const double rtt = control_json_value(response, "srtRttMs").toDouble();
-        const double queued = control_json_value(response, "srtSendBufferMs").toDouble();
+        const double rtt = response.value("srtRttMs").toDouble();
+        const double queued = response.value("srtSendBufferMs").toDouble();
         transport_ms = std::clamp(rtt / 2 + queued, 0.0, 2000.0);
         best_offset_us = ((t2_us - t1_us) + (t3_us - t4_us)) / 2;
       }
@@ -995,7 +996,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       return 0;
     }
   }
-  openstream::PlaybackQueue<PacketPtr> pending;
   uint64_t arrival_ns = 0, delay_ns = 0;
   ctx->srt_transport_ms = 0;
   ctx->measured_video_latency_ns = 0;
@@ -1011,6 +1011,8 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   };
   BufferRefPtr cached_hw_frames_ctx(nullptr);
   std::unique_ptr<AVPixelFormat, decltype(&av_free)> cached_formats(nullptr, av_free);
+  int transfer_width = 0;
+  int transfer_height = 0;
   AVHWDeviceType reported_device = AV_HWDEVICE_TYPE_NONE;
   int consecutive_hw_errors = 0;
   constexpr int kHwFallbackErrorThreshold = 3;
@@ -1117,14 +1119,35 @@ uint64_t decode_packets(OpenStreamSource *ctx,
           (video_hw_state && video_hw_state->hw_active && video_hw_state->hw_negotiated &&
            frame->format == video_hw_state->hw_pix_fmt)) {
         const AVPixelFormat transfer_fmt = select_hw_transfer_format(frame.get());
-        av_frame_unref(sw_frame.get());
+        int transfer_res = AVERROR(EINVAL);
         if (transfer_fmt != AV_PIX_FMT_NONE) {
-          sw_frame->format = transfer_fmt;
+          const auto *pool = reinterpret_cast<const AVHWFramesContext *>(frame->hw_frames_ctx->data);
+          transfer_res = 0;
+          if (sw_frame->format != transfer_fmt || transfer_width != pool->width ||
+              transfer_height != pool->height || !av_frame_is_writable(sw_frame.get())) {
+            av_frame_unref(sw_frame.get());
+            sw_frame->format = transfer_fmt;
+            transfer_width = pool->width;
+            transfer_height = pool->height;
+            sw_frame->width = transfer_width;
+            sw_frame->height = transfer_height;
+            transfer_res = av_frame_get_buffer(sw_frame.get(), 0);
+          }
+          if (transfer_res >= 0) {
+            // Transfer into the full hardware surface, then expose the visible
+            // dimensions just as FFmpeg does for an unallocated destination.
+            sw_frame->width = transfer_width;
+            sw_frame->height = transfer_height;
+            transfer_res = av_hwframe_transfer_data(sw_frame.get(), frame.get(), 0);
+            sw_frame->width = frame->width;
+            sw_frame->height = frame->height;
+            // Copy this frame's properties without accumulating side data or
+            // tags from previous frames on the retained pixel buffer.
+            while (sw_frame->nb_side_data > 0)
+              av_frame_remove_side_data(sw_frame.get(), sw_frame->side_data[0]->type);
+            av_dict_free(&sw_frame->metadata);
+          }
         }
-        const int transfer_res =
-            transfer_fmt == AV_PIX_FMT_NONE
-                ? AVERROR(EINVAL)
-                : av_hwframe_transfer_data(sw_frame.get(), frame.get(), 0);
         if (transfer_res < 0 || av_frame_copy_props(sw_frame.get(), frame.get()) < 0) {
           av_frame_unref(sw_frame.get());
           av_frame_unref(frame.get());
@@ -1144,7 +1167,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
             (keyframe_candidate_pts != AV_NOPTS_VALUE &&
              frame_to_output->pts == keyframe_candidate_pts);
         if (!verified_keyframe) {
-          if (frame_to_output == sw_frame.get()) av_frame_unref(sw_frame.get());
           av_frame_unref(frame.get());
           continue;
         }
@@ -1157,7 +1179,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       const auto timestamp = presentation(frame.get(), video_time_base,
                                           MediaClock::Stream::Video, now_ns);
       if (!timestamp) {
-        if (frame_to_output == sw_frame.get()) av_frame_unref(sw_frame.get());
         av_frame_unref(frame.get());
         continue;
       }
@@ -1165,9 +1186,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       if (last_video_out_ns != 0 && out_timestamp_ns <= last_video_out_ns) {
         const uint64_t nudged = last_video_out_ns + 1'000'000ULL;
         if (nudged > now_ns + 40'000'000ULL) {
-          if (frame_to_output == sw_frame.get()) {
-            av_frame_unref(sw_frame.get());
-          }
           av_frame_unref(frame.get());
           continue;
         }
@@ -1193,9 +1211,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         } else if (video_frames_output % 300 == 0) {
           queue_clock_sync(ctx, false);
         }
-      }
-      if (frame_to_output == sw_frame.get()) {
-        av_frame_unref(sw_frame.get());
       }
       av_frame_unref(frame.get());
     }
@@ -1272,6 +1287,19 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   const auto stopped = [&] {
     return ctx->stop_requested.load() || ctx->renegotiate_requested.load();
   };
+  openstream::PlaybackQueue<PacketPtr> pending;
+  struct ActivePlayback {
+    OpenStreamSource *source;
+    ~ActivePlayback() {
+      std::lock_guard<std::mutex> lock(source->playback_mutex);
+      source->active_playback = nullptr;
+    }
+  } active_playback{ctx};
+  {
+    std::lock_guard<std::mutex> lock(ctx->playback_mutex);
+    ctx->active_playback = &pending;
+    if (stopped()) pending.cancel();
+  }
   // Only ingress may block in FFmpeg. Keep ISO and capture measurements at
   // arrival while the decoder independently waits for the next A/V deadline.
   std::thread ingress([&, packet = std::move(packet)]() mutable {
@@ -1316,7 +1344,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
                                              measured, ctx->auto_sync.load(), ctx->manual_sync_ms.load());
       ctx->measured_video_latency_ns = measured ? int64_t(timing.latency_ms * 1'000'000) : 0;
       const auto bytes = static_cast<size_t>(packet->size);
-      if (!pending.push({std::move(packet), received_ns, timing.delay_ns, bytes}, stopped)) break;
+      if (!pending.push({std::move(packet), received_ns, timing.delay_ns, bytes})) break;
       packet.reset(av_packet_alloc());
       if (!packet) {
         blog(LOG_ERROR, "[OpenStream] Cannot allocate sync packet");
@@ -1326,7 +1354,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     pending.close();
   });
 
-  while (auto ready = pending.take(os_gettime_ns, stopped)) {
+  while (auto ready = pending.take(os_gettime_ns)) {
     packet = std::move(ready->packet);
     arrival_ns = ready->arrival_ns;
     delay_ns = ready->delay_ns;
