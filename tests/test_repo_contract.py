@@ -268,6 +268,7 @@ def test_release_workflows_build_streaming_apk_and_plugin_package() -> None:
     assert "openstream-obs-windows-x64.zip" in obs_workflow
     assert "gh release create" in release_workflow
     assert "--generate-notes" in release_workflow
+    assert '--notes-file "$RELEASE_NOTES"' in release_workflow
     assert "openstream-android.apk" in release_workflow
     assert "dist/openstream-android.apk" in release_workflow
     assert "openstream-android.apk.sha256" in release_workflow
@@ -312,13 +313,15 @@ def test_legacy_android_and_restored_obs_metadata_are_explicit() -> None:
     app_gradle = read("android/app/build.gradle.kts")
     cmake = read("obs-plugin/CMakeLists.txt")
     installer = read("tools/installer/openstream-obs-plugin.iss")
+    linux_builder = read("build_plugin_linux.sh")
 
     gradle_properties = read("android/gradle.properties")
     assert re.search(r"^openstream\.versionName=\d+\.\d+\.\d+(?:-(?:beta|rc)\.[1-9]\d*)?$", gradle_properties, re.MULTILINE)
     assert 'versionName = openStreamVersionName' in app_gradle
     assert 'versionNameSuffix = "-dev"' in app_gradle
-    assert "project(openstream_obs_plugin VERSION 1.0.2" in cmake
-    assert '#define OpenStreamVersion "1.0.2"' in installer
+    assert "project(openstream_obs_plugin VERSION 1.7.0" in cmake
+    assert '#define OpenStreamVersion "1.7.0"' in installer
+    assert 'OPENSTREAM_VERSION="${OPENSTREAM_VERSION:-1.7.0}"' in linux_builder
 
 
 def test_openstream_linux_release_includes_native_obs_dock_dependencies() -> None:
@@ -339,5 +342,8 @@ def test_openstream_linux_release_includes_native_obs_dock_dependencies() -> Non
     assert 'grep -E "libobs-frontend-api\\.so"' in workflow
     assert 'grep -E "libQt6Widgets"' in workflow
     assert "openstream-obs-linux-x86_64.tar.gz" in build
+    assert "ubuntu:26.04" in workflow
+    assert 'grep -F "not found"' in workflow
+    assert "openstream-obs-linux-x86_64-ffmpeg8.tar.gz" in read(".github/workflows/release.yml")
     assert "plugins/openstream-obs/bin/64bit/openstream-obs.so" in installer
     assert "plugins/shin-obs/bin/64bit/shin-obs.so" in installer

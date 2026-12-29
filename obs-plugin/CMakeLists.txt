@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(openstream_obs_plugin VERSION 1.0.2 LANGUAGES CXX)
+project(openstream_obs_plugin VERSION 1.7.0 LANGUAGES CXX)
 include(CTest)
 find_package(Threads REQUIRED)
 # Match the Android release version in android/gradle.properties and the

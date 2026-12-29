@@ -99,8 +99,13 @@ def test_release_validation(release_repo, tag, version, code, error):
 
 @pytest.mark.parametrize("tag", ["v1.1.0", "v1.1.0-beta.1", "v1.1.0-rc.1"])
 @pytest.mark.parametrize("manual", [False, True])
-def test_release_publication_flags(release_repo, tag, manual):
+@pytest.mark.parametrize("with_release_notes", [False, True])
+def test_release_publication_flags(release_repo, tag, manual, with_release_notes):
     repo, git = release_repo
+    notes_dir = repo / "docs" / "release"
+    if with_release_notes:
+        notes_dir.mkdir(parents=True)
+        (notes_dir / f"{tag}.md").write_text("Release notes from the repository\n")
     bin_dir = repo / "bin"
     bin_dir.mkdir()
     gh = bin_dir / "gh"
@@ -118,11 +123,17 @@ def test_release_publication_flags(release_repo, tag, manual):
     args = args_file.read_text().splitlines()
     assert args[:3] == ["release", "create", tag]
     assert args[args.index("--target") + 1] == git("rev-parse", "HEAD")
-    assert "--generate-notes" in args
+    if with_release_notes:
+        assert "--notes-file" in args
+        assert f"docs/release/{tag}.md" in args
+        assert "--generate-notes" not in args
+    else:
+        assert "--generate-notes" in args
     assert "dist/openstream-android.apk" in args
     assert "dist/openstream-obs-windows-x64.zip" in args
     assert "dist/openstream-obs-plugin-installer-windows-x64.exe" in args
     assert "dist/openstream-obs-linux-x86_64.tar.gz" in args
+    assert "dist/openstream-obs-linux-x86_64-ffmpeg8.tar.gz" in args
     if "-" in tag:
         assert args[-2:] == ["--prerelease", "--latest=false"]
         assert "--latest" not in args

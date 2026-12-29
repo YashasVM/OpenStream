@@ -92,3 +92,31 @@ jobs:
           name: openstream-obs-linux-x86_64
           path: artifacts/openstream-obs-linux-x86_64.tar.gz
           if-no-files-found: error
+
+  build-ffmpeg8:
+    name: Build Linux x86_64 plugin on Ubuntu 26.04 / FFmpeg 8
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and check runtime libraries in clean Ubuntu 26.04 container
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src ubuntu:26.04 bash -euc '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              ca-certificates cmake g++ pkg-config libobs-dev obs-studio \
+              libavformat-dev libavcodec-dev libavutil-dev libswscale-dev qt6-base-dev
+            obs --version
+            export OPENSTREAM_PLUGIN_PACKAGE_DIR=/src/artifacts
+            ./build_plugin_linux.sh
+            ldd obs-plugin/build/openstream-obs.so | tee /tmp/openstream-ldd.txt
+            ! grep -F "not found" /tmp/openstream-ldd.txt
+            grep -E "libavformat\\.so\\.62" /tmp/openstream-ldd.txt
+          '
