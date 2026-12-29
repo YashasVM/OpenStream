@@ -2,6 +2,7 @@
 #include <map>
 #include "../src/async-control-client.hpp"
 #include "../src/iso-recorder-utils.hpp"
+#include "../src/iso-video-params.hpp"
 #include "../src/media-clock.hpp"
 #include "../src/camera-sync.hpp"
 #include "../src/playback-queue.hpp"
@@ -494,5 +495,56 @@ int main() {
 
     const auto aud = rebaser.rebase_audio(5'020'000, 5'020'000);
     check(aud.accept && aud.dts_us == 20'000 && aud.pts_us == 20'000);
+  }
+
+  {
+    // ISO video parameter parsing: H.264 1920x1080 SPS with cropping (1088 -> 1080),
+    // Annex-B vs avcC extradata, ADTS AAC header parsing, and open backoff.
+    using namespace openstream::iso;
+    // Standard H.264 High profile 1920x1080 SPS (coded 1920x1088, crop_bottom=4).
+    const uint8_t h264_1080p_sps[] = {
+        0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78,
+        0x02, 0x27, 0xE5, 0xC0, 0x44, 0x00, 0x00, 0x03,
+        0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xF0, 0x3C,
+        0x60, 0xC6, 0x58};
+    const auto d1080 = parse_h264_sps_dimensions(h264_1080p_sps, sizeof(h264_1080p_sps));
+    check(d1080.width == 1920 && d1080.height == 1080);
+
+    // Require BOTH SPS and PPS for H.264 before is_ready_to_open() is true.
+    VideoStreamParams vp;
+    vp.reset(VideoCodecKind::H264);
+    check(!vp.is_ready_to_open());
+    std::vector<uint8_t> only_sps = {0x00, 0x00, 0x00, 0x01};
+    only_sps.insert(only_sps.end(), std::begin(h264_1080p_sps), std::end(h264_1080p_sps));
+    const auto scan_sps = vp.ingest_packet(only_sps.data(), only_sps.size());
+    check(scan_sps.is_annexb && !scan_sps.has_vcl && scan_sps.dimensions_changed);
+    check(vp.dimensions().width == 1920 && vp.dimensions().height == 1080);
+    check(!vp.is_ready_to_open());
+
+    const uint8_t pps_and_idr[] = {
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00};
+    const auto scan_idr = vp.ingest_packet(pps_and_idr, sizeof(pps_and_idr));
+    check(scan_idr.is_annexb && scan_idr.has_vcl && scan_idr.is_idr);
+    check(vp.is_ready_to_open());
+    check(!vp.build_annexb_extradata().empty());
+
+    // ADTS 48 kHz mono AAC-LC header -> 48000 Hz, 1 ch, ASC = {0x11, 0x88}.
+    const uint8_t adts_hdr[7] = {0xFF, 0xF1, 0x4C, 0x40, 0x01, 0x1F, 0xFC};
+    const auto adts = parse_adts_header(adts_hdr, sizeof(adts_hdr));
+    check(adts.valid && adts.sample_rate == 48000 && adts.channels == 1);
+    check(adts.asc[0] == 0x11 && adts.asc[1] == 0x88);
+
+    // Exponential backoff caps at 30 s and resets cleanly.
+    IsoOpenBackoff backoff;
+    check(backoff.can_attempt(0));
+    check(backoff.record_failure(1'000'000'000LL) == 2'000'000'000LL);
+    check(!backoff.can_attempt(2'999'999'999LL));
+    check(backoff.can_attempt(3'000'000'000LL));
+    check(backoff.record_failure(3'000'000'000LL) == 4'000'000'000LL);
+    for (int i = 0; i < 6; ++i) backoff.record_failure(10'000'000'000LL);
+    check(backoff.record_failure(10'000'000'000LL) == IsoOpenBackoff::kMaxDelayNs);
+    backoff.reset();
+    check(backoff.can_attempt(0) && backoff.failures() == 0);
   }
 }

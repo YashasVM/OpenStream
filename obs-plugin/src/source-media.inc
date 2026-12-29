@@ -666,6 +666,7 @@ bool output_decoded_frame(OpenStreamSource *ctx,
     }
     ctx->last_decoded_width = width;
     ctx->last_decoded_height = height;
+    ctx->iso_recorder.on_video_dimensions(width, height);
   }
 
   // Feature #1: Optical flash detector (runs ONLY during active 1-click mic sync).
@@ -1269,6 +1270,9 @@ uint64_t decode_packets(OpenStreamSource *ctx,
 
       obs_source_output_audio(ctx->source, &obs_audio);
       ++audio_frames_output;
+      if (audio_frames_output == 1) {
+        ctx->iso_recorder.on_audio_format(sample_rate, channels);
+      }
       if (!video_decoder_ctx && audio_frames_output == 1) {
         set_slot_status(ctx, "Live (Audio Only)");
       }
