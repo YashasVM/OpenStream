@@ -31,6 +31,7 @@
 #include <QJsonArray>
 #include <QPromise>
 #include "network-routes.hpp"
+#include "discovery-network.hpp"
 #include "socket-send.hpp"
 #include <util/platform.h>
 

@@ -116,31 +116,12 @@ bool merge_discovered_phone(PhoneDevice *existing,
 }
 
 #ifndef _WIN32
-struct JoinedMulticastInterface {
-  int ifindex = 0;
-  in_addr address{};
-};
+using MulticastInterface = openstream::DiscoveryNetwork::MulticastInterface;
 
 void sync_discovery_multicast_interfaces(SocketHandle socket,
-                                         std::vector<JoinedMulticastInterface> &joined) {
-  std::vector<JoinedMulticastInterface> active;
-  ifaddrs *interfaces = nullptr;
-  if (getifaddrs(&interfaces) == 0) {
-    for (ifaddrs *iface = interfaces; iface != nullptr; iface = iface->ifa_next) {
-      if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_INET) continue;
-      if ((iface->ifa_flags & IFF_LOOPBACK) != 0 || (iface->ifa_flags & IFF_UP) == 0) continue;
-      const unsigned int ifindex = iface->ifa_name ? if_nametoindex(iface->ifa_name) : 0u;
-      if (ifindex == 0u) continue;
-      const in_addr addr = reinterpret_cast<sockaddr_in *>(iface->ifa_addr)->sin_addr;
-      const bool seen = std::any_of(active.begin(), active.end(), [&](const auto &item) {
-        return item.ifindex == static_cast<int>(ifindex);
-      });
-      if (!seen) {
-        active.push_back(JoinedMulticastInterface{static_cast<int>(ifindex), addr});
-      }
-    }
-    freeifaddrs(interfaces);
-  }
+                                         std::vector<MulticastInterface> &joined) {
+  const auto network = discovery_network();
+  const auto &active = network->multicast_interfaces;
 
   // Drop memberships for vanished adapters first so Linux never accumulates
   // stale mc_list entries and hits ENOBUFS after repeated tether reconnects.
@@ -151,7 +132,7 @@ void sync_discovery_multicast_interfaces(SocketHandle socket,
     if (!still_active) {
       ip_mreqn drop_req = {};
       drop_req.imr_multiaddr.s_addr = inet_addr(kDiscoveryMulticastAddress);
-      drop_req.imr_address = it->address;
+      drop_req.imr_address.s_addr = it->address;
       drop_req.imr_ifindex = it->ifindex;
       setsockopt(socket, IPPROTO_IP, IP_DROP_MEMBERSHIP, &drop_req, sizeof(drop_req));
       it = joined.erase(it);
@@ -167,7 +148,7 @@ void sync_discovery_multicast_interfaces(SocketHandle socket,
     if (already_joined) continue;
     ip_mreqn add_req = {};
     add_req.imr_multiaddr.s_addr = inet_addr(kDiscoveryMulticastAddress);
-    add_req.imr_address = iface.address;
+    add_req.imr_address.s_addr = iface.address;
     add_req.imr_ifindex = iface.ifindex;
     if (setsockopt(socket, IPPROTO_IP, IP_ADD_MEMBERSHIP, &add_req, sizeof(add_req)) == 0 ||
         errno == EADDRINUSE) {
@@ -178,8 +159,9 @@ void sync_discovery_multicast_interfaces(SocketHandle socket,
 #else
 void sync_discovery_multicast_interfaces(SocketHandle socket,
                                          std::vector<std::string> &joined) {
+  const auto network = discovery_network();
   std::vector<std::string> active;
-  for (const std::string &address : local_ipv4_addresses()) {
+  for (const std::string &address : network->local_addresses) {
     if (address == "0.0.0.0") continue;
     if (std::find(active.begin(), active.end(), address) == active.end()) {
       active.push_back(address);
@@ -453,7 +435,7 @@ class PhoneDiscoveryReceiver {
 #ifdef _WIN32
     std::vector<std::string> joined_interfaces;
 #else
-    std::vector<JoinedMulticastInterface> joined_interfaces;
+    std::vector<MulticastInterface> joined_interfaces;
 #endif
     sync_discovery_multicast_interfaces(socket, joined_interfaces);
     auto last_interface_refresh = std::chrono::steady_clock::now();
@@ -647,7 +629,11 @@ class DiscoveryAdvertiser {
   }
 
   void stop() {
-    stop_requested_ = true;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_requested_ = true;
+    }
+    stopped_.notify_one();
     if (worker_.joinable()) {
       worker_.join();
     }
@@ -666,8 +652,8 @@ class DiscoveryAdvertiser {
  private:
   // Some hotspots drop broadcast and multicast, so contact the gateway, phones
   // already heard and the typed address directly. The phone answers the sender.
-  std::vector<std::string> direct_hosts() const {
-    std::vector<std::string> hosts = default_gateways();
+  std::vector<std::string> direct_hosts(const openstream::DiscoveryNetwork &network) const {
+    auto hosts = network.gateways;
     for (std::string &host : PhoneDiscoveryReceiver::known_hosts()) hosts.push_back(std::move(host));
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -678,9 +664,9 @@ class DiscoveryAdvertiser {
     return hosts;
   }
 
-  std::string beacon_payload() const {
+  std::string beacon_payload(const openstream::DiscoveryNetwork &network) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    const std::string host = first_pairing_host();
+    const std::string host = network.pairing_host();
     std::ostringstream payload;
     payload << "SHIN/1 {"
             << "\"type\":\"dev.shin.listener\","
@@ -735,11 +721,10 @@ class DiscoveryAdvertiser {
     multicast_destination.sin_addr.s_addr = inet_addr(kDiscoveryMulticastAddress);
 
     while (!stop_requested_.load()) {
-      const std::string payload = beacon_payload();
-      // Re-enumerate adapters each tick so hot-plugged USB tethering interfaces
-      // immediately receive OBS discovery broadcasts and multicast packets.
-      std::vector<std::string> addresses = discovery_broadcast_addresses();
-      for (std::string &host : direct_hosts()) addresses.push_back(std::move(host));
+      const auto network = discovery_network();
+      const std::string payload = beacon_payload(*network);
+      auto addresses = network->discovery_broadcast_addresses;
+      for (auto &host : direct_hosts(*network)) addresses.push_back(std::move(host));
       for (const std::string &address : addresses) {
         destination.sin_addr.s_addr = inet_addr(address.c_str());
         // Datagram sends never raise SIGPIPE, but keep the same suppression
@@ -752,7 +737,7 @@ class DiscoveryAdvertiser {
                sizeof(destination));
       }
       bool sent_multicast = false;
-      for (const std::string &local_address : local_ipv4_addresses()) {
+      for (const std::string &local_address : network->local_addresses) {
         if (local_address == "0.0.0.0") continue;
         in_addr iface_addr = {};
         if (inet_pton(AF_INET, local_address.c_str(), &iface_addr) != 1) continue;
@@ -778,7 +763,8 @@ class DiscoveryAdvertiser {
                reinterpret_cast<sockaddr *>(&multicast_destination),
                sizeof(multicast_destination));
       }
-      std::this_thread::sleep_for(std::chrono::seconds(1));
+      std::unique_lock<std::mutex> lock(mutex_);
+      stopped_.wait_for(lock, std::chrono::seconds(1), [&] { return stop_requested_.load(); });
     }
 
     close_socket(socket);
@@ -786,6 +772,7 @@ class DiscoveryAdvertiser {
 
   std::atomic<bool> stop_requested_ = false;
   mutable std::mutex mutex_;
+  std::condition_variable stopped_;
   std::thread worker_;
   int listener_port_ = 9100;
   int latency_ms_ = 120;
