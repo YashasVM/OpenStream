@@ -2,6 +2,8 @@
 #include "openstream-control-api.hpp"
 #include "control-json.hpp"
 #include "iso-timeline.hpp"
+#include "camera-overview.hpp"
+#include "update-notice.hpp"
 
 #include <QDateTime>
 #include <QFileInfo>
@@ -255,6 +257,7 @@ class OpenStreamDock final : public QWidget {
     layout->addWidget(camera_page_);
 
     buildSettings(content, layout);
+    layout->addWidget(new UpdateNotice(content));
 
     layout->addStretch();
 
@@ -274,6 +277,22 @@ class OpenStreamDock final : public QWidget {
     buildIsoRecordingPanel(rec_content, rec_layout);
     rec_layout->addStretch();
     tabs_->addTab(rec_scroll, "Recording");
+
+    // Tab 3: every camera at once
+    auto *all_scroll = new QScrollArea(tabs_);
+    all_scroll->setObjectName("openstreamOverviewScroll");
+    all_scroll->setWidgetResizable(true);
+    all_scroll->setMinimumSize(0, 0);
+    all_scroll->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    all_scroll->setFrameShape(QFrame::NoFrame);
+    auto *all_content = new QWidget(all_scroll);
+    auto *all_layout = new QVBoxLayout(all_content);
+    all_layout->setContentsMargins(10, 12, 10, 12);
+    overview_ = new CameraOverview(all_content);
+    all_layout->addWidget(overview_);
+    all_layout->addStretch();
+    all_scroll->setWidget(all_content);
+    tabs_->addTab(all_scroll, "All cameras");
 
     preview_timer_ = new QTimer(this);
     preview_timer_->setInterval(200);  // ~5 FPS lightweight preview only while Recording tab is open
@@ -2215,6 +2234,7 @@ class OpenStreamDock final : public QWidget {
       if (auto *choice = source_group_->button(source_index_)) choice->setChecked(true);
     }
     updateSelectedSource(false);
+    overview_->refresh(sources_);
     refreshExternalAudioSources();
     refreshIsoStatus();
   }
@@ -2379,6 +2399,8 @@ class OpenStreamDock final : public QWidget {
   QDoubleSpinBox *shutter_ = nullptr;
   QSpinBox *iso_ = nullptr;
   QPushButton *manual_exposure_apply_ = nullptr;
+
+  CameraOverview *overview_ = nullptr;
 
   // Tabs & Multi-Cam ISO Recording
   QTabWidget *tabs_ = nullptr;

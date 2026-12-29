@@ -1,6 +1,7 @@
 package dev.openstream.app.stream
 
 import dev.openstream.app.encoder.EncodedAccessUnit
+import org.json.JSONObject
 import java.net.InetAddress
 import java.net.URI
 import java.util.concurrent.atomic.AtomicLong
@@ -188,6 +189,18 @@ class SrtStreamClient : EncodedMediaSink {
             queueDroppedFrames = if (values.size > 10) values[10].toLong() else 0L,
             needsKeyframe = values.size > 11 && values[11] >= 0.5,
         ).takeIf { isCurrentSessionGeneration(generation) }
+    }
+
+    /** Running totals for OBS, which works out the current bitrate and loss from two of them. */
+    fun linkStatus(): JSONObject? {
+        val sample = telemetry() ?: return null
+        return JSONObject()
+            .put("session", sample.sessionGeneration)
+            .put("atMs", android.os.SystemClock.elapsedRealtime())
+            .put("bytes", stats.bytesSent)
+            .put("packets", sample.sentPackets)
+            .put("lost", sample.lostPackets)
+            .put("rttMs", sample.rttMs)
     }
 
     fun connect(

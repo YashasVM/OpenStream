@@ -106,6 +106,9 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 - [x] Continuous live zoom slider in OBS without queued stale commands
 - [x] Remote lens switching (ultrawide, wide, telephoto, front), torch toggle, and phone identify
 - [x] Live battery temperature and connection status in the OBS dock
+- [x] **All cameras** tab: state, connection, bitrate, round trip, loss, battery, and temperature for every phone, with Connect all and Disconnect all
+- [x] Shared Wi-Fi limit split between wireless phones. USB phones are exempt
+- [x] Update notice in the dock and the app. It asks GitHub once a day, sends nothing about you or your devices, and can be turned off
 - [x] Native FFmpeg decode directly in OBS (no virtual webcam)
 - [x] Live OBS timestamp re-anchoring (`MediaClock::reanchor`) to avoid stale-frame freezes after reconnects
 
@@ -146,9 +149,8 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 - [x] Automated test suite: OBS CTest, Android JVM unit tests, and 120+ Python native/pipeline contract tests
 
 ### In Progress
-- [ ] **Multi-cam dock overview & batch controls:** All-camera telemetry view (state, transport, bitrate, RTT/loss, battery %, temp), Connect/Disconnect All, and batch WB/exposure matching
+- [ ] **Batch controls:** White balance and exposure matching across all cameras at once
 - [ ] **Cross-camera sync alignment:** Shared latency alignment across mixed USB and Wi-Fi phones so angle cuts stay lip-synced
-- [ ] **Multi-cam Wi-Fi bandwidth budget:** Coordinated per-camera bitrate caps on shared Wi-Fi APs while keeping verified USB cameras exempt
 - [ ] **SRT encryption & multi-USB hardening:** End-to-end AES passphrase support (`SRTO_PASSPHRASE`) across OBS, Android, and IRL SRT, plus multi-USB tethering isolation
 
 ### Planned

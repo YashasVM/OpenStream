@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -36,6 +37,7 @@ import dev.openstream.app.network.HighQualityCapabilities
 import dev.openstream.app.stream.ConnectionTarget
 import dev.openstream.app.stream.StreamConfig
 import dev.openstream.app.stream.VideoQuality
+import dev.openstream.app.update.UpdateCheck
 
 /** Video quality, streaming behaviour and connection. Changes are saved as they are made. */
 class SettingsActivity : Activity() {
@@ -68,6 +70,7 @@ class SettingsActivity : Activity() {
     private lateinit var portValue: TextView
     private lateinit var computerValue: TextView
     private lateinit var phoneValue: TextView
+    private lateinit var updateValue: TextView
     private val prefs: SharedPreferences by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
     private var usbReady = false
 
@@ -111,6 +114,17 @@ class SettingsActivity : Activity() {
             row("Walkthrough") {
                 prefs.edit().putBoolean(KEY_REPLAY_TOUR_PENDING, true).apply()
                 finish()
+            }
+        }
+
+        section("Updates")
+        card {
+            toggle("Check for new versions", KEY_UPDATE_CHECK, true) { on ->
+                prefs.edit().putBoolean(KEY_UPDATE_CHECK, on).apply()
+                renderValues()
+            }
+            updateValue = row("New version") {
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateCheck.RELEASE_PAGE))) }
             }
         }
 
@@ -298,6 +312,7 @@ class SettingsActivity : Activity() {
         val custom = prefs.getBoolean(KEY_LATENCY_CUSTOM, delay() != ConnectionTarget.DEFAULT_LATENCY_MS)
         delayValue.text = if (custom) "${delay()} ms" else "${StreamConfig.forQuality(current()).latencyMs} ms"
         portValue.text = port().toString()
+        updateValue.text = UpdateCheck.available(this) ?: "None"
         computerValue.text = prefs.getString(KEY_COMPUTER_ADDRESS, null) ?: "Automatic"
         phoneValue.text = phoneSummary()
     }
@@ -467,6 +482,7 @@ class SettingsActivity : Activity() {
         const val KEY_CROSSHAIR = "preview_crosshair"
         const val KEY_FRAMING_GRID = "framing_grid"
         const val KEY_TALLY = "tally"
+        const val KEY_UPDATE_CHECK = "check_for_updates"
         const val KEY_STREAM_WHEN_HIDDEN = "stream_when_hidden"
         const val KEY_AUTO_HIDE_HUD = "auto_hide_hud"
         const val KEY_STAY_ON_DEFAULT = "stay_on_default"

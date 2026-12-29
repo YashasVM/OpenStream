@@ -98,6 +98,7 @@ import dev.openstream.app.stream.ConnectionTarget
 import dev.openstream.app.stream.StreamConfig
 import dev.openstream.app.stream.SrtStreamClient
 import dev.openstream.app.stream.VideoQuality
+import dev.openstream.app.update.UpdateCheck
 import dev.openstream.app.stream.ReceiverCapabilities
 import dev.openstream.app.network.MultiPathNetworkMonitor
 import dev.openstream.app.network.LocalNetworks
@@ -353,6 +354,11 @@ class MainActivity : Activity() {
         requestRuntimePermissions()
         setContentView(R.layout.activity_main)
         bindViews()
+        UpdateCheck.checkIfDue(this) { version ->
+            activeUiInstance?.let { ui ->
+                ui.runOnUiThread { ui.showHudToast("OpenStream $version is out. See Updates in settings") }
+            }
+        }
         setupGestureDetector()
 
         val retained = MicOnlyService.takeRetainedSession()
@@ -530,6 +536,9 @@ class MainActivity : Activity() {
                 ReceiverCapabilities.session(cfg, codecMime)
             },
             safetyProvider = { activeUiInstance?.safetyStatus },
+            linkProvider = {
+                (activeUiInstance?.streamClient ?: MicOnlyService.peekRetainedSession()?.streamClient)?.linkStatus()
+            },
             onReserve = { sourceInstanceId, slotLabel, bitrateMbps ->
                 val ui = activeUiInstance
                 if (ui != null) {
@@ -2037,7 +2046,10 @@ class MainActivity : Activity() {
             val canDim = live && !screenCaptureActive && !screenConsentPending
             if (thermalSafety.updateDim(canDim, displayOff) != displayOff) toggleDisplayOff()
             val dimmed = thermalSafety.autoDimmed
-            val cap = thermalSafety.bitrateCap(activeStreamBitrate, live && !micOnlyMode)
+            val shared = controlServer.bitrateLimitBps?.takeIf {
+                it < activeStreamBitrate && !micOnlyMode && !streamConfig.requiresUsb && isLiveSessionActive()
+            }
+            val cap = listOfNotNull(thermalSafety.bitrateCap(activeStreamBitrate, live && !micOnlyMode), shared).minOrNull()
             val video = encoder
             adaptationWorker.execute {
                 val rejected = !video.setSafetyCap(cap)
@@ -3557,6 +3569,7 @@ class MainActivity : Activity() {
         reservationState.clear()
         wentLive = false
         controlServer.resetTally()
+        controlServer.clearBitrateLimit()
         endHiddenLive()
         if (streamConfig.requiresUsb) streamClient.disconnect()
         highRoute = null

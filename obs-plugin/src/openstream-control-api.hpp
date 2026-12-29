@@ -3,6 +3,7 @@
 #include "tally.hpp"
 #include "camera-presets.hpp"
 #include "camera-safety.hpp"
+#include "camera-link.hpp"
 #include <QFuture>
 #include <obs.h>
 #include <stddef.h>
@@ -60,6 +61,9 @@ void openstream_unregister_dock();
 const char *openstream_camera_pro_state(obs_source_t *source);
 
 CameraSafety openstream_camera_safety(obs_source_t *source);
+CameraLink openstream_camera_link(obs_source_t *source);
+// The most video this phone may send, or 0 for no limit. Sent with the next status request.
+void openstream_set_bitrate_limit(obs_source_t *source, int kbps);
 
 // 1-Click Optical-Acoustic External Mic Auto-Sync + NTP/SEI latency status.
 // Measures exact video-vs-external-mic offset and applies obs_source_set_sync_offset().

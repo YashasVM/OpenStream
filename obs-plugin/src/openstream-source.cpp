@@ -1302,6 +1302,8 @@ struct OpenStreamSource {
   double camera_zoom_min = 1.0;
   double camera_zoom_max = 10.0;
   CameraSafety camera_safety;
+  LinkMeter link_meter;
+  std::atomic<int> bitrate_limit_kbps = 0;
   std::string camera_pro_state = "{}";
   bool camera_torch_available = false;
   bool camera_torch_enabled = false;
@@ -1732,6 +1734,7 @@ void set_active_phone(OpenStreamSource *ctx, std::optional<PhoneDevice> phone) {
     ctx->current_camera_lens.clear();
     ctx->camera_pro_state = "{}";
     ctx->camera_safety = {};
+    ctx->link_meter = {};
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
     ctx->clock_sync_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -1777,6 +1780,7 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
     ctx->current_camera_lens.clear();
     ctx->camera_pro_state = "{}";
     ctx->camera_safety = {};
+    ctx->link_meter = {};
     ctx->camera_torch_available = false;
     ctx->camera_torch_enabled = false;
     return false;
@@ -1829,6 +1833,7 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
       ctx->camera_pro_state = received && pro.isObject()
           ? QJsonDocument(pro.toObject()).toJson(QJsonDocument::Compact).toStdString() : "{}";
       ctx->camera_safety = received ? parse_camera_safety(response) : CameraSafety{};
+      ctx->link_meter.add(received ? parse_link_sample(response) : std::nullopt);
       if (received && torch_available_value.isBool()) {
         ctx->camera_torch_available = torch_available_value.toBool();
       } else if (!received) {
@@ -1850,6 +1855,11 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
     if (!received) {
       blog(LOG_WARNING, "[OpenStream] Could not fetch camera lens status from active phone");
     }
+    // The phone reports the limit it holds, so a reconnect or a lost request
+    // corrects itself. Older apps do not report one and are left alone.
+    const int limit = ctx->bitrate_limit_kbps.load();
+    if (const auto held = json_int_value(response, "bitrateLimitKbps"); held && *held != limit)
+      send_control_command(host, port, "/bitrate-limit", "{\"limitKbps\":" + std::to_string(limit) + "}");
   });
   if (!queued) {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
@@ -4767,6 +4777,20 @@ CameraSafety openstream_camera_safety(obs_source_t *source) {
     if (!owned) return {};
     std::lock_guard<std::mutex> lock(owned->settings_mutex);
     return owned->camera_safety;
+  });
+}
+
+CameraLink openstream_camera_link(obs_source_t *source) {
+  return forward_to_camera(source, [](const std::shared_ptr<OpenStreamSource> &owned) -> CameraLink {
+    if (!owned) return {};
+    std::lock_guard<std::mutex> lock(owned->settings_mutex);
+    return owned->link_meter.link;
+  });
+}
+
+void openstream_set_bitrate_limit(obs_source_t *source, int kbps) {
+  forward_to_camera(source, [kbps](const std::shared_ptr<OpenStreamSource> &owned) {
+    if (owned) owned->bitrate_limit_kbps = kbps;
   });
 }
 
