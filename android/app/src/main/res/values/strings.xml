@@ -121,4 +121,8 @@
     <string name="mic_only_note">The camera is off. Sound keeps going even with the screen locked.</string>
     <string name="screen_off_idle">Tap to wake.</string>
     <string name="screen_off_hint">Still live. Tap to wake.</string>
+    <string name="camera_live_channel">Camera streaming</string>
+    <string name="camera_live_title">Streaming your camera</string>
+    <string name="camera_live_text">Live to %1$s. Tap to open OpenStream.</string>
+    <string name="camera_live_stop">Stop streaming</string>
 </resources>

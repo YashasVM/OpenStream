@@ -57,6 +57,8 @@ import android.media.MediaCodec
 import dev.openstream.app.audio.MicOnlyService
 import dev.openstream.app.camera.Camera2Controller
 import dev.openstream.app.camera.CameraLens
+import dev.openstream.app.camera.CameraLiveService
+import dev.openstream.app.camera.PreviewSink
 import dev.openstream.app.control.CameraControlServer
 import dev.openstream.app.control.Tally
 import dev.openstream.app.control.MicOnlySwitchResult
@@ -260,6 +262,9 @@ class MainActivity : Activity() {
     @Volatile private var pendingListenerStart = false
     @Volatile private var listenerGeneration = 0L
     @Volatile private var activityStarted = false
+    /** Live while the app is hidden. The camera then draws to [hiddenPreview] instead of the screen. */
+    @Volatile private var hiddenLive = false
+    @Volatile private var hiddenPreview: PreviewSink? = null
     private var showingIrlLive = false
     private val lifecycleStartGate = LifecycleStartGate()
     private var keepScreenOn = false
@@ -423,6 +428,9 @@ class MainActivity : Activity() {
                 }
             }
         }
+        CameraLiveService.onStopRequested = {
+            activeUiInstance?.let { ui -> ui.runOnUiThread { ui.stopFromLiveNotification() } }
+        }
         MicOnlyService.onPromotionFailed = { reason ->
             activeUiInstance?.let { ui ->
                 ui.runOnUiThread {
@@ -435,6 +443,7 @@ class MainActivity : Activity() {
             override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
                 previewTexture = texture
                 previewSurface = Surface(texture)
+                showLivePreviewAgain()
                 initializeLenses()
                 startPreviewIfAllowed()
                 startPhoneServerIfAllowed()
@@ -449,7 +458,7 @@ class MainActivity : Activity() {
             override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
 
             override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                if (!screenCaptureActive && !screenConsentPending && !micOnlyMode) {
+                if (!screenCaptureActive && !screenConsentPending && !micOnlyMode && !hiddenLive) {
                     camera.stop()
                     stopPhoneServer(clearReservation = false, updateStatus = false)
                 }
@@ -634,6 +643,7 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacks(deckTicker)
         mainHandler.post(deckTicker)
         activityStarted = true
+        showLivePreviewAgain()
         if (!lifecycleStartGate.onStart()) return
         startActivityServices()
     }
@@ -801,6 +811,69 @@ class MainActivity : Activity() {
             super.onStop()
             return
         }
+        if (!isFinishing && activeTargetName != null && CameraLiveService.isRunning) {
+            hideLivePreview()
+        } else {
+            stopHiddenServices()
+        }
+        super.onStop()
+    }
+
+    /** Keeps streaming with no screen. A stopped TextureView would stall the camera. */
+    private fun hideLivePreview() {
+        hiddenLive = true
+        if (hiddenPreview == null) hiddenPreview = PreviewSink(Size(1280, 720))
+        refreshPreviewOutput()
+    }
+
+    private fun showLivePreviewAgain() {
+        if (!hiddenLive || !activityStarted || previewSurface?.isValid != true) return
+        hiddenLive = false
+        val sink = hiddenPreview
+        hiddenPreview = null
+        refreshPreviewOutput { sink?.release() }
+    }
+
+    private fun refreshPreviewOutput(after: () -> Unit = {}) {
+        val current = camera
+        Thread({
+            runCatching { current.refreshPreviewOutput() }.onFailure { Log.w("OpenStream", "Could not move the preview", it) }
+            after()
+        }, "OpenStreamPreviewOutput").apply { isDaemon = true; start() }
+    }
+
+    /** The stream ended while the app was hidden, so let go of the camera and network as usual. */
+    private fun endHiddenLive() {
+        if (!hiddenLive) return
+        hiddenLive = false
+        val sink = hiddenPreview
+        mainHandler.post {
+            if (activityStarted) {
+                // Opened again in the meantime. Carry on with the visible preview.
+                if (hiddenPreview === sink) hiddenPreview = null
+                refreshPreviewOutput { sink?.release() }
+            } else {
+                stopHiddenServices {
+                    if (hiddenPreview === sink) hiddenPreview = null
+                    sink?.release()
+                }
+            }
+        }
+    }
+
+    private fun stopFromLiveNotification() {
+        CameraLiveService.stop(this)
+        val visible = activityStarted
+        stopPhoneServer(clearReservation = true)
+        stopStream(updateStatus = false)
+        if (visible) {
+            startPreviewIfAllowed()
+            pendingListenerStart = true
+        }
+    }
+
+    private fun stopHiddenServices(after: () -> Unit = {}) {
+        CameraLiveService.stop(this)
         lifecycleStartGate.onStop()
         cancelLensRestart()
         // Never block the UI thread on network/thread joins (AGENTS.md 6).
@@ -815,18 +888,21 @@ class MainActivity : Activity() {
                 runCatching { controlServer.stop() }
                 runCatching { multiPathMonitor?.stop() }
             } finally {
+                after()
                 if (lifecycleStartGate.finishTeardown()) {
                     mainHandler.post { startActivityServices() }
                 }
             }
         }, "shinActivityStop").apply { isDaemon = true; start() }
-        super.onStop()
     }
 
     override fun onDestroy() {
         if (activeUiInstance === this) activeUiInstance = null
         MicOnlyService.onDisconnectRequested = null
         MicOnlyService.onPromotionFailed = null
+        CameraLiveService.onStopRequested = null
+        CameraLiveService.stop(this)
+        hiddenLive = false
         saturationAnimator?.cancel()
         cameraWorker.shutdownNow()
         screenCapture.stop()
@@ -890,6 +966,7 @@ class MainActivity : Activity() {
         val capturedControl = controlServer
         Thread({
             runCatching { capturedCamera.stop() }
+            hiddenPreview?.release()
             runCatching { capturedEncoder.stop() }
             runCatching { capturedAudio.stop() }
             runCatching { capturedAdvertiser.stop() }
@@ -2082,7 +2159,7 @@ class MainActivity : Activity() {
 
     private fun createCameraController(): Camera2Controller = Camera2Controller(
         context = applicationContext,
-        previewSurfaceProvider = { checkNotNull(previewSurface) },
+        previewSurfaceProvider = { hiddenPreview?.surface ?: checkNotNull(previewSurface) },
         preparePreviewBuffer = { previewTexture?.let(::restorePreviewBuffer) },
         isScreenCaptureActive = { screenCaptureActive },
         lensProvider = { currentLens },
@@ -2568,7 +2645,7 @@ class MainActivity : Activity() {
             cancelLensRestart()
             val restart = Runnable {
                 lensRestartRunnable = null
-                if (!activityStarted || activeTargetName == null) return@Runnable
+                if ((!activityStarted && !hiddenLive) || activeTargetName == null) return@Runnable
                 Thread({
                     val result = runCatching {
                         // Single-flight with caller/listener paths via callerLifecycleLock.
@@ -3122,6 +3199,8 @@ class MainActivity : Activity() {
                     val uiClean = activeUiInstance
                     if (uiClean != null) {
                         uiClean.stopActiveEncoding(updateStatus = false)
+                        // While hidden, stay ready for OBS to reconnect until the reservation ends.
+                        if (uiClean.activityStarted) CameraLiveService.stop(appCtx)
                         uiClean.phoneConnected = false
                         uiClean.firstMediaFrameSent = false
                         uiClean.activeTargetName = null
@@ -3258,6 +3337,7 @@ class MainActivity : Activity() {
             stopActiveEncoding(updateStatus)
         }
         hideLiveState()
+        if (activityStarted) CameraLiveService.stop(this) else endHiddenLive()
     }
 
     private fun stopActiveEncoding(updateStatus: Boolean = true) {
@@ -3279,6 +3359,9 @@ class MainActivity : Activity() {
         else activeStreamBitrate
 
     private fun startCameraAndEncoderLocked(startAudio: Boolean = true) {
+        if (activityStarted && getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(SettingsActivity.KEY_STREAM_WHEN_HIDDEN, true)
+        ) CameraLiveService.start(this, activeTargetName)
         releaseDynamicScalerLocked()
         encoder.pinSessionMime(activeSessionMime)
         encoder.start()
@@ -3474,6 +3557,7 @@ class MainActivity : Activity() {
         reservationState.clear()
         wentLive = false
         controlServer.resetTally()
+        endHiddenLive()
         if (streamConfig.requiresUsb) streamClient.disconnect()
         highRoute = null
         pendingHighRoute = null
@@ -3835,6 +3919,8 @@ class MainActivity : Activity() {
     // ─────────────────────────── Utilities ───────────────────────────
 
     private fun startPreviewIfAllowed() {
+        // Coming back to a live stream. showLivePreviewAgain already moved the preview.
+        if (activeTargetName != null && CameraLiveService.isRunning) return
         if (!micOnlyMode && !screenCaptureActive && !screenConsentPending && activityStarted && lifecycleStartGate.canStart() && !IrlStreamService.isLive &&
             checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
             previewSurface?.isValid == true

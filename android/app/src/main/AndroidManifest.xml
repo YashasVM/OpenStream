@@ -32,6 +32,10 @@
             android:name=".audio.MicOnlyService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+        <service
+            android:name=".camera.CameraLiveService"
+            android:exported="false"
+            android:foregroundServiceType="camera|microphone" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

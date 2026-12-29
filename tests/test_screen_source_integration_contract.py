@@ -12,7 +12,7 @@ def test_background_capture_preserves_pipeline_and_surface_destruction_does_not_
     stopped = body('override fun onStop()', 'override fun onDestroy()')
     assert stopped.index('if (screenCaptureActive || screenConsentPending)') < stopped.index('camera.stop()')
     destroyed = body('override fun onSurfaceTextureDestroyed', 'setupButtons()')
-    assert destroyed.index('if (!screenCaptureActive && !screenConsentPending && !micOnlyMode) {') < destroyed.index('camera.stop()')
+    assert destroyed.index('if (!screenCaptureActive && !screenConsentPending && !micOnlyMode && !hiddenLive) {') < destroyed.index('camera.stop()')
 
 
 def test_projection_releases_before_codec_and_cannot_reconnect_into_hidden_camera():
