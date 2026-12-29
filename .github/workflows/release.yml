@@ -363,7 +363,7 @@ jobs:
               runuser -u nobody -- env HOME="$HOME" \
                 timeout 20s xvfb-run -a obs --verbose > "$smoke_dir/obs.log" 2>&1 || obs_status=$?
               test "$obs_status" -eq 0 || test "$obs_status" -eq 124 || test "$obs_status" -eq 130
-              awk '/Loaded Modules:/{loaded=1} loaded && /openstream-obs[.]so/{found=1} END{exit !found}' "$smoke_dir/obs.log"
+              awk "/Loaded Modules:/{loaded=1} loaded && /openstream-obs[.]so/{found=1} END{exit !found}" "$smoke_dir/obs.log"
               grep -E "libavformat\.so\.62" /tmp/openstream-ldd.txt
             '
           mv artifacts/openstream-obs-linux-x86_64.tar.gz artifacts/openstream-obs-linux-x86_64-ffmpeg8.tar.gz

@@ -346,8 +346,8 @@ def test_openstream_linux_release_includes_native_obs_dock_dependencies() -> Non
     assert "ubuntu:26.04" in workflow
     assert 'if grep -F "not found" /tmp/openstream-ldd.txt; then' in workflow
     assert 'if grep -F "not found" /tmp/openstream-ldd.txt; then' in release_workflow
-    assert "awk '/Loaded Modules:/{loaded=1}" in workflow
-    assert "awk '/Loaded Modules:/{loaded=1}" in release_workflow
+    assert 'awk "/Loaded Modules:/{loaded=1}' in workflow
+    assert 'awk "/Loaded Modules:/{loaded=1}' in release_workflow
     assert "runuser -u nobody" in workflow
     assert "runuser -u nobody" in release_workflow
     assert "openstream-obs-linux-x86_64-ffmpeg8.tar.gz" in read(".github/workflows/release.yml")
