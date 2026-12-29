@@ -74,7 +74,7 @@ Most Android phone-camera tools cap free users at 480p, charge $40/year for manu
 See the [tested devices](docs/devices.md) for phones checked on real hardware.
 
 ### 1. Install
-- **Windows & Android:** Download the signed APK and Windows OBS installer from [GitHub Releases](https://github.com/YashasVM/OpenStream/releases/latest).
+- **Windows & Android:** Download the v1.7.0 signed APK and Windows OBS installer from [GitHub Releases](https://github.com/YashasVM/OpenStream/releases/tag/v1.7.0).
 - **Linux:** Download `openstream-obs-linux-x86_64.tar.gz` for Ubuntu 24.04 or `openstream-obs-linux-x86_64-ffmpeg8.tar.gz` for Ubuntu 26.04 from the same page. Extract the archive you downloaded, then install it for your user:
   ```bash
   # Ubuntu 24.04
