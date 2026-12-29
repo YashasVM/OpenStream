@@ -26,7 +26,7 @@ Most Android phone-camera tools cap free users at 480p, charge $40/year for manu
 
 - **No virtual webcam middleman.** Android encodes hardware H.264/HEVC + AAC into MPEG-TS over SRT 1.5.7, and the native OBS plugin decodes it directly with FFmpeg.
 - **Multi-cam first.** Add multiple OpenStream sources in OBS, bind discovered phones, and control lenses, zoom, torch, ISO, shutter, focus, and white balance from a native Qt6 dock.
-- **Local only.** Runs over your LAN or verified USB tethering. No accounts, no cloud relays, no watermarks.
+- **Local only.** Runs over your LAN, a hotspot, or verified USB tethering. No accounts, no cloud relays, no watermarks.
 
 ---
 
@@ -69,7 +69,7 @@ Most Android phone-camera tools cap free users at 480p, charge $40/year for manu
 ### Requirements
 - **Phone:** Android 10+ with Camera2 and hardware MediaCodec (Android 13 / API 33+, 10-bit Camera2, and hardware HEVC Main10 for HLG10 HDR)
 - **Host:** Windows x64 or Linux with OBS Studio
-- **Network:** Same LAN (5 GHz / Wi-Fi 6 recommended) or USB tethering
+- **Network:** Same LAN (5 GHz / Wi-Fi 6 recommended), a [phone or computer hotspot](docs/hotspot.md), or USB tethering
 
 ### 1. Install
 - **Windows & Android:** Download the signed APK and Windows OBS installer from [GitHub Releases](https://github.com/YashasVM/OpenStream/releases/latest).

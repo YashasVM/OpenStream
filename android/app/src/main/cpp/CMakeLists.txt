@@ -14,7 +14,7 @@ target_link_options(openstream_srt PRIVATE
 option(OPENSTREAM_ENABLE_LIBSRT "Link the Android native sender against Android ABI-compatible libsrt" ON)
 
 find_library(log-lib log)
-target_link_libraries(openstream_srt ${log-lib})
+target_link_libraries(openstream_srt ${log-lib} android)
 
 if (OPENSTREAM_ENABLE_LIBSRT)
     set(OPENSTREAM_BUNDLED_LIBSRT_ROOT "${CMAKE_CURRENT_LIST_DIR}/third_party/srt")

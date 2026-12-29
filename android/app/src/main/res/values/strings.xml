@@ -28,7 +28,7 @@
     <!-- OBS Dock Guide Note -->
     <string name="obs_guide_eyebrow">OBS STUDIO</string>
     <string name="obs_guide_step_1">In OBS: Docks → OpenStream Camera Control → select this phone</string>
-    <string name="obs_guide_step_2">Add an OpenStream source on the same Wi-Fi or USB.</string>
+    <string name="obs_guide_step_2">Add an OpenStream source on the same Wi-Fi, hotspot or USB.</string>
     <string name="obs_guide_footer">No setup needed on this phone.</string>
 
     <!-- Main Screen Controls -->

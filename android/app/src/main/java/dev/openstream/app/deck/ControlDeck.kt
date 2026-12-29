@@ -55,7 +55,7 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
     private val note = text(14f, 500, R.color.deck_ink_soft).apply { gravity = Gravity.CENTER }
     private val emptyNote = text(14f, 500, R.color.deck_ink_soft).apply {
         gravity = Gravity.CENTER
-        text = "Open it on the same Wi-Fi or a USB cable"
+        text = "Open it on the same Wi-Fi, hotspot or USB cable"
     }
     private val paramRow = LinearLayout(context)
     private val waves = mutableListOf<WaveView>()

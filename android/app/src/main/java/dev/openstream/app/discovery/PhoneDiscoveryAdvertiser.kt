@@ -7,6 +7,7 @@ import android.text.format.Formatter
 import android.util.Log
 import dev.openstream.app.control.CameraControlServer
 import dev.openstream.app.encoder.advertisedMimeType
+import dev.openstream.app.network.LocalNetworks
 import dev.openstream.app.stream.StreamConfig
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -25,8 +26,10 @@ class PhoneDiscoveryAdvertiser(
     private val busyProvider: () -> Boolean,
     private val reservedByProvider: () -> String? = { null },
     private val selectedObsHostProvider: () -> String? = { null },
+    private val knownObsHostsProvider: () -> List<String> = { emptyList() },
     private val controlReadyProvider: () -> Boolean,
 ) {
+    private val networks = LocalNetworks(context)
     private val running = AtomicBoolean(false)
     @Volatile private var pendingRestart = false
     @Volatile private var worker: Thread? = null
@@ -86,66 +89,45 @@ class PhoneDiscoveryAdvertiser(
                     Thread.sleep(CONTROL_READY_POLL_MS)
                     continue
                 }
-                val endpoints = UsbNetworkSupport.collectIpv4Endpoints()
+                val links = networks.links()
+                val endpoints = UsbNetworkSupport.collectIpv4Endpoints().filterNot {
+                    LocalNetworks.linkFor(it.hostAddress, links)?.cellular == true
+                }
                 val selectedHost = selectedObsHostProvider()?.trim()?.takeIf { it.isNotEmpty() }
+                val knownHosts = listOfNotNull(selectedHost) + knownObsHostsProvider()
                 var sentSelectedHost = false
                 if (endpoints.isNotEmpty()) {
                     endpoints.forEach { endpoint ->
-                        val transport = if (endpoint.isUsb) {
-                            UsbNetworkSupport.TRANSPORT_USB
-                        } else {
-                            UsbNetworkSupport.TRANSPORT_WIFI
-                        }
+                        val link = LocalNetworks.linkFor(endpoint.hostAddress, links)
                         val bytes = beaconPayload(
                             instanceId = instanceId,
                             hostAddress = endpoint.hostAddress,
-                            transport = transport,
+                            transport = if (endpoint.isUsb) {
+                                UsbNetworkSupport.TRANSPORT_USB
+                            } else {
+                                UsbNetworkSupport.TRANSPORT_WIFI
+                            },
+                            hotspot = LocalNetworks.isHotspot(endpoint, links),
                         ).toByteArray(StandardCharsets.UTF_8)
                         runCatching {
                             MulticastSocket(InetSocketAddress(endpoint.hostAddress, 0)).use { ifaceSocket ->
                                 ifaceSocket.broadcast = true
-                                endpoint.broadcastAddress?.let { broadcast ->
-                                    runCatching {
-                                        ifaceSocket.send(
-                                            DatagramPacket(
-                                                bytes,
-                                                bytes.size,
-                                                InetAddress.getByName(broadcast),
-                                                DISCOVERY_PORT,
-                                            ),
-                                        )
-                                    }
+                                if (link != null && LocalNetworks.needsBinding(link)) {
+                                    runCatching { link.network?.bindSocket(ifaceSocket) }
                                 }
-                                endpoint.networkInterface?.let { iface ->
-                                    runCatching {
-                                        ifaceSocket.networkInterface = iface
-                                        ifaceSocket.send(
-                                            DatagramPacket(
-                                                bytes,
-                                                bytes.size,
-                                                InetAddress.getByName(DISCOVERY_MULTICAST_ADDRESS),
-                                                DISCOVERY_PORT,
-                                            ),
-                                        )
-                                    }
-                                }
-                                if (selectedHost != null && UsbNetworkSupport.isOnSameIpv4Subnet(
-                                        selectedHost,
-                                        endpoint.hostAddress,
-                                        endpoint.prefixLength,
+                                fun send(host: String): Boolean = runCatching {
+                                    ifaceSocket.send(
+                                        DatagramPacket(bytes, bytes.size, InetAddress.getByName(host), DISCOVERY_PORT),
                                     )
-                                ) {
-                                    runCatching {
-                                        ifaceSocket.send(
-                                            DatagramPacket(
-                                                bytes,
-                                                bytes.size,
-                                                InetAddress.getByName(selectedHost),
-                                                DISCOVERY_PORT,
-                                            ),
-                                        )
-                                        sentSelectedHost = true
-                                    }
+                                }.isSuccess
+                                endpoint.broadcastAddress?.let(::send)
+                                endpoint.networkInterface?.let { iface ->
+                                    runCatching { ifaceSocket.networkInterface = iface }
+                                        .onSuccess { send(DISCOVERY_MULTICAST_ADDRESS) }
+                                }
+                                // Some hotspots drop broadcasts, so also contact computers directly.
+                                LocalNetworks.directHosts(endpoint, link, knownHosts).forEach { host ->
+                                    if (send(host) && host == selectedHost) sentSelectedHost = true
                                 }
                             }
                         }
@@ -211,6 +193,7 @@ class PhoneDiscoveryAdvertiser(
         instanceId: String,
         hostAddress: String = localWifiAddress().orEmpty(),
         transport: String? = null,
+        hotspot: Boolean = false,
     ): String {
         val json = JSONObject()
             .put("type", TYPE)
@@ -233,6 +216,8 @@ class PhoneDiscoveryAdvertiser(
         if (transport != null) {
             json.put("transport", transport)
         }
+        // Extra detail for labels. Older OBS plugins ignore it and see Wi-Fi.
+        if (hotspot) json.put("link", UsbNetworkSupport.LINK_HOTSPOT)
         return "$PREFIX $json"
     }
 

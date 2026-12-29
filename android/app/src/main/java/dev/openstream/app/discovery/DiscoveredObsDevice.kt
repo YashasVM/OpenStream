@@ -14,6 +14,7 @@ data class DiscoveredObsDevice(
     val lastSeenMs: Long,
     val busy: Boolean,
     val isUsb: Boolean = false,
+    val isHotspot: Boolean = false,
 ) {
     /**
      * Solo-camera display label: prefer the OBS computer name. Legacy

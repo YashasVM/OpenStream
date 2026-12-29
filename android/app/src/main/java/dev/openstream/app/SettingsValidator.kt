@@ -13,6 +13,10 @@ object SettingsValidator {
         return hostname.matches(host) || (bracketedIpv6.matches(host) && ':' in host)
     }
 
+    /** An IPv4 address one computer can have. Not loopback, multicast or broadcast. */
+    fun isComputerAddress(host: String): Boolean =
+        ipv4.matches(host) && host.substringBefore('.').toInt().let { it in 1..223 && it != 127 }
+
     private fun isBareIpv6Literal(host: String): Boolean {
         if (':' !in host) return false
         // A single colon denotes host:port, never a bare IPv6 literal.

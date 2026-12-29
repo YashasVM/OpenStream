@@ -31,6 +31,7 @@ import dev.openstream.app.deck.SwitchRow
 import dev.openstream.app.deck.dp
 import dev.openstream.app.deck.springPress
 import dev.openstream.app.discovery.UsbNetworkSupport
+import dev.openstream.app.network.LocalNetworks
 import dev.openstream.app.network.HighQualityCapabilities
 import dev.openstream.app.stream.ConnectionTarget
 import dev.openstream.app.stream.StreamConfig
@@ -65,6 +66,7 @@ class SettingsActivity : Activity() {
     private lateinit var safetySwitch: SwitchRow
     private lateinit var delayValue: TextView
     private lateinit var portValue: TextView
+    private lateinit var computerValue: TextView
     private lateinit var phoneValue: TextView
     private val prefs: SharedPreferences by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
     private var usbReady = false
@@ -103,6 +105,7 @@ class SettingsActivity : Activity() {
         card {
             delayValue = row("Delay") { editDelay() }
             portValue = row("Port") { editPort() }
+            computerValue = row("Computer address") { editComputer() }
             phoneValue = row("Phone check") { showPhoneCheck() }
             row("Walkthrough") {
                 prefs.edit().putBoolean(KEY_REPLAY_TOUR_PENDING, true).apply()
@@ -294,6 +297,7 @@ class SettingsActivity : Activity() {
         val custom = prefs.getBoolean(KEY_LATENCY_CUSTOM, delay() != ConnectionTarget.DEFAULT_LATENCY_MS)
         delayValue.text = if (custom) "${delay()} ms" else "${StreamConfig.forQuality(current()).latencyMs} ms"
         portValue.text = port().toString()
+        computerValue.text = prefs.getString(KEY_COMPUTER_ADDRESS, null) ?: "Automatic"
         phoneValue.text = phoneSummary()
     }
 
@@ -316,10 +320,28 @@ class SettingsActivity : Activity() {
 
     private fun editNumber(
         title: String, help: String, now: String, default: Int, range: IntRange, hint: Int = default, save: (Int, Boolean) -> Unit,
+    ) = editField(title, help, now, hint.toString(), InputType.TYPE_CLASS_NUMBER, "Choose a number from ${range.first} to ${range.last}") { raw ->
+        SettingsValidator.parseNumber(raw, default, range)?.also { save(it, raw.isNotEmpty()) } != null
+    }
+
+    private fun editComputer() = editField(
+        "Computer address",
+        "OpenStream finds OBS by itself. If a hotspot blocks that, type the computer’s IPv4 address here. Leave empty for automatic.",
+        prefs.getString(KEY_COMPUTER_ADDRESS, null).orEmpty(), "192.168.137.1", InputType.TYPE_CLASS_PHONE,
+        "Type an address like 192.168.137.1",
+    ) { raw ->
+        val valid = raw.isEmpty() || SettingsValidator.isComputerAddress(raw)
+        if (valid) prefs.edit().putString(KEY_COMPUTER_ADDRESS, raw.ifEmpty { null }).apply()
+        valid
+    }
+
+    /** [save] returns false for a value it cannot use, which keeps the dialog open. */
+    private fun editField(
+        title: String, help: String, now: String, hint: String, type: Int, problem: String, save: (String) -> Boolean,
     ) {
         val input = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            this.hint = hint.toString()
+            inputType = type
+            this.hint = hint
             setText(now)
             setSelection(text.length)
             contentDescription = title
@@ -337,16 +359,14 @@ class SettingsActivity : Activity() {
             .setPositiveButton("Save", null)
             .create()
         dialog.setOnShowListener {
-            // Replaced after showing, so a wrong number keeps the dialog open.
+            // Replaced after showing, so a wrong value keeps the dialog open.
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val raw = input.text.toString().trim()
-                val value = SettingsValidator.parseNumber(raw, default, range)
-                if (value == null) {
+                if (!save(raw)) {
                     haptics.play(Haptics.Effect.Edge)
-                    input.error = "Choose a number from ${range.first} to ${range.last}"
+                    input.error = problem
                 } else {
                     haptics.play(Haptics.Effect.On)
-                    save(value, raw.isNotEmpty())
                     renderValues()
                     dialog.dismiss()
                 }
@@ -383,7 +403,7 @@ class SettingsActivity : Activity() {
         dialog("Phone check", listOfNotNull(
             "Temperature: ${heat()}" + temperature?.let { ", battery at ${it / 10}°C" }.orEmpty(),
             battery?.percent()?.let { "Battery: $it%" + if (battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0) ", plugged in" else "" },
-            endpoint?.let { "Address: ${it.hostAddress}:${port()}, ${if (it.isUsb) "USB" else "Wi-Fi"}" } ?: "Address: not on a network",
+            endpoint?.let { "Address: ${it.hostAddress}:${port()}, ${if (it.isUsb) "USB" else if (LocalNetworks.isHotspot(it, LocalNetworks(this).links())) "hotspot" else "Wi-Fi"}" } ?: "Address: not on a network",
             version?.let { "OpenStream $it" },
         ).joinToString("\n\n"))
     }
@@ -431,6 +451,7 @@ class SettingsActivity : Activity() {
     companion object {
         const val PREFS_NAME = "shin_settings"
         const val KEY_LATENCY = "latency_ms"
+        const val KEY_COMPUTER_ADDRESS = "computer_address"
         const val KEY_LISTENING_PORT = "listening_port"
         const val KEY_VIDEO_QUALITY = "video_quality"
         const val KEY_ADAPTIVE_BITRATE = "adaptive_bitrate"
