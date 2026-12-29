@@ -39,14 +39,15 @@ import java.util.concurrent.atomic.AtomicInteger
 class DynamicScaleSurface(
     private val captureWidth: Int,
     private val captureHeight: Int,
+    private val captureFps: Int = 0,
     private val sensorUsesRealtimeClock: Boolean = true,
     private val frameTransform: () -> FrameTransform = { FrameTransform() },
 ) {
     private val released = AtomicBoolean(false)
     private val outputPaused = AtomicBoolean(false)
     private val flashFramesRemaining = AtomicInteger(0)
+    private val frameRateLimiter = FrameRateLimiter(captureFps)
     private var consecutiveSwapErrors = 0
-    private var lastOutputPtsNs = 0L
     @Volatile var maxOutputFps = 0
     @Volatile var onFatalOutputError: ((String) -> Unit)? = null
     private var glThread: HandlerThread? = null
@@ -298,12 +299,7 @@ class DynamicScaleSurface(
             } else {
                 SystemClock.elapsedRealtimeNanos()
             }
-            // Camera2 may only offer a range whose upper bound exceeds the target.
-            // Tolerate capture jitter so frames at the requested cadence still pass.
-            val fpsLimit = maxOutputFps
-            if (fpsLimit > 0 && ptsNs > lastOutputPtsNs &&
-                ptsNs - lastOutputPtsNs < 900_000_000L / fpsLimit
-            ) return
+            if (!frameRateLimiter.shouldRender(ptsNs, maxOutputFps)) return
             st.getTransformMatrix(texMatrix)
             // Preserve the producer crop and remove any HAL rotation, reflection and GL Y flip.
             // The quad already samples in raw top-left sensor coordinates.
@@ -346,7 +342,6 @@ class DynamicScaleSurface(
                 }
             } else {
                 consecutiveSwapErrors = 0
-                lastOutputPtsNs = ptsNs
             }
         } catch (t: Throwable) {
             Log.w(TAG, "GL scaler frame blit skipped: ${t.message}")
