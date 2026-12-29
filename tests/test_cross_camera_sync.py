@@ -1,9 +1,11 @@
 """Cross-camera integration contracts. Timing behavior runs in test_contracts.cpp."""
 from pathlib import Path
 
+from _helpers import obs_source
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "obs-plugin" / "src"
-SOURCE = (SRC / "openstream-source.cpp").read_text(encoding="utf-8")
+SOURCE = obs_source()
 DOCK = (SRC / "openstream-dock.cpp").read_text(encoding="utf-8")
 
 

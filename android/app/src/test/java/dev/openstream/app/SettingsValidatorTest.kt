@@ -71,4 +71,12 @@ class SettingsValidatorTest {
         assertNull(SettingsValidator.parseNumber("79", 120, 80..200))
         assertNull(SettingsValidator.parseNumber("invalid", 120, 80..200))
     }
+
+    @Test
+    fun computerAddressIsOneIpv4Device() {
+        for (good in listOf("192.168.137.1", "10.42.0.1", "172.20.10.2"))
+            assertTrue(good, SettingsValidator.isComputerAddress(good))
+        for (bad in listOf("", "laptop", "192.168.1", "127.0.0.1", "0.0.0.0", "239.255.43.99", "255.255.255.255", "192.168.1.2:9100"))
+            assertFalse(bad, SettingsValidator.isComputerAddress(bad))
+    }
 }

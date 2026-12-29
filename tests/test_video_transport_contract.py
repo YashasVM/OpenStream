@@ -65,8 +65,8 @@ def test_video_encoder_callback_thread_is_reaped_on_stop_and_failed_start():
     ]
 
     assert "private var callbackThread: HandlerThread? = null" in source
-    thread_setup = start[start.index('val thread = HandlerThread("shinEncoder")') :]
-    assert 'HandlerThread("shinEncoder").apply { start() }' in thread_setup
+    thread_setup = start[start.index('val thread = HandlerThread("OpenStreamEncoder")') :]
+    assert 'HandlerThread("OpenStreamEncoder").apply { start() }' in thread_setup
     assert "callbackThread = thread" in thread_setup
     assert "val handler = Handler(thread.looper)" in thread_setup
 
@@ -217,8 +217,7 @@ def test_video_encoder_selection_requires_hardware_surface_and_explicit_main10()
     # Never enable a software codec silently: failure throws, it does not fall back.
     assert "throw IllegalStateException" in choose
     # Log tag is unified so hardware-skip diagnostics are greppable in one place.
-    assert '"shinEncoder"' in choose
-    assert '"OpenStreamEncoder"' not in choose
+    assert '"OpenStreamEncoder"' in choose
 
 
 def test_main_activity_drops_stale_failure_before_destructive_recovery():

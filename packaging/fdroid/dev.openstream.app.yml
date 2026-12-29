@@ -1,0 +1,42 @@
+Categories:
+  - Multimedia
+License: MIT
+AuthorName: YashasVM
+WebSite: https://os.yash0.in/
+SourceCode: https://github.com/YashasVM/OpenStream
+IssueTracker: https://github.com/YashasVM/OpenStream/issues
+
+AutoName: OpenStream
+Summary: Use your phone as a camera in OBS Studio
+Description: |-
+    Sends your phone's camera and microphone to OBS Studio over Wi-Fi, a
+    hotspot or USB. Everything stays on your local network, with no account
+    and no watermark.
+
+    Needs the free OpenStream plugin for OBS on Windows or Linux.
+
+RepoType: git
+Repo: https://github.com/YashasVM/OpenStream.git
+
+Builds:
+  - versionName: 1.7.0
+    versionCode: 1798484653
+    commit: v1.7.0
+    subdir: android/app
+    sudo:
+      - apt-get update
+      - apt-get install -y cmake ninja-build
+    gradle:
+      - yes
+    gradleprops:
+      - openstream.unsignedRelease=true
+    rm:
+      - android/app/src/main/cpp/third_party/srt/lib
+    build: ANDROID_NDK_HOME=$$NDK$$ ../../tools/build_android_srt.sh
+    ndk: 27.1.12297006
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
+UpdateCheckData: android/gradle.properties|openstream\.versionCode=(\d+)|.|openstream\.versionName=([\d.]+)
+CurrentVersion: 1.7.0
+CurrentVersionCode: 1798484653

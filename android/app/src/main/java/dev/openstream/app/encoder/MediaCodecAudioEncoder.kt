@@ -180,7 +180,7 @@ class MediaCodecAudioEncoder(
                         )
                     }
                 }
-            }, "shinAudioCapture").apply {
+            }, "OpenStreamAudioCapture").apply {
                 isDaemon = true
                 start()
             }
@@ -408,7 +408,7 @@ class MediaCodecAudioEncoder(
     private fun maxInputSizeBytes(): Int = max(bytesForDurationMs(40), 16_384)
 
     companion object {
-        private const val TAG = "shinAudioEncoder"
+        private const val TAG = "OpenStreamAudioEncoder"
         private const val BYTES_PER_PCM16_SAMPLE = 2
         private const val AAC_LC_FRAME_SAMPLES = 1024
         private const val MAX_CAPTURE_BUFFER_MS = 80

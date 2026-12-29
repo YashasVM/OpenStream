@@ -1,12 +1,14 @@
 <div align="center">
 
+<img src="brand/social/readme-header.svg" alt="OpenStream. Android cameras, live in OBS Studio." width="100%">
+
 # OpenStream
 
 Multi-cam Android streaming for OBS Studio on Windows and Linux.
 Native OBS plugin, Qt6 control dock, SRT 1.5.7, and up to 4K30 camera streaming over USB tethering only. MIT licensed.
 
-[![Website](https://img.shields.io/badge/Website-os.yash0.in-0A66C2)](https://os.yash0.in)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license)
+[![Website](https://img.shields.io/badge/Website-os.yash0.in-EF5A00)](https://os.yash0.in)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0B0B0C.svg)](#license)
 [![Android 10+](https://img.shields.io/badge/Android-10%2B-3DDC84?logo=android&logoColor=white)](#requirements)
 [![OBS: Windows & Linux](https://img.shields.io/badge/OBS-Windows%20%26%20Linux-302E31?logo=obsstudio&logoColor=white)](#building-from-source)
 [![SRT 1.5.7](https://img.shields.io/badge/Transport-SRT%201.5.7-444444)](#architecture)
@@ -24,7 +26,7 @@ Most Android phone-camera tools cap free users at 480p, charge $40/year for manu
 
 - **No virtual webcam middleman.** Android encodes hardware H.264/HEVC + AAC into MPEG-TS over SRT 1.5.7, and the native OBS plugin decodes it directly with FFmpeg.
 - **Multi-cam first.** Add multiple OpenStream sources in OBS, bind discovered phones, and control lenses, zoom, torch, ISO, shutter, focus, and white balance from a native Qt6 dock.
-- **Local only.** Runs over your LAN or verified USB tethering. No accounts, no cloud relays, no watermarks.
+- **Local only.** Runs over your LAN, a hotspot, or verified USB tethering. No accounts, no cloud relays, no watermarks.
 
 ---
 
@@ -67,14 +69,18 @@ Most Android phone-camera tools cap free users at 480p, charge $40/year for manu
 ### Requirements
 - **Phone:** Android 10+ with Camera2 and hardware MediaCodec (Android 13 / API 33+, 10-bit Camera2, and hardware HEVC Main10 for HLG10 HDR)
 - **Host:** Windows x64 or Linux with OBS Studio
-- **Network:** Same LAN (5 GHz / Wi-Fi 6 recommended) or USB tethering
+- **Network:** Same LAN (5 GHz / Wi-Fi 6 recommended), a [phone or computer hotspot](docs/hotspot.md), or USB tethering
+
+See the [tested devices](docs/devices.md) for phones checked on real hardware.
 
 ### 1. Install
 - **Windows & Android:** Download the signed APK and Windows OBS installer from [GitHub Releases](https://github.com/YashasVM/OpenStream/releases/latest).
-- **Linux:** Build and install the plugin for your user:
+- **Linux:** Download `openstream-obs-linux-x86_64.tar.gz` from the same page, then install it for your user:
   ```bash
-  ./build_plugin_linux.sh --install-user
+  tar -xzf openstream-obs-linux-x86_64.tar.gz
+  ./openstream-obs-linux-x86_64/install-openstream-plugin-linux.sh
   ```
+  It is built on Ubuntu 24.04. If OBS does not load it on your system, [build it yourself](#building-from-source).
 
 ### 2. Connect
 1. Open **OpenStream** on each Android phone and grant camera access. Grant microphone access if you want audio.
@@ -105,6 +111,9 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 - [x] Continuous live zoom slider in OBS without queued stale commands
 - [x] Remote lens switching (ultrawide, wide, telephoto, front), torch toggle, and phone identify
 - [x] Live battery temperature and connection status in the OBS dock
+- [x] **All cameras** tab: state, connection, bitrate, round trip, loss, battery, and temperature for every phone, with Connect all and Disconnect all
+- [x] Shared Wi-Fi limit split between wireless phones. USB phones are exempt
+- [x] Update notice in the dock and the app. It asks GitHub once a day, sends nothing about you or your devices, and can be turned off
 - [x] Native FFmpeg decode directly in OBS (no virtual webcam)
 - [x] Live OBS timestamp re-anchoring (`MediaClock::reanchor`) to avoid stale-frame freezes after reconnects
 
@@ -114,6 +123,8 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 - [x] Preview tap-to-focus with orientation, mirror, and crop coordinate mapping
 - [x] **Orientation and mirror** in phone and OBS Pro controls. Auto follows the phone. Lock at 0°, 90°, 180° or 270° clockwise from the sensor, then optionally mirror horizontally. Portrait frames fit inside the negotiated video size with black side bars. Crop those bars in OBS for a vertical canvas. HLG10 and direct encoder fallback disable these controls.
 - [x] Synced capability and state reporting between the phone UI and the authenticated OBS HTTP control API
+- [x] Keeps streaming to OBS while the app is hidden or the phone is locked, with a Stop button in the notification
+- [x] Tally lights on the phone for program and preview
 - [x] Screen dim mode to cut battery drain and heat on long shoots
 - [x] Dedicated AAC audio stream arriving in its own OBS Audio Mixer channel
 - [x] 16 KB ELF / ZIP page-aligned builds across all four ABIs (`arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`)
@@ -145,14 +156,12 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 - [x] Automated test suite: OBS CTest, Android JVM unit tests, and 120+ Python native/pipeline contract tests
 
 ### In Progress
-- [ ] **Multi-cam dock overview & batch controls:** All-camera telemetry view (state, transport, bitrate, RTT/loss, battery %, temp), Connect/Disconnect All, and batch WB/exposure matching
-- [ ] **Multi-cam Wi-Fi bandwidth budget:** Coordinated per-camera bitrate caps on shared Wi-Fi APs while keeping verified USB cameras exempt
+- [ ] **Batch controls:** White balance and exposure matching across all cameras at once
 - [ ] **SRT encryption & multi-USB hardening:** End-to-end AES passphrase support (`SRTO_PASSPHRASE`) across OBS, Android, and IRL SRT, plus multi-USB tethering isolation
 
 ### Planned
 - [ ] **Physical hardware validation:** Long-session thermal, battery, and sensor verification for multi-USB 4K SDR and 10-bit HLG10 HDR
-- [ ] **Linux & Android packaging:** Prebuilt `.deb`, `.rpm`, and OBS Flatpak packages plus Play Store / F-Droid releases
-- [ ] **Website update:** Bring [os.yash0.in](https://os.yash0.in) up to date with multi-cam, Linux, USB 4K/HDR, ABR, screen dim, and screen share
+- [ ] **Linux & Android packaging:** `.deb` and `.rpm` packages plus Flathub, F-Droid, and Play Store listings. Draft Flathub and F-Droid files are in [`packaging/`](packaging/README.md)
 
 ---
 
@@ -203,6 +212,7 @@ OpenStream/
 ├── openstream-irl/   # Self-hosted Tailscale HLS relay & companion IRL app
 ├── screen-share/     # Standalone scrcpy screen-share helper
 ├── website/          # Landing page (os.yash0.in)
+├── packaging/        # Draft Flathub and F-Droid files
 ├── docs/             # Architecture & release status notes
 ├── tests/            # Python contract & native pipeline tests
 └── tools/            # Build, verification, and alignment scripts

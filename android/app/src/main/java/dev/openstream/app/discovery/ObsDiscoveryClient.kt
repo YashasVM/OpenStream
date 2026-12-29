@@ -5,6 +5,7 @@ import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import dev.openstream.app.network.LocalNetworks
 import dev.openstream.app.stream.StreamConfig
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -36,6 +37,7 @@ class ObsDiscoveryClient(
             return false
         }
     }
+    private val networks = LocalNetworks(context)
     private val socketLock = Any()
     @Volatile private var socket: MulticastSocket? = null
     @Volatile private var worker: Thread? = null
@@ -52,7 +54,7 @@ class ObsDiscoveryClient(
         }
         if (!running.compareAndSet(false, true)) return
         pendingRestart = false
-        worker = Thread(::receiveLoop, "shinDiscovery").apply {
+        worker = Thread(::receiveLoop, "OpenStreamDiscovery").apply {
             isDaemon = true
             start()
         }
@@ -81,9 +83,17 @@ class ObsDiscoveryClient(
         publishDevices()
     }
 
+    /** Addresses of computers heard recently, for replying to them directly. */
+    fun knownHosts(): List<String> = synchronized(devices) { devices.values.map { it.host }.distinct() }
+
+    private fun hotspotEndpoints(endpoints: List<NetworkEndpoint>): List<NetworkEndpoint> {
+        val links = networks.links()
+        return endpoints.filter { LocalNetworks.isHotspot(it, links) }
+    }
+
     private fun acquireMulticastLock() {
         val wifiManager = context.applicationContext.getSystemService(WifiManager::class.java) ?: return
-        multicastLock = wifiManager.createMulticastLock("shinDiscovery").apply {
+        multicastLock = wifiManager.createMulticastLock("OpenStreamDiscovery").apply {
             setReferenceCounted(false)
             acquire()
         }
@@ -112,12 +122,14 @@ class ObsDiscoveryClient(
             udp = multicast
             val buffer = ByteArray(4096)
             var cachedEndpoints = UsbNetworkSupport.collectIpv4Endpoints()
+            var hotspots = hotspotEndpoints(cachedEndpoints)
             var lastInterfaceRefreshNs = System.nanoTime()
 
             while (running.get()) {
                 val refreshNowNs = System.nanoTime()
                 if (refreshNowNs - lastInterfaceRefreshNs >= INTERFACE_REFRESH_NS) {
                     cachedEndpoints = UsbNetworkSupport.collectIpv4Endpoints()
+                    hotspots = hotspotEndpoints(cachedEndpoints)
                     val currentInterfaces = activeMulticastInterfaces()
                     val currentSignature = multicastInterfaceSignature(currentInterfaces)
                     if (currentSignature != joinedSignature) {
@@ -141,7 +153,12 @@ class ObsDiscoveryClient(
                     val host = packet.address.hostAddress ?: continue
                     val parsed = ObsDiscoveryProtocol.parseBeacon(payload, host, nowMs()) ?: continue
                     val isUsb = UsbNetworkSupport.isHostOnUsbSubnet(parsed.host, cachedEndpoints)
-                    val device = if (isUsb) parsed.copy(isUsb = true) else parsed
+                    val device = parsed.copy(
+                        isUsb = isUsb,
+                        isHotspot = !isUsb && hotspots.any {
+                            UsbNetworkSupport.isOnSameIpv4Subnet(parsed.host, it.hostAddress, it.prefixLength)
+                        },
+                    )
                     val updated = synchronized(devices) {
                         val key = device.instanceId.ifBlank { "${device.host}:${device.port}" }
                         val existing = devices[key]
@@ -299,7 +316,7 @@ class ObsDiscoveryClient(
     }
 
     companion object {
-        private const val TAG = "shinDiscovery"
+        private const val TAG = "OpenStreamDiscovery"
         const val DISCOVERY_PORT = 51615
         const val DISCOVERY_MULTICAST_ADDRESS = "239.255.43.99"
         const val DEVICE_TTL_MS = 5_000L

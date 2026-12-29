@@ -32,7 +32,7 @@
             android:textColor="@color/os_text_tertiary"
             android:textSize="11.5sp"
             android:letterSpacing="0.08"
-            android:fontFamily="@font/geist_mono" />
+            android:fontFamily="@font/instrument_sans" />
 
         <TextView
             android:id="@+id/btnSkipOnboarding"
@@ -48,7 +48,7 @@
             android:textColor="@color/os_text_secondary"
             android:textSize="10.5sp"
             android:letterSpacing="0.08"
-            android:fontFamily="@font/geist_mono" />
+            android:fontFamily="@font/instrument_sans" />
     </LinearLayout>
 
     <!-- Slide Content Container -->
@@ -115,7 +115,7 @@
                 android:textColor="@color/os_accent_on"
                 android:textSize="15sp"
                 android:letterSpacing="-0.01"
-                android:fontFamily="@font/geist_sans" />
+                android:fontFamily="@font/instrument_sans" />
         </LinearLayout>
     </LinearLayout>
 </LinearLayout>

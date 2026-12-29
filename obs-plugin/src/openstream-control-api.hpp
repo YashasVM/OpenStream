@@ -3,6 +3,7 @@
 #include "tally.hpp"
 #include "camera-presets.hpp"
 #include "camera-safety.hpp"
+#include "camera-link.hpp"
 #include <QFuture>
 #include <obs.h>
 #include <stddef.h>
@@ -37,7 +38,7 @@ bool openstream_select_camera_phone(obs_source_t *source, const char *phone_id);
 bool openstream_set_camera_label(obs_source_t *source, const char *label);
 
 // One consistent snapshot of discovered phones as a JSON array of
-// {"id","name","usb","wifi","busy","match"} objects, where
+// {"id","name","usb","wifi","hotspot","busy","match"} objects, where
 // "match" means the phone is reachable over the source's chosen transport.
 const char *openstream_camera_phones_json(obs_source_t *source);
 // Connection transport: "auto" (USB first, Wi-Fi backup), "usb" or "wifi".
@@ -70,6 +71,9 @@ void openstream_unregister_dock();
 const char *openstream_camera_pro_state(obs_source_t *source);
 
 CameraSafety openstream_camera_safety(obs_source_t *source);
+CameraLink openstream_camera_link(obs_source_t *source);
+// The most video this phone may send, or 0 for no limit. Sent with the next status request.
+void openstream_set_bitrate_limit(obs_source_t *source, int kbps);
 
 // 1-Click Optical-Acoustic External Mic Auto-Sync + NTP/SEI latency status.
 // Measures exact video-vs-external-mic offset and applies obs_source_set_sync_offset().

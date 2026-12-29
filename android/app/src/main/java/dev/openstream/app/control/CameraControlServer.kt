@@ -66,6 +66,7 @@ data class MicOnlySwitchResult(
  * - POST /lens       {"lens": "Back"}
  * - POST /camera     {"command":"exposure","value":2} (supported controls in /status)
  * - POST /mic-only   {"enabled": true}
+ * - POST /bitrate-limit {"limitKbps": 6000} (this phone's share of the Wi-Fi budget, 0 for none)
  * - POST /reserve    {"sourceInstanceId": "...", "bitrateMbps": 12}
  * - POST /release    {"sourceInstanceId": "..."}
  * - POST /identify   {"label": "CAM B", "subtitle": "Close-up"}
@@ -86,6 +87,7 @@ class CameraControlServer(
     private val onReservationCommitted: () -> Unit = {},
     private val sessionProvider: () -> JSONObject = { JSONObject() },
     private val safetyProvider: () -> SafetyStatus? = { null },
+    private val linkProvider: () -> JSONObject? = { null },
     private val onRelease: (String) -> Boolean,
     private val onTallyChanged: () -> Unit = {},
     private val onIdentify: (String, String) -> Unit,
@@ -98,6 +100,14 @@ class CameraControlServer(
 ) {
     @Volatile var tally = Tally.OFF
         private set
+
+    /** Set by OBS so several phones can share one Wi-Fi network. */
+    @Volatile var bitrateLimitBps: Int? = null
+        private set
+
+    internal fun clearBitrateLimit() {
+        bitrateLimitBps = null
+    }
 
     internal fun resetTally() {
         if (tally == Tally.OFF) return
@@ -157,7 +167,7 @@ class CameraControlServer(
         }
         if (!running.compareAndSet(false, true)) return
         pendingRestart.set(false)
-        worker = Thread(::run, "shinControlServer").apply {
+        worker = Thread(::run, "OpenStreamControlServer").apply {
             isDaemon = true
             start()
         }
@@ -282,7 +292,7 @@ class CameraControlServer(
             }
 
             val requiresJson = method == "POST" && when (path) {
-                "/tally", "/zoom", "/torch", "/lens", "/reserve", "/release", "/identify", "/camera", "/mic-only", "/keyframe", "/clock-sync", "/sync-pulse" -> true
+                "/tally", "/zoom", "/torch", "/lens", "/reserve", "/release", "/identify", "/camera", "/mic-only", "/keyframe", "/clock-sync", "/sync-pulse", "/bitrate-limit" -> true
                 else -> false
             }
             val mediaType = contentType?.substringBefore(';')?.trim()
@@ -321,6 +331,7 @@ class CameraControlServer(
                     if (isAuthorizedController(controllerAddress)) 200 to handleStatus()
                     else 401 to unauthorizedControlResponse()
                 method == "POST" && path == "/tally" -> handleTally(body, controllerAddress)
+                method == "POST" && path == "/bitrate-limit" -> handleBitrateLimit(body, controllerAddress)
                 method == "POST" && path == "/camera" -> handleCamera(body, controllerAddress)
                 method == "POST" && path == "/zoom" -> handleZoom(body, controllerAddress)
                 method == "POST" && path == "/torch" -> handleTorch(body, controllerAddress)
@@ -395,6 +406,8 @@ class CameraControlServer(
             .put("micOnly", micOnlyProvider())
             .put("reservedBy", reservationProvider().orEmpty())
             .put("cameraControls", cameraControlsJson(camera))
+            .put("bitrateLimitKbps", (bitrateLimitBps ?: 0) / 1000)
+        linkProvider()?.let { json.put("link", it) }
         safetyProvider()?.let { safety ->
             json.put("thermalStatus", safety.thermalStatus)
                 .put("thermalHeadroom", safety.thermalHeadroom?.toDouble())
@@ -575,6 +588,14 @@ class CameraControlServer(
             else -> return malformedResponse("tally")
         }
         onTallyChanged()
+        return 200 to """{"ok":true}"""
+    }
+
+    internal fun handleBitrateLimit(body: String, controllerAddress: String): Pair<Int, String> {
+        if (!isAuthorizedController(controllerAddress)) return 401 to unauthorizedControlResponse()
+        val kbps = parseJson(body)?.let { json -> runCatching { strictInt(json, "limitKbps") }.getOrNull() }
+            ?.takeIf { it in 0..100_000 } ?: return malformedResponse("bitrate-limit")
+        bitrateLimitBps = if (kbps == 0) null else maxOf(kbps, 250) * 1000
         return 200 to """{"ok":true}"""
     }
 
@@ -764,6 +785,7 @@ class CameraControlServer(
         val released = onRelease(sourceInstanceId)
         if (released && reservationProvider() != sourceInstanceId) {
             resetTally()
+            clearBitrateLimit()
             activeReservationToken = null
             activeControllerAddress = null
             activeReservationSlotLabel = null
@@ -844,7 +866,7 @@ class CameraControlServer(
     }
 
     companion object {
-        private const val TAG = "shinControl"
+        private const val TAG = "OpenStreamControl"
         const val CONTROL_PORT = 9101
         private const val MAX_REQUEST_LINE_BYTES = 2_048
         private const val MAX_HEADER_LINE_BYTES = 2_048

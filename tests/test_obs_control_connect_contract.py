@@ -1,8 +1,8 @@
 from pathlib import Path
 
-from _helpers import function_body
+from _helpers import function_body, obs_source
 
-SOURCE = Path("obs-plugin/src/openstream-source.cpp").read_text(encoding="utf-8")
+SOURCE = obs_source()
 
 
 def test_camera_control_connect_has_explicit_deadline():

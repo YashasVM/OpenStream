@@ -1,6 +1,6 @@
 import re
 
-from _helpers import read_text as read
+from _helpers import obs_source, read_text as read
 
 
 def test_android_project_declares_camera_media_codec_srt_discovery_boundaries() -> None:
@@ -52,7 +52,7 @@ def test_android_connection_target_builds_srt_caller_url_and_pairing_targets() -
 
 
 def test_obs_plugin_registers_shin_source_and_discovery() -> None:
-    source = read("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     assert "shin_phone_source" in source
     assert "openstream_phone_v8_source" not in source
     assert "openstream_legacy_source_info" not in source
@@ -72,7 +72,7 @@ def test_obs_plugin_registers_shin_source_and_discovery() -> None:
 
 def test_audio_path_uses_adts_aac_and_obs_planar_formats() -> None:
     native = read("android/app/src/main/cpp/openstream_srt.cpp")
-    source = read("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     assert "makeAdtsFrame" in native
     assert "hasAdtsHeader" in native
     assert "muxAudioAccessUnit(" in native
@@ -85,7 +85,7 @@ def test_audio_path_uses_adts_aac_and_obs_planar_formats() -> None:
 
 
 def test_obs_plugin_pairs_the_selected_phone() -> None:
-    source = read("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     assert "selected_phone_id" in source
     assert "Discovered phones" in source
     assert "Refresh Phones" in source
@@ -99,7 +99,7 @@ def test_obs_plugin_pairs_the_selected_phone() -> None:
 
 
 def test_obs_source_ownership_and_advanced_transport() -> None:
-    source = read("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     assert "cam_label_for_index" not in source
     assert "next_available_slot_label_locked" not in source
     assert "g_camera_lease" not in source
@@ -122,7 +122,7 @@ def test_obs_source_ownership_and_advanced_transport() -> None:
 
 
 def test_obs_discovery_beacons_advertise_slots_not_raw_listener_only() -> None:
-    source = read("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     assert "sourceInstanceId" in source
     assert "slotId" in source
     assert "slotLabel" in source
@@ -135,7 +135,7 @@ def test_obs_discovery_beacons_advertise_slots_not_raw_listener_only() -> None:
 
 
 def test_slot_reservation_allows_owned_busy_phone_and_reconnect_hold() -> None:
-    source = read("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     app = read("android/app/src/main/java/dev/openstream/app/MainActivity.kt")
     advertiser = read("android/app/src/main/java/dev/openstream/app/discovery/PhoneDiscoveryAdvertiser.kt")
     assert "entry.second.reserved_by != source_instance_id" in source
@@ -150,7 +150,7 @@ def test_slot_reservation_allows_owned_busy_phone_and_reconnect_hold() -> None:
 
 
 def test_auto_selected_obs_slot_sticks_to_same_phone_during_reconnect_hold() -> None:
-    source = read("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     assert "auto_phone_selection" in source
     assert "reconnect_phone_id" in source
     assert "reconnect_deadline" in source
@@ -180,13 +180,14 @@ def test_android_discovery_ui_parses_and_displays_obs_slots() -> None:
     assert "slotAvailabilityLabel" in app
     assert "device.busy && advertisedReservationId != device.sourceInstanceId" in app
     assert "compareBy<DiscoveredObsDevice> { it.displayLabel }" in discovery
-    assert "obsSlotList" in layout
+    assert "dev.openstream.app.deck.ControlDeck" in layout
+    assert "computers = devices.map { DeckComputer(it.sourceInstanceId, it.displayLabel" in app
     assert 'name="status_waiting">Choose your OBS computer<' in strings
-    assert "btnSettings" in app
+    assert "btnTopSettings" in app
 
 
 def test_identify_camera_control_round_trip_exists() -> None:
-    source = read("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     control = read("android/app/src/main/java/dev/openstream/app/control/CameraControlServer.kt")
     app = read("android/app/src/main/java/dev/openstream/app/MainActivity.kt")
     layout = read("android/app/src/main/res/layout/activity_main.xml")
@@ -331,7 +332,7 @@ def test_openstream_linux_release_includes_native_obs_dock_dependencies() -> Non
     assert 'PREFIX ""' in cmake
     assert "OBS_FRONTEND_LIBRARY" in cmake
     assert "Qt6::Widgets" in cmake
-    source = read("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     assert "openstream_register_dock();" in source
     assert "openstream_unregister_dock();" in source
     workflow = read(".github/workflows/obs-plugin-linux.yml")

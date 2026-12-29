@@ -3,13 +3,15 @@
 from pathlib import Path
 import unittest
 
+from _helpers import obs_source
+
 
 ROOT = Path(__file__).resolve().parents[1]
 ISO_UTILS = (ROOT / "obs-plugin/src/iso-recorder-utils.hpp").read_text(encoding="utf-8")
 ISO_HPP = (ROOT / "obs-plugin/src/iso-recorder.hpp").read_text(encoding="utf-8")
 ISO_CPP = (ROOT / "obs-plugin/src/iso-recorder.cpp").read_text(encoding="utf-8")
 API_HPP = (ROOT / "obs-plugin/src/openstream-control-api.hpp").read_text(encoding="utf-8")
-SOURCE_CPP = (ROOT / "obs-plugin/src/openstream-source.cpp").read_text(encoding="utf-8")
+SOURCE_CPP = obs_source()
 DOCK_CPP = (ROOT / "obs-plugin/src/openstream-dock.cpp").read_text(encoding="utf-8")
 CMAKE = (ROOT / "obs-plugin/CMakeLists.txt").read_text(encoding="utf-8")
 

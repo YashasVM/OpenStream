@@ -55,17 +55,17 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or WindowManager.LayoutParams.FLAG_SECURE)
-        window.statusBarColor = Color.rgb(14, 17, 22)
-        window.navigationBarColor = Color.rgb(14, 17, 22)
+        window.statusBarColor = Color.rgb(11, 11, 12)
+        window.navigationBarColor = Color.rgb(11, 11, 12)
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(30), dp(20), dp(24))
-            setBackgroundColor(Color.rgb(14, 17, 22))
+            setBackgroundColor(Color.rgb(11, 11, 12))
             fitsSystemWindows = true
         }
         setContentView(ScrollView(this).apply { addView(page) })
         fun text(value: String, size: Float = 15f) = TextView(this).apply {
-            this.text = value; textSize = size; setTextColor(Color.rgb(222, 229, 238))
+            this.text = value; textSize = size; setTextColor(Color.rgb(242, 241, 236))
             setPadding(0, dp(7), 0, dp(7)); page.addView(this)
         }
         text("OpenStream-IRL", 28f)
@@ -149,7 +149,7 @@ class MainActivity : Activity() {
     }
     private fun button(parent: LinearLayout, title: String, action: () -> Unit): Button = Button(this).apply {
         text = title; isAllCaps = false; contentDescription = title
-        setTextColor(Color.WHITE); backgroundTintList = android.content.res.ColorStateList.valueOf(Color.rgb(39, 53, 70))
+        setTextColor(Color.WHITE); backgroundTintList = android.content.res.ColorStateList.valueOf(Color.rgb(47, 46, 43))
         parent.addView(this); setOnClickListener { action() }
     }
     private fun savePairing(text: String) {

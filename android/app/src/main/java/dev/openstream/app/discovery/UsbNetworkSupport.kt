@@ -15,6 +15,7 @@ data class NetworkEndpoint(
 object UsbNetworkSupport {
     const val TRANSPORT_USB = "usb"
     const val TRANSPORT_WIFI = "wifi"
+    const val LINK_HOTSPOT = "hotspot"
 
     fun isUsbInterfaceName(name: String): Boolean {
         val lower = name.trim().lowercase()

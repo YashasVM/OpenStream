@@ -1,11 +1,14 @@
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
+from _helpers import obs_source  # noqa: E402
 
 
-SOURCE = Path(__file__).resolve().parents[1] / "src" / "openstream-source.cpp"
 
 
 def test_worker_exit_releases_active_phone_before_clearing_it() -> None:
-    source = SOURCE.read_text(encoding="utf-8")
+    source = obs_source()
     worker_start = source.index("void openstream_worker(")
     cleanup_start = source.index(
         "ctx->listener_running = false;",

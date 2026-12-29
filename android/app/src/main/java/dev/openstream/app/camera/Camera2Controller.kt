@@ -158,9 +158,9 @@ class Camera2Controller(
     private var activeRequestTemplate: Int = CameraDevice.TEMPLATE_PREVIEW
 
     // Zoom state
-    private var currentZoomRatio = 1.0f
-    private var maxZoomRatio = 1.0f
-    private var minZoomRatio = 1.0f
+    @Volatile private var currentZoomRatio = 1.0f
+    @Volatile private var maxZoomRatio = 1.0f
+    @Volatile private var minZoomRatio = 1.0f
     private var sensorRect: Rect? = null
     private var supportsZoomRatioKey = false
     private var availableFpsRanges: List<Range<Int>> = emptyList()
@@ -191,8 +191,8 @@ class Camera2Controller(
     val zoomRange: ClosedFloatingPointRange<Float>
         get() = synchronized(lifecycleLock) { minZoomRatio..maxZoomRatio }
 
-    private var proCapabilities = CameraControlCapabilities()
-    private var proState = CameraControlState()
+    @Volatile private var proCapabilities = CameraControlCapabilities()
+    @Volatile private var proState = CameraControlState()
     private var meteringRegion: MeteringRectangle? = null
     private var afModes = emptyList<Int>()
     private var aeRegionsAvailable = false
@@ -220,6 +220,13 @@ class Camera2Controller(
 
     val controlCapabilities: CameraControlCapabilities get() = synchronized(lifecycleLock) { proCapabilities }
     val controlState: CameraControlState get() = synchronized(lifecycleLock) { proState }
+
+    // Snapshots for drawing. The UI thread must not wait while a camera opens or closes.
+    val controlCapabilitiesNow: CameraControlCapabilities get() = proCapabilities
+    val controlStateNow: CameraControlState get() = proState
+    val zoomRatioNow: Float get() = currentZoomRatio
+    val zoomRangeNow: ClosedFloatingPointRange<Float>
+        get() = minZoomRatio.let { low -> low..maxOf(low, maxZoomRatio) }
 
     fun setExposureCompensation(value: Int): Boolean = synchronized(lifecycleLock) {
         if (value !in proCapabilities.exposureMin..proCapabilities.exposureMax) return@synchronized false
@@ -320,7 +327,7 @@ class Camera2Controller(
     }
 
     companion object {
-        private const val TAG = "shinCamera"
+        private const val TAG = "OpenStreamCamera"
         private const val FACE_DISPATCH_INTERVAL_NS = 160_000_000L
         private const val BACK_DUAL_FOCAL_RATIO_THRESHOLD = 1.5f
         private const val CAMERA_THREAD_JOIN_TIMEOUT_MS = 500L
@@ -627,6 +634,14 @@ class Camera2Controller(
         }
     }
 
+    /** Moves the open camera to the current preview surface without stopping the encoder. */
+    fun refreshPreviewOutput() {
+        synchronized(lifecycleLock) {
+            // Exclusive modes have no preview output to replace.
+            if (camera != null && !exclusiveStreamingOutput) createSession()
+        }
+    }
+
     fun stopStreaming() {
         synchronized(lifecycleLock) {
             streamingSurface = null
@@ -726,7 +741,7 @@ class Camera2Controller(
         thread?.let { dead -> runCatching { dead.quitSafely() } }
         thread = null
         handler = null
-        val fresh = HandlerThread("shinCamera").apply { start() }
+        val fresh = HandlerThread("OpenStreamCamera").apply { start() }
         thread = fresh
         handler = Handler(fresh.looper)
     }

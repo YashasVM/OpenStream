@@ -5,10 +5,6 @@
     <!-- ── Core Carbon Surfaces ── -->
     <color name="os_black">#FF000000</color>
     <color name="os_background">#FF0B0B0C</color>
-    <color name="os_panel">#FF121213</color>
-    <color name="os_panel_2">#FF0F0F10</color>
-    <color name="os_raise">#FF18181A</color>
-    <color name="os_white">#FFFFFFFF</color>
     <color name="os_transparent">#00000000</color>
 
     <!-- ── Warm Bone Ink & Accents ── -->
@@ -18,28 +14,21 @@
 
     <!-- ── Broadcast Orange (os.yash0.in Signature Accent) ── -->
     <color name="os_brand_orange">#FFEF5A00</color>
+    <color name="os_launcher_background">#FFEF5A00</color>
     <color name="os_brand_orange_hi">#FFFF8A3D</color>
     <color name="os_brand_orange_soft">#24EF5A00</color>
     <color name="os_brand_orange_border">#66FF8A3D</color>
 
     <!-- ── Surfaces & Hairline Borders ── -->
-    <color name="os_dock_surface">#E8101012</color>
     <color name="os_dock_border">#26F2F1EC</color>
-    <color name="os_glass_surface">#0FF2F1EC</color>
-    <color name="os_glass_surface_pressed">#1FF2F1EC</color>
-    <color name="os_glass_border">#14F2F1EC</color>
     <color name="os_glass_border_strong">#26F2F1EC</color>
-    <color name="os_glass_surface_dark">#CC0B0B0C</color>
     <color name="os_card_surface">#FF121213</color>
     <color name="os_card_border">#1AF2F1EC</color>
 
     <!-- ── Status Colors (Exact os.yash0.in) ── -->
     <color name="os_live_red">#FFEF5A00</color>
-    <color name="os_live_red_surface">#26EF5A00</color>
-    <color name="os_live_red_border">#73FF8A3D</color>
     <color name="os_success">#FF46C97D</color>
     <color name="os_warning">#FFF2B34B</color>
-    <color name="os_info">#FF8FB8FF</color>
     <color name="os_destructive">#FFEF5A00</color>
 
     <!-- ── Text Hierarchy ── -->
@@ -49,10 +38,24 @@
 
     <!-- ── Overlays & Scrims ── -->
     <color name="os_overlay_dark">#D90B0B0C</color>
-    <color name="os_scrim_top">#B30B0B0C</color>
-    <color name="os_scrim_bottom">#E60B0B0C</color>
 
     <!-- ── IRL Live ── -->
     <color name="irl_warning_surface">#26F2B34B</color>
     <color name="irl_warning_border">#66F2B34B</color>
+
+    <!-- ── Control deck ── -->
+    <color name="deck_panel">#FFDCDCD8</color>
+    <color name="deck_key">#FFF3F3F0</color>
+    <color name="deck_key_disabled">#FFE5E5E1</color>
+    <color name="deck_ink">#FF161617</color>
+    <color name="deck_ink_soft">#FF55554F</color>
+    <color name="deck_ink_auto">#FF66665F</color>
+    <color name="deck_ink_disabled">#FF5F5F59</color>
+    <color name="deck_tick">#FFA3A39C</color>
+    <color name="deck_toggle_off">#FFA5A59F</color>
+    <color name="deck_orange">#FFEF5A00</color>
+    <color name="deck_live">#FFFF6A14</color>
+    <color name="deck_on_orange">#FF0B0B0C</color>
+    <color name="deck_on_dark_soft">#FFD9D6CF</color>
+    <color name="deck_reconnect">#FFFFB45C</color>
 </resources>

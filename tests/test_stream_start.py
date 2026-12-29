@@ -4,13 +4,13 @@ import subprocess
 
 import pytest
 
-from _helpers import read_text
+from _helpers import obs_source, read_text
 from tools.benchmark_stream_start import first_frame
 from tools.srt_timeout_probe import ReceiverProgress
 
 
 def test_obs_keeps_initial_keyframe():
-    source = read_text("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     assert '"nobuffer"' not in source
 
 
