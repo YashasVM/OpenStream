@@ -1,6 +1,10 @@
 // Part of openstream-source.cpp, included inside its unnamed namespace.
 // The camera source state, its reservation and the phone it controls.
 struct OpenStreamSource {
+  std::atomic<bool> auto_sync{true};
+  std::atomic<int> manual_sync_ms{0};
+  std::atomic<double> srt_transport_ms{0};
+  std::atomic<uint64_t> applied_delay_ns{0};
   obs_source_t *source = nullptr;
   std::string srt_url;
   std::string device_name;

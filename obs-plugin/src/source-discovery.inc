@@ -751,3 +751,5 @@ class DiscoveryAdvertiser {
   std::atomic<bool> *busy_ = nullptr;
 };
 
+openstream::CameraSync camera_sync;
+

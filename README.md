@@ -105,6 +105,7 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 
 **OBS Plugin & Multi-Cam**
 - [x] Native C++/Qt6 OBS source plugin and Control Dock for Windows x64 and Linux
+- [x] Cross-camera sync for USB and Wi-Fi phones. In the Control Dock, **Auto Sync** delays each faster camera and its AAC audio to match the slowest active feed. The source list shows latency (`~` for estimates) plus applied delay. **Manual Offset (ms)** trims that camera's delay. Negative values reduce an existing delay. Total added delay stays between 0 and 500 ms and changes gradually. ISO recordings keep their original timing.
 - [x] LAN UDP multicast discovery (`239.255.43.99`) with manual receive fallback
 - [x] Multi-source phone assignment, source renaming, and connect/disconnect reservation release
 - [x] Continuous live zoom slider in OBS without queued stale commands
@@ -156,7 +157,6 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 
 ### In Progress
 - [ ] **Batch controls:** White balance and exposure matching across all cameras at once
-- [ ] **Cross-camera sync alignment:** Shared latency alignment across mixed USB and Wi-Fi phones so angle cuts stay lip-synced
 - [ ] **SRT encryption & multi-USB hardening:** End-to-end AES passphrase support (`SRTO_PASSPHRASE`) across OBS, Android, and IRL SRT, plus multi-USB tethering isolation
 
 ### Planned

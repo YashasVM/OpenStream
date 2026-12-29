@@ -31,6 +31,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
 
   while (!ctx->stop_requested.load()) {
     std::string srt_url = base_srt_url;
+    int buffer_ms = kDefaultLatencyMs;
     std::optional<PhoneDevice> reserved_phone;
     if (srt_url == "shin:auto") {
       std::optional<PhoneDevice> phone;
@@ -100,6 +101,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       // FFmpeg's libsrt protocol expects latency in MICROSECONDS, not ms!
       const int effective_latency_ms = std::clamp(
           std::max(phone->latency_ms, configured_latency_ms), kMinLatencyMs, kMaxLatencyMs);
+      buffer_ms = effective_latency_ms;
       srt_url = "srt://" + phone->host + ":" + std::to_string(phone->port) +
                 "?mode=caller&latency=" + std::to_string(static_cast<int64_t>(effective_latency_ms) * 1000LL);
       // Distinguish control-OK vs media-blocked: reserve can succeed on TCP
@@ -124,6 +126,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
         const std::string raw = srt_url.substr(val_start, val_end == std::string::npos ? std::string::npos : val_end - val_start);
         const auto parsed = std::from_chars(raw.data(), raw.data() + raw.size(), manual_ms);
         if (parsed.ec == std::errc{} && manual_ms > 0 && manual_ms <= kMaxLatencyMs) {
+          buffer_ms = manual_ms;
           srt_url.replace(val_start, raw.size(), std::to_string(static_cast<int64_t>(manual_ms) * 1000LL));
         }
       }
@@ -297,7 +300,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     const uint64_t reconnect_attempt_video_frames =
         decode_packets(ctx, format_ctx.get(), video_stream_index, &video_decoder_ctx,
                        &video_hw_state, audio_stream_index, audio_decoder_ctx.get(),
-                       &reconnect_attempt_audio_frames);
+                       buffer_ms, &reconnect_attempt_audio_frames);
     {
       std::lock_guard<std::mutex> lock(ctx->tally_mutex);
       // A reconnect holds its reservation. Normal stop resets in the urgent release.

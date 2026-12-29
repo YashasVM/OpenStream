@@ -25,6 +25,8 @@
 #include "iso-recorder.hpp"
 #include "openstream-control-api.hpp"
 #include "media-clock.hpp"
+#include "camera-sync.hpp"
+#include "playback-queue.hpp"
 #include "control-json.hpp"
 #include <QJsonArray>
 #include <QPromise>
@@ -79,6 +81,8 @@ struct AvDeleter {
   void operator()(T *ptr) const {
     if constexpr (std::is_same_v<T, AVPacket>) {
       av_packet_free(&ptr);
+    } else if constexpr (std::is_same_v<T, AVCodecParameters>) {
+      avcodec_parameters_free(&ptr);
     } else if constexpr (std::is_same_v<T, AVFrame>) {
       av_frame_free(&ptr);
     } else if constexpr (std::is_same_v<T, AVCodecContext>) {
@@ -108,7 +112,6 @@ constexpr int kMinBitrateMbps = 1;
 constexpr int kMaxBitrateMbps = 50;
 constexpr int kMinLatencyMs = 40;
 constexpr int kMaxLatencyMs = 1000;
-constexpr uint64_t kMaximumMediaBacklogNs = 250'000'000;
 constexpr int64_t kSrtIoTimeoutUs = 4'500'000;
 constexpr int64_t kSrtConnectTimeoutMs = 2'000;
 constexpr auto kControlConnectTimeout = std::chrono::milliseconds(1000);
@@ -244,6 +247,9 @@ void openstream_update(void *data, obs_data_t *settings) {
       obs_data_set_int(settings, "listener_port", requested_port);
     }
     ctx->listener_port = requested_port;
+    ctx->auto_sync = obs_data_get_bool(settings, "auto_sync");
+    ctx->manual_sync_ms = static_cast<int>(std::clamp<long long>(
+        obs_data_get_int(settings, "manual_sync_ms"), -openstream::kMaxSyncMs, openstream::kMaxSyncMs));
     const char *decode = obs_data_get_string(settings, "hardware_decode");
     ctx->hardware_decode = !decode || std::strcmp(decode, "off") != 0;
     ctx->latency_ms = std::clamp(
@@ -464,6 +470,8 @@ void openstream_defaults(obs_data_t *settings) {
   obs_data_set_default_string(settings, "hardware_decode", "auto");
   obs_data_set_default_bool(settings, "manual_receive", false);
   obs_data_set_default_int(settings, "listener_port", kDefaultListenerPort);
+  obs_data_set_default_bool(settings, "auto_sync", true);
+  obs_data_set_default_int(settings, "manual_sync_ms", 0);
   obs_data_set_default_int(settings, "latency_ms", kDefaultLatencyMs);
   obs_data_set_default_int(settings, "bitrate_mbps", kDefaultBitrateMbps);
   obs_data_set_default_double(settings, "cam_zoom", 1.0);
@@ -1247,6 +1255,27 @@ bool openstream_calibrate_external_mic_sync(obs_source_t *source,
     }
   });
   return queued;
+}
+
+OpenStreamSyncStatus openstream_camera_alignment(obs_source_t *source) {
+  OpenStreamSyncStatus status;
+  forward_to_camera(source, [&](const std::shared_ptr<OpenStreamSource> &owned) {
+    if (!owned) return;
+    const auto timing = camera_sync.status(owned.get(), os_gettime_ns());
+    status = {owned->auto_sync.load(), owned->manual_sync_ms.load(), timing.latency_ms,
+              double(owned->applied_delay_ns.load()) / openstream::kNsPerMs, timing.measured};
+  });
+  return status;
+}
+
+void openstream_set_camera_alignment(obs_source_t *source, bool automatic, int manual_ms) {
+  if (!openstream_is_camera_source(source)) return;
+  obs_data_t *settings = obs_source_get_settings(source);
+  if (!settings) return;
+  obs_data_set_bool(settings, "auto_sync", automatic);
+  obs_data_set_int(settings, "manual_sync_ms", manual_ms);
+  obs_source_update(source, settings);
+  obs_data_release(settings);
 }
 
 const char *openstream_camera_sync_status(obs_source_t *source) {
