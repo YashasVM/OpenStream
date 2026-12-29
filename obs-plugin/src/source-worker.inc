@@ -39,7 +39,9 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       set_slot_status(ctx, connection_transport == kTransportUsb    ? "Waiting for USB phone"
                            : connection_transport == kTransportWifi ? "Waiting for Wi-Fi phone"
                                                                     : "Waiting");
+      std::string_view last_wait_message;
       while (!ctx->stop_requested.load()) {
+        const auto selection_generation = ctx->phone_discovery.selection_generation();
         std::string effective_phone_id = selected_phone_id;
         if (auto_phone_selection && !reconnect_phone_id.empty()) {
           if (std::chrono::steady_clock::now() < reconnect_deadline) {
@@ -74,15 +76,22 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
         if (phone.has_value() && is_usb_phone(*phone)) {
           fallback_for_phone_id = phone->instance_id;
         }
-        if (auto_phone_selection && !reconnect_phone_id.empty()) {
-          blog(LOG_INFO, "[OpenStream] Waiting for previously connected Android phone");
-        } else if (auto_phone_selection) {
-          blog(LOG_INFO, "[OpenStream] Waiting for available Android phone");
-        } else {
-          blog(LOG_INFO, "[OpenStream] Waiting for selected Android phone");
+        const char *wait_message = !reconnect_phone_id.empty()
+            ? "Waiting for previously connected Android phone"
+            : auto_phone_selection ? "Waiting for available Android phone"
+                                   : "Waiting for selected Android phone";
+        if (last_wait_message != wait_message) {
+          blog(LOG_INFO, "[OpenStream] %s", wait_message);
+          last_wait_message = wait_message;
         }
-        const int poll_ms = !reconnect_phone_id.empty() ? 200 : 500;
-        std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+        auto deadline = !reconnect_phone_id.empty() ? reconnect_deadline
+            : std::chrono::steady_clock::time_point::max();
+        if (phone.has_value()) {
+          // A failed reservation can recover without any change in the beacon.
+          const auto retry = std::chrono::milliseconds(reconnect_phone_id.empty() ? 500 : 200);
+          deadline = std::min(deadline, std::chrono::steady_clock::now() + retry);
+        }
+        ctx->phone_discovery.wait_for_selection(ctx->stop_requested, selection_generation, deadline);
       }
       if (!reservation_acquired || !phone.has_value()) {
         break;
@@ -199,7 +208,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
         } else {
           set_active_phone(ctx, std::nullopt);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(renegotiating ? 150 : 250));
+        ctx->phone_discovery.wait_for_retry(ctx->stop_requested, std::chrono::milliseconds(renegotiating ? 150 : 250));
         continue;
       }
       avformat_close_input(&raw_format_ctx);
@@ -260,7 +269,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
         set_active_phone(ctx, std::nullopt);
       }
       if (!ctx->stop_requested.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(renegotiating ? 150 : 250));
+        ctx->phone_discovery.wait_for_retry(ctx->stop_requested, std::chrono::milliseconds(renegotiating ? 150 : 250));
         continue;
       }
       break;
@@ -334,7 +343,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       blog(LOG_INFO, "[OpenStream] Holding %s for %s",
            ctx->slot_label.c_str(),
            renegotiating ? "profile switch" : "reconnect");
-      std::this_thread::sleep_for(std::chrono::milliseconds(renegotiating ? 150 : 250));
+      ctx->phone_discovery.wait_for_retry(ctx->stop_requested, std::chrono::milliseconds(renegotiating ? 150 : 250));
       continue;
     }
     if (reserved_phone.has_value()) {

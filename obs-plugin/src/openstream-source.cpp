@@ -37,6 +37,7 @@
 #include <chrono>
 #include <atomic>
 #include <condition_variable>
+#include <string_view>
 #include <cctype>
 #include <cerrno>
 #include <charconv>

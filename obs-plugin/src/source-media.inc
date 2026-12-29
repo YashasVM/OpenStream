@@ -61,7 +61,7 @@ void openstream_stop_worker(OpenStreamSource *ctx) {
   // Serialize start/stop (AGENTS.md: no UI network work, no torn worker
   // assign/join). Recursive mutex: start() calls stop() for restarts.
   std::lock_guard<std::recursive_mutex> lock(ctx->start_stop_mutex);
-  ctx->stop_requested = true;
+  ctx->phone_discovery.request_stop(ctx->stop_requested);
   ctx->listener_running = false;
   ctx->phone_connected = false;
   ctx->discovery.stop();

@@ -344,6 +344,39 @@ class PhoneDiscoveryReceiver {
     return hosts;
   }
 
+  static uint64_t selection_generation() {
+    Core &core = shared_core();
+    std::lock_guard<std::mutex> lock(core.mutex);
+    return core.selection_generation;
+  }
+
+  static void wait_for_selection(const std::atomic<bool> &stop, uint64_t generation,
+                                 std::chrono::steady_clock::time_point deadline) {
+    Core &core = shared_core();
+    std::unique_lock<std::mutex> lock(core.mutex);
+    const auto changed = [&] { return stop.load() || core.selection_generation != generation; };
+    if (deadline == std::chrono::steady_clock::time_point::max()) {
+      core.changed.wait(lock, changed);
+    } else {
+      core.changed.wait_until(lock, deadline, changed);
+    }
+  }
+
+  static void wait_for_retry(const std::atomic<bool> &stop, std::chrono::milliseconds delay) {
+    Core &core = shared_core();
+    std::unique_lock<std::mutex> lock(core.mutex);
+    core.changed.wait_for(lock, delay, [&] { return stop.load(); });
+  }
+
+  static void request_stop(std::atomic<bool> &stop) {
+    Core &core = shared_core();
+    {
+      std::lock_guard<std::mutex> lock(core.mutex);
+      stop = true;
+    }
+    core.changed.notify_all();
+  }
+
  private:
   static constexpr auto kDeviceTtl = std::chrono::seconds(5);
   // Bounded registry per AGENTS.md 3/16: capacity + overflow policy declared.
@@ -353,6 +386,8 @@ class PhoneDiscoveryReceiver {
     std::atomic<bool> running{false};
     std::thread worker;
     std::mutex mutex;
+    std::condition_variable changed;
+    uint64_t selection_generation = 0;
     int refcount = 0;
     std::map<std::string, PhoneDevice> devices_;
   };
@@ -496,14 +531,22 @@ class PhoneDiscoveryReceiver {
       device.busy = json_bool_value(json, "busy").value_or(false);
       device.reserved_by = json_string_value(json, "reservedBy").value_or("");
       device.last_seen = std::chrono::steady_clock::now();
-      bool stored = false;
+      bool discovered = false;
+      bool selection_changed = false;
       {
         std::lock_guard<std::mutex> lock(core->mutex);
         pruneExpiredLocked(*core);
         const auto existing = core->devices_.find(device.instance_id);
         PhoneDevice *existing_ptr =
             existing != core->devices_.end() ? &existing->second : nullptr;
+        const bool had_fallback = existing_ptr && has_fresh_fallback_host(*existing_ptr, device.last_seen);
+        const std::string old_fallback = had_fallback ? existing_ptr->fallback_host : std::string{};
         if (merge_discovered_phone(existing_ptr, device, device.last_seen)) {
+          discovered = !existing_ptr || existing_ptr->host != device.host ||
+                       existing_ptr->transport != device.transport ||
+                       existing_ptr->port != device.port || existing_ptr->busy != device.busy;
+          selection_changed = discovered || existing_ptr->control_port != device.control_port ||
+                              existing_ptr->reserved_by != device.reserved_by;
           // Overflow policy: evict eldest (oldest last_seen) with a warning,
           // never grow unbounded.
           if (core->devices_.size() >= kMaxDevices &&
@@ -516,11 +559,16 @@ class PhoneDiscoveryReceiver {
                  kMaxDevices, eldest->first.c_str());
             core->devices_.erase(eldest);
           }
-          core->devices_[device.instance_id] = device;
-          stored = true;
+          existing_ptr = &core->devices_.insert_or_assign(device.instance_id, device).first->second;
         }
+        const auto &selected = *existing_ptr;
+        const bool has_fallback = has_fresh_fallback_host(selected, device.last_seen);
+        selection_changed = selection_changed || had_fallback != has_fallback ||
+                            (has_fallback && old_fallback != selected.fallback_host);
+        if (selection_changed) ++core->selection_generation;
       }
-      if (stored) {
+      if (selection_changed) core->changed.notify_all();
+      if (discovered) {
         blog(LOG_INFO,
              "[OpenStream] Discovered phone %s%s at %s:%d%s",
              device.name.c_str(),
