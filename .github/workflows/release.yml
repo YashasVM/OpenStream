@@ -341,12 +341,29 @@ jobs:
             ubuntu:26.04 bash -euc '
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                ca-certificates cmake g++ pkg-config libobs-dev obs-studio \
+                ca-certificates cmake g++ pkg-config libobs-dev obs-studio xvfb xauth util-linux \
                 libavformat-dev libavcodec-dev libavutil-dev libswscale-dev qt6-base-dev
               obs --version
               ./build_plugin_linux.sh
               ldd obs-plugin/build/openstream-obs.so | tee /tmp/openstream-ldd.txt
-              ! grep -F "not found" /tmp/openstream-ldd.txt
+              if grep -F "not found" /tmp/openstream-ldd.txt; then
+                echo "Plugin has unresolved runtime libraries" >&2
+                exit 1
+              fi
+              smoke_dir="$(mktemp -d)"
+              tar -xzf artifacts/openstream-obs-linux-x86_64.tar.gz -C "$smoke_dir"
+              export HOME="$smoke_dir/home"
+              mkdir -p "$HOME"
+              package_dir="$smoke_dir/openstream-obs-linux-x86_64"
+              (cd "$package_dir" && ./install-openstream-plugin-linux.sh)
+              plugin_so="$HOME/.config/obs-studio/plugins/openstream-obs/bin/64bit/openstream-obs.so"
+              test -f "$plugin_so"
+              chown -R nobody "$smoke_dir"
+              obs_status=0
+              runuser -u nobody -- env HOME="$HOME" \
+                timeout 20s xvfb-run -a obs --verbose > "$smoke_dir/obs.log" 2>&1 || obs_status=$?
+              test "$obs_status" -eq 0 || test "$obs_status" -eq 124 || test "$obs_status" -eq 130
+              awk '/Loaded Modules:/{loaded=1} loaded && /openstream-obs[.]so/{found=1} END{exit !found}' "$smoke_dir/obs.log"
               grep -E "libavformat\.so\.62" /tmp/openstream-ldd.txt
             '
           mv artifacts/openstream-obs-linux-x86_64.tar.gz artifacts/openstream-obs-linux-x86_64-ffmpeg8.tar.gz

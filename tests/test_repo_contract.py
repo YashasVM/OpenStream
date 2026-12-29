@@ -339,11 +339,17 @@ def test_openstream_linux_release_includes_native_obs_dock_dependencies() -> Non
     assert "openstream_register_dock();" in source
     assert "openstream_unregister_dock();" in source
     workflow = read(".github/workflows/obs-plugin-linux.yml")
+    release_workflow = read(".github/workflows/release.yml")
     assert 'grep -E "libobs-frontend-api\\.so"' in workflow
     assert 'grep -E "libQt6Widgets"' in workflow
     assert "openstream-obs-linux-x86_64.tar.gz" in build
     assert "ubuntu:26.04" in workflow
-    assert 'grep -F "not found"' in workflow
+    assert 'if grep -F "not found" /tmp/openstream-ldd.txt; then' in workflow
+    assert 'if grep -F "not found" /tmp/openstream-ldd.txt; then' in release_workflow
+    assert "awk '/Loaded Modules:/{loaded=1}" in workflow
+    assert "awk '/Loaded Modules:/{loaded=1}" in release_workflow
+    assert "runuser -u nobody" in workflow
+    assert "runuser -u nobody" in release_workflow
     assert "openstream-obs-linux-x86_64-ffmpeg8.tar.gz" in read(".github/workflows/release.yml")
     assert "plugins/openstream-obs/bin/64bit/openstream-obs.so" in installer
     assert "plugins/shin-obs/bin/64bit/shin-obs.so" in installer
