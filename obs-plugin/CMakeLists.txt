@@ -25,6 +25,10 @@ add_library(openstream-obs MODULE
 )
 
 if (BUILD_TESTING)
+    add_executable(openstream-video-pacing-tests tests/test_video_pacer.cpp)
+    target_include_directories(openstream-video-pacing-tests PRIVATE src)
+    add_test(NAME openstream-video-pacing-tests COMMAND openstream-video-pacing-tests)
+
     add_executable(openstream-tally-tests tests/test_tally.cpp)
     add_test(NAME openstream-tally-tests COMMAND openstream-tally-tests)
     add_executable(openstream-network-routes-tests tests/test_network_routes.cpp)

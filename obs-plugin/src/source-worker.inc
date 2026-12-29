@@ -313,7 +313,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
            avcodec_get_name(codecpar->codec_id),
            has_audio ? " + audio" : "");
     } else {
-      obs_source_output_video(ctx->source, nullptr);
+      ctx->clear_video();
       set_slot_status(ctx, "Receiving audio");
       const AVCodecParameters *audio_par =
           format_ctx->streams[audio_stream_index]->codecpar;

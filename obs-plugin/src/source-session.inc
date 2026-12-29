@@ -1,5 +1,12 @@
 // Part of openstream-source.cpp, included inside its unnamed namespace.
 // The camera source state, its reservation and the phone it controls.
+struct PacedVideoFrame {
+  obs_source_frame2 yuv{};
+  obs_source_frame bgra{};
+  FramePtr pixels;
+  std::vector<uint8_t> packed_pixels;
+};
+
 struct OpenStreamSource {
   std::atomic<bool> auto_sync{true};
   std::atomic<int> manual_sync_ms{0};
@@ -34,6 +41,19 @@ struct OpenStreamSource {
   std::atomic<bool> renegotiate_requested = false;
   std::mutex playback_mutex;
   openstream::PlaybackQueue<PacketPtr> *active_playback = nullptr;
+  std::mutex video_pacer_mutex;
+  openstream::VideoPacer<PacedVideoFrame> video_pacer;
+
+  void discard_pending_video() {
+    std::lock_guard<std::mutex> lock(video_pacer_mutex);
+    video_pacer.clear();
+  }
+
+  void clear_video() {
+    std::lock_guard<std::mutex> lock(video_pacer_mutex);
+    video_pacer.clear();
+    obs_source_output_video(source, nullptr);
+  }
 
   void cancel_playback() {
     std::lock_guard<std::mutex> lock(playback_mutex);
@@ -464,7 +484,7 @@ bool apply_mic_only_profile(OpenStreamSource *ctx, const std::string &host, int 
       json_bool_value(response_body, "micOnly").value_or(audio_only) == audio_only;
   if (applied) {
     if (audio_only && ctx && ctx->source) {
-      obs_source_output_video(ctx->source, nullptr);
+      ctx->clear_video();
     }
     if (trigger_renegotiate && ctx) {
       ctx->request_renegotiation();

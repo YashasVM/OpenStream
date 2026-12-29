@@ -27,6 +27,7 @@
 #include "media-clock.hpp"
 #include "camera-sync.hpp"
 #include "playback-queue.hpp"
+#include "video-pacer.hpp"
 #include "control-json.hpp"
 #include <QJsonArray>
 #include <QPromise>
@@ -382,10 +383,11 @@ void *openstream_create(obs_data_t *settings, obs_source_t *source) {
   auto shared = std::make_shared<OpenStreamSource>();
   OpenStreamSource *ctx = shared.get();
   ctx->source = source;
-  // Disable OBS's hidden async video frame buffer (~100-300 ms lag) so every
-  // decoded frame renders on the very next compositor tick for tight mic sync.
+  // The pacer submits at most one frame before each OBS async tick. Keep OBS
+  // unbuffered so it doesn't add a second queue after that presentation decision.
   if (ctx->source) {
     obs_source_set_async_unbuffered(ctx->source, true);
+    obs_add_tick_callback(present_video, ctx);
   }
   const char *saved_source_instance_id = obs_data_get_string(settings, "source_instance_id");
   ctx->instance_id =
@@ -431,6 +433,7 @@ void openstream_destroy(void *data) {
   }
   OpenStreamSource *ctx = owned.get();
   ctx->destroying = true;
+  if (ctx->source) obs_remove_tick_callback(present_video, ctx);
   {
     std::lock_guard<std::mutex> lock(ctx->lifecycle_mutex);
     ctx->lifecycle_shutdown = true;

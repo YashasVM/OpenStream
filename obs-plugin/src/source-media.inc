@@ -69,6 +69,7 @@ void openstream_stop_worker(OpenStreamSource *ctx) {
   if (ctx->worker.joinable()) {
     ctx->worker.join();
   }
+  ctx->discard_pending_video();
   std::optional<PhoneDevice> reserved_phone;
   {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
@@ -640,6 +641,22 @@ std::optional<int64_t> source_timestamp_ns(const AVFrame *frame,
   return av_rescale_q(timestamp, time_base, AVRational{1, 1'000'000'000});
 }
 
+void present_video(void *data, float) {
+  auto *ctx = static_cast<OpenStreamSource *>(data);
+  // libobs invokes this callback before its per-source async tick. Submit
+  // precisely one picture so OBS can still run its native async filters,
+  // upload, deinterlacing and render on the same compositor tick.
+  std::lock_guard<std::mutex> lock(ctx->video_pacer_mutex);
+  auto video = ctx->video_pacer.take(obs_get_video_frame_time());
+  if (!video) return;
+  if (video->pixels) {
+    obs_source_output_video2(ctx->source, &video->yuv);
+  } else {
+    video->bgra.data[0] = video->packed_pixels.data();
+    obs_source_output_video(ctx->source, &video->bgra);
+  }
+}
+
 bool output_decoded_frame(OpenStreamSource *ctx,
                           AVCodecContext *decoder_ctx,
                           AVFrame *decoded_frame,
@@ -755,7 +772,22 @@ bool output_decoded_frame(OpenStreamSource *ctx,
       return false;
     }
 
-    obs_source_output_video2(ctx->source, &yuv_frame);
+    if (ctx->source) {
+      PacedVideoFrame video;
+      video.yuv = yuv_frame;
+      video.pixels.reset(av_frame_clone(decoded_frame));
+      if (!video.pixels) return false;
+      // Non-refcounted input is copied by av_frame_clone.
+      for (size_t plane = 0; plane < MAX_AV_PLANES; ++plane) {
+        if (!yuv_frame.data[plane]) continue;
+        video.yuv.data[plane] = video.pixels->data[plane];
+        video.yuv.linesize[plane] = static_cast<uint32_t>(video.pixels->linesize[plane]);
+      }
+      std::lock_guard<std::mutex> lock(ctx->video_pacer_mutex);
+      ctx->video_pacer.push(timestamp_ns, std::move(video));
+    } else {
+      obs_source_output_video2(ctx->source, &yuv_frame);
+    }
     const uint64_t frames_output = ++ctx->frames_output;
     if (frames_output == 1 || frames_output % 300 == 0) {
       const char *format_name = av_get_pix_fmt_name(source_format);
@@ -824,7 +856,15 @@ bool output_decoded_frame(OpenStreamSource *ctx,
     obs_frame.full_range = true;
   }
 
-  obs_source_output_video(ctx->source, &obs_frame);
+  if (ctx->source) {
+    PacedVideoFrame video;
+    video.bgra = obs_frame;
+    video.packed_pixels.assign(bgra_buffer->begin(), bgra_buffer->end());
+    std::lock_guard<std::mutex> lock(ctx->video_pacer_mutex);
+    ctx->video_pacer.push(timestamp_ns, std::move(video));
+  } else {
+    obs_source_output_video(ctx->source, &obs_frame);
+  }
   const uint64_t frames_output = ++ctx->frames_output;
   if (frames_output == 1 || frames_output % 300 == 0) {
     const char *format_name = av_get_pix_fmt_name(source_format);
@@ -948,9 +988,14 @@ uint64_t decode_packets(OpenStreamSource *ctx,
                         int buffer_ms, uint64_t *audio_frames_out = nullptr) {
   PacketPtr packet(av_packet_alloc());
   FramePtr frame(av_frame_alloc());
-  FramePtr sw_frame(av_frame_alloc());
+  // Pending pictures keep a reference to the transfer buffer until their
+  // compositor tick. Rotate through a bounded pool so that normally each
+  // download still has a writable, preallocated destination.
+  constexpr size_t kTransferSlots = openstream::VideoPacer<PacedVideoFrame>::kCapacity + 1;
+  std::array<FramePtr, kTransferSlots> transfer_frames;
+  size_t transfer_slot = 0;
   FramePtr audio_frame(av_frame_alloc());
-  if (!packet || !frame || !sw_frame || !audio_frame ||
+  if (!packet || !frame || !audio_frame ||
       ((!video_decoder_ctx_ptr || !*video_decoder_ctx_ptr) && !audio_decoder_ctx)) {
     blog(LOG_WARNING, "[OpenStream] Could not allocate decode packet/frame");
     return 0;
@@ -1011,8 +1056,8 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   };
   BufferRefPtr cached_hw_frames_ctx(nullptr);
   std::unique_ptr<AVPixelFormat, decltype(&av_free)> cached_formats(nullptr, av_free);
-  int transfer_width = 0;
-  int transfer_height = 0;
+  std::array<int, kTransferSlots> transfer_widths{};
+  std::array<int, kTransferSlots> transfer_heights{};
   AVHWDeviceType reported_device = AV_HWDEVICE_TYPE_NONE;
   int consecutive_hw_errors = 0;
   constexpr int kHwFallbackErrorThreshold = 3;
@@ -1048,7 +1093,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
 
   const auto invalidate_video_chain = [&](const char *reason, bool immediate_pli = false) {
     av_frame_unref(frame.get());
-    av_frame_unref(sw_frame.get());
+    ctx->discard_pending_video();
     const bool newly_invalidated = !awaiting_clean_keyframe || keyframe_candidate_pending;
     if (newly_invalidated && video_decoder_ctx) {
       avcodec_flush_buffers(video_decoder_ctx);
@@ -1075,7 +1120,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       return false;
     }
     av_frame_unref(frame.get());
-    av_frame_unref(sw_frame.get());
+    ctx->discard_pending_video();
     *video_decoder_ctx_ptr = std::move(sw_ctx);
     video_decoder_ctx = video_decoder_ctx_ptr->get();
     video_hw_state->hw_active = false;
@@ -1115,9 +1160,16 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       }
 
       AVFrame *frame_to_output = frame.get();
+      bool downloaded = false;
       if (frame->hw_frames_ctx != nullptr ||
           (video_hw_state && video_hw_state->hw_active && video_hw_state->hw_negotiated &&
            frame->format == video_hw_state->hw_pix_fmt)) {
+        auto &sw_frame = transfer_frames[transfer_slot];
+        int &transfer_width = transfer_widths[transfer_slot];
+        int &transfer_height = transfer_heights[transfer_slot];
+        if (!sw_frame) sw_frame.reset(av_frame_alloc());
+        if (!sw_frame) return AVERROR(ENOMEM);
+        transfer_slot = (transfer_slot + 1) % kTransferSlots;
         const AVPixelFormat transfer_fmt = select_hw_transfer_format(frame.get());
         int transfer_res = AVERROR(EINVAL);
         if (transfer_fmt != AV_PIX_FMT_NONE) {
@@ -1158,6 +1210,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
           return 0;
         }
         frame_to_output = sw_frame.get();
+        downloaded = true;
       }
       consecutive_hw_errors = 0;
       if (keyframe_candidate_pending) {
@@ -1200,7 +1253,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         maybe_capture_preview_thumbnail(ctx, frame_to_output, &preview_sws_ctx);
         last_video_out_ns = out_timestamp_ns;
         ++video_frames_output;
-        const auto device = frame_to_output == sw_frame.get() && video_hw_state
+        const auto device = downloaded && video_hw_state
                                 ? video_hw_state->hw_device_type : AV_HWDEVICE_TYPE_NONE;
         if (video_frames_output == 1 || device != reported_device) {
           reported_device = device;
