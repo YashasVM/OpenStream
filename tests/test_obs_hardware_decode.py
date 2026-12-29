@@ -1,7 +1,9 @@
 from pathlib import Path
 
+from _helpers import obs_source
+
 SRC = Path(__file__).resolve().parents[1] / "obs-plugin" / "src"
-SOURCE = (SRC / "openstream-source.cpp").read_text(encoding="utf-8")
+SOURCE = obs_source()
 
 
 def test_hw_setting_and_live_decode_mode():

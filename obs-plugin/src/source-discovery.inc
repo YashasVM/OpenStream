@@ -1,0 +1,753 @@
+// Part of openstream-source.cpp, included inside its unnamed namespace.
+// Finding phones, and telling them about this source.
+struct PhoneDevice {
+  std::string name;
+  std::string instance_id;
+  std::string host;
+  std::string transport = "wifi";
+  bool hotspot = false;  // Label only. Hotspots use the Wi-Fi transport.
+  std::string fallback_host;
+  std::chrono::steady_clock::time_point fallback_last_seen{};
+  int port = 9100;
+  int control_port = 9101;
+  int latency_ms = 120;
+  int width = 1920;
+  int height = 1080;
+  int fps = 30;
+  int bitrate_mbps = kDefaultBitrateMbps;
+  std::string session_codec;
+  std::string session_dynamic_range;
+  bool busy = false;
+  std::string reserved_by;
+  std::string reservation_token;
+  std::chrono::steady_clock::time_point last_seen = std::chrono::steady_clock::now();
+};
+
+constexpr auto kUsbRouteHold = std::chrono::seconds(3);
+constexpr auto kFallbackRouteTtl = std::chrono::seconds(5);
+
+bool is_usb_phone(const PhoneDevice &phone) {
+  return phone.transport == "usb";
+}
+
+bool has_fresh_fallback_host(const PhoneDevice &phone,
+                             std::chrono::steady_clock::time_point now) {
+  return !phone.fallback_host.empty() && phone.fallback_host != phone.host &&
+         phone.fallback_last_seen != std::chrono::steady_clock::time_point{} &&
+         now >= phone.fallback_last_seen &&
+         (now - phone.fallback_last_seen) < kFallbackRouteTtl;
+}
+
+bool apply_fallback_route(PhoneDevice &phone,
+                          std::chrono::steady_clock::time_point now) {
+  if (!is_usb_phone(phone) || !has_fresh_fallback_host(phone, now)) {
+    return false;
+  }
+  phone.host = phone.fallback_host;
+  phone.transport = "wifi";
+  return true;
+}
+
+// Per-source connection preference. "auto" keeps USB primary with Wi-Fi
+// failover, "usb" never leaves the cable, and "wifi" never uses it.
+constexpr const char *kTransportAuto = "auto";
+constexpr const char *kTransportUsb = "usb";
+constexpr const char *kTransportWifi = "wifi";
+
+std::string normalize_transport(const char *value) {
+  if (value && std::strcmp(value, kTransportUsb) == 0) return kTransportUsb;
+  if (value && std::strcmp(value, kTransportWifi) == 0) return kTransportWifi;
+  return kTransportAuto;
+}
+
+bool phone_has_wifi_route(const PhoneDevice &phone,
+                          std::chrono::steady_clock::time_point now) {
+  return !is_usb_phone(phone) || has_fresh_fallback_host(phone, now);
+}
+
+bool phone_matches_transport(const PhoneDevice &phone, const std::string &transport,
+                             std::chrono::steady_clock::time_point now) {
+  if (transport == kTransportUsb) return is_usb_phone(phone);
+  if (transport == kTransportWifi) return phone_has_wifi_route(phone, now);
+  return true;
+}
+
+// Points the phone at the route for the chosen transport. Returns false when
+// the phone cannot be reached that way, so the caller keeps waiting.
+bool apply_transport_preference(PhoneDevice &phone, const std::string &transport,
+                                std::chrono::steady_clock::time_point now) {
+  if (!phone_matches_transport(phone, transport, now)) return false;
+  if (transport == kTransportWifi && is_usb_phone(phone)) {
+    apply_fallback_route(phone, now);
+  }
+  return true;
+}
+
+bool should_accept_phone_beacon(const PhoneDevice *existing,
+                                const PhoneDevice &incoming,
+                                std::chrono::steady_clock::time_point now) {
+  if (existing != nullptr && is_usb_phone(*existing) && !is_usb_phone(incoming) &&
+      now >= existing->last_seen && (now - existing->last_seen) < kUsbRouteHold) {
+    return false;
+  }
+  return true;
+}
+
+bool merge_discovered_phone(PhoneDevice *existing,
+                            PhoneDevice &incoming,
+                            std::chrono::steady_clock::time_point now) {
+  if (!should_accept_phone_beacon(existing, incoming, now)) {
+    // Keep USB as primary while retaining the fresh Wi-Fi host for failover
+    // if USB control or SRT is blocked/unreachable.
+    existing->fallback_host = incoming.host;
+    existing->fallback_last_seen = incoming.last_seen;
+    return false;
+  }
+  if (existing != nullptr && is_usb_phone(incoming)) {
+    if (!is_usb_phone(*existing) && existing->host != incoming.host) {
+      incoming.fallback_host = existing->host;
+      incoming.fallback_last_seen = existing->last_seen;
+    } else if (has_fresh_fallback_host(*existing, now)) {
+      incoming.fallback_host = existing->fallback_host;
+      incoming.fallback_last_seen = existing->fallback_last_seen;
+    }
+  }
+  return true;
+}
+
+#ifndef _WIN32
+struct JoinedMulticastInterface {
+  int ifindex = 0;
+  in_addr address{};
+};
+
+void sync_discovery_multicast_interfaces(SocketHandle socket,
+                                         std::vector<JoinedMulticastInterface> &joined) {
+  std::vector<JoinedMulticastInterface> active;
+  ifaddrs *interfaces = nullptr;
+  if (getifaddrs(&interfaces) == 0) {
+    for (ifaddrs *iface = interfaces; iface != nullptr; iface = iface->ifa_next) {
+      if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_INET) continue;
+      if ((iface->ifa_flags & IFF_LOOPBACK) != 0 || (iface->ifa_flags & IFF_UP) == 0) continue;
+      const unsigned int ifindex = iface->ifa_name ? if_nametoindex(iface->ifa_name) : 0u;
+      if (ifindex == 0u) continue;
+      const in_addr addr = reinterpret_cast<sockaddr_in *>(iface->ifa_addr)->sin_addr;
+      const bool seen = std::any_of(active.begin(), active.end(), [&](const auto &item) {
+        return item.ifindex == static_cast<int>(ifindex);
+      });
+      if (!seen) {
+        active.push_back(JoinedMulticastInterface{static_cast<int>(ifindex), addr});
+      }
+    }
+    freeifaddrs(interfaces);
+  }
+
+  // Drop memberships for vanished adapters first so Linux never accumulates
+  // stale mc_list entries and hits ENOBUFS after repeated tether reconnects.
+  for (auto it = joined.begin(); it != joined.end();) {
+    const bool still_active = std::any_of(active.begin(), active.end(), [&](const auto &item) {
+      return item.ifindex == it->ifindex;
+    });
+    if (!still_active) {
+      ip_mreqn drop_req = {};
+      drop_req.imr_multiaddr.s_addr = inet_addr(kDiscoveryMulticastAddress);
+      drop_req.imr_address = it->address;
+      drop_req.imr_ifindex = it->ifindex;
+      setsockopt(socket, IPPROTO_IP, IP_DROP_MEMBERSHIP, &drop_req, sizeof(drop_req));
+      it = joined.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  for (const auto &iface : active) {
+    const bool already_joined = std::any_of(joined.begin(), joined.end(), [&](const auto &item) {
+      return item.ifindex == iface.ifindex;
+    });
+    if (already_joined) continue;
+    ip_mreqn add_req = {};
+    add_req.imr_multiaddr.s_addr = inet_addr(kDiscoveryMulticastAddress);
+    add_req.imr_address = iface.address;
+    add_req.imr_ifindex = iface.ifindex;
+    if (setsockopt(socket, IPPROTO_IP, IP_ADD_MEMBERSHIP, &add_req, sizeof(add_req)) == 0 ||
+        errno == EADDRINUSE) {
+      joined.push_back(iface);
+    }
+  }
+}
+#else
+void sync_discovery_multicast_interfaces(SocketHandle socket,
+                                         std::vector<std::string> &joined) {
+  std::vector<std::string> active;
+  for (const std::string &address : local_ipv4_addresses()) {
+    if (address == "0.0.0.0") continue;
+    if (std::find(active.begin(), active.end(), address) == active.end()) {
+      active.push_back(address);
+    }
+  }
+  for (auto it = joined.begin(); it != joined.end();) {
+    if (std::find(active.begin(), active.end(), *it) == active.end()) {
+      in_addr iface_addr = {};
+      if (inet_pton(AF_INET, it->c_str(), &iface_addr) == 1) {
+        ip_mreq drop_req = {};
+        drop_req.imr_multiaddr.s_addr = inet_addr(kDiscoveryMulticastAddress);
+        drop_req.imr_interface = iface_addr;
+        setsockopt(socket, IPPROTO_IP, IP_DROP_MEMBERSHIP,
+                   reinterpret_cast<const char *>(&drop_req), sizeof(drop_req));
+      }
+      it = joined.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (const std::string &address : active) {
+    if (std::find(joined.begin(), joined.end(), address) != joined.end()) continue;
+    in_addr iface_addr = {};
+    if (inet_pton(AF_INET, address.c_str(), &iface_addr) != 1) continue;
+    ip_mreq add_req = {};
+    add_req.imr_multiaddr.s_addr = inet_addr(kDiscoveryMulticastAddress);
+    add_req.imr_interface = iface_addr;
+    if (setsockopt(socket, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                   reinterpret_cast<const char *>(&add_req), sizeof(add_req)) == 0 ||
+        WSAGetLastError() == WSAEADDRINUSE) {
+      joined.push_back(address);
+    }
+  }
+}
+#endif
+
+class PhoneDiscoveryReceiver {
+ public:
+  static constexpr const char *kAutoPhoneId = "auto";
+
+  // Process-wide refcounted singleton (AGENTS.md rule 8: one camera failure
+  // must not interrupt another). Previously each OpenStreamSource owned a
+  // PhoneDiscoveryReceiver that bound the discovery UDP port; the second source failed to
+  // bind and its devices()/select() stayed empty, breaking multi-camera.
+  // Now all sources share one Core: first start() binds, last stop() joins.
+  // Per-source filtering is preserved via select(source_instance_id).
+  // SO_REUSEADDR (+SO_REUSEPORT where available) is set defensively so a
+  // stale socket does not block rebinding after a crash.
+  void start() {
+    // First acquirer binds; join any stale worker outside the lock before
+    // launching so we never assign over a joinable std::thread (terminate).
+    Core &core = shared_core();
+    std::thread stale;
+    bool need_launch = false;
+    {
+      std::lock_guard<std::mutex> lock(core.mutex);
+      if (++core.refcount == 1) {
+        if (core.worker.joinable()) {
+          stale = std::move(core.worker);
+        }
+        core.running = true;
+        need_launch = true;
+      }
+    }
+    if (stale.joinable()) stale.join();
+    if (need_launch) {
+      std::lock_guard<std::mutex> lock(core.mutex);
+      if (!core.worker.joinable() && core.running.load()) {
+        core.worker = std::thread(&PhoneDiscoveryReceiver::run_shared, &core);
+      }
+    }
+  }
+
+  void stop() {
+    Core &core = shared_core();
+    std::thread to_join;
+    {
+      std::lock_guard<std::mutex> lock(core.mutex);
+      if (core.refcount == 0) {
+        return;
+      }
+      if (--core.refcount == 0) {
+        core.running = false;
+        if (core.worker.joinable()) {
+          to_join = std::move(core.worker);
+        }
+      }
+    }
+    // Join outside the mutex: the worker locks it briefly for prune/insert.
+    if (to_join.joinable()) {
+      to_join.join();
+    }
+  }
+
+  std::vector<PhoneDevice> devices() {
+    Core &core = shared_core();
+    std::lock_guard<std::mutex> lock(core.mutex);
+    pruneExpiredLocked(core);
+    std::vector<PhoneDevice> snapshot;
+    snapshot.reserve(core.devices_.size());
+    for (const auto &entry : core.devices_) {
+      snapshot.push_back(entry.second);
+    }
+    std::sort(snapshot.begin(), snapshot.end(), [](const PhoneDevice &lhs, const PhoneDevice &rhs) {
+      if (lhs.busy != rhs.busy) {
+        return !lhs.busy;
+      }
+      if (lhs.name != rhs.name) {
+        return lhs.name < rhs.name;
+      }
+      return lhs.instance_id < rhs.instance_id;
+    });
+    return snapshot;
+  }
+
+  std::optional<PhoneDevice> select(const std::string &selected_id,
+                                    const std::string &source_instance_id,
+                                    const std::string &transport,
+                                    const std::string &deprioritized_id = "") {
+    Core &core = shared_core();
+    std::lock_guard<std::mutex> lock(core.mutex);
+    pruneExpiredLocked(core);
+    const auto now = std::chrono::steady_clock::now();
+    const auto route = [&](PhoneDevice phone) -> std::optional<PhoneDevice> {
+      if (!apply_transport_preference(phone, transport, now)) return std::nullopt;
+      return phone;
+    };
+    if (selected_id.empty() || selected_id == kAutoPhoneId) {
+      std::optional<PhoneDevice> deprioritized;
+      for (const auto &entry : core.devices_) {
+        // Automatic mode is phone initiated: an OBS source may only adopt a
+        // phone that explicitly advertised this source as its reservation.
+        // This prevents a default source from randomly grabbing a nearby
+        // available phone.
+        if (entry.second.reserved_by != source_instance_id) {
+          continue;
+        }
+        auto phone = route(entry.second);
+        if (!phone.has_value()) continue;
+        if (entry.second.instance_id == deprioritized_id) {
+          deprioritized = std::move(phone);
+          continue;
+        }
+        return phone;
+      }
+      return deprioritized;
+    }
+
+    const auto found = core.devices_.find(selected_id);
+    if (found == core.devices_.end() ||
+        (found->second.busy && found->second.reserved_by != source_instance_id)) {
+      return std::nullopt;
+    }
+    return route(found->second);
+  }
+
+  static std::vector<std::string> known_hosts() {
+    Core &core = shared_core();
+    std::lock_guard<std::mutex> lock(core.mutex);
+    std::vector<std::string> hosts;
+    for (const auto &entry : core.devices_) hosts.push_back(entry.second.host);
+    return hosts;
+  }
+
+ private:
+  static constexpr auto kDeviceTtl = std::chrono::seconds(5);
+  // Bounded registry per AGENTS.md 3/16: capacity + overflow policy declared.
+  static constexpr size_t kMaxDevices = 64;
+
+  struct Core {
+    std::atomic<bool> running{false};
+    std::thread worker;
+    std::mutex mutex;
+    int refcount = 0;
+    std::map<std::string, PhoneDevice> devices_;
+  };
+
+  static Core &shared_core() {
+    static Core core;
+    return core;
+  }
+
+  static void pruneExpiredLocked(Core &core) {
+    const auto cutoff = std::chrono::steady_clock::now() - kDeviceTtl;
+    for (auto it = core.devices_.begin(); it != core.devices_.end();) {
+      if (it->second.last_seen < cutoff) {
+        it = core.devices_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  static void run_shared(Core *core) {
+    SocketHandle socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (socket == kInvalidSocket) {
+      blog(LOG_WARNING, "[OpenStream] Could not create phone discovery socket");
+      std::lock_guard<std::mutex> lock(core->mutex);
+      core->running = false;
+      return;
+    }
+
+    int reuse = 1;
+    setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&reuse), sizeof(reuse));
+#ifdef SO_REUSEPORT
+    setsockopt(socket, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char *>(&reuse), sizeof(reuse));
+#endif
+#ifdef _WIN32
+    DWORD timeout = 500;
+    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout), sizeof(timeout));
+#else
+    timeval timeout = {};
+    timeout.tv_usec = 500 * 1000;
+    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+
+    sockaddr_in local = {};
+    local.sin_family = AF_INET;
+    local.sin_port = htons(kDiscoveryPort);
+    local.sin_addr.s_addr = INADDR_ANY;
+    if (bind(socket, reinterpret_cast<sockaddr *>(&local), sizeof(local)) != 0) {
+      blog(LOG_WARNING, "[OpenStream] Could not bind phone discovery UDP port");
+      close_socket(socket);
+      std::lock_guard<std::mutex> lock(core->mutex);
+      core->running = false;
+      return;
+    }
+    ip_mreq multicast_request = {};
+    multicast_request.imr_multiaddr.s_addr = inet_addr(kDiscoveryMulticastAddress);
+    multicast_request.imr_interface.s_addr = INADDR_ANY;
+    setsockopt(socket,
+               IPPROTO_IP,
+               IP_ADD_MEMBERSHIP,
+               reinterpret_cast<const char *>(&multicast_request),
+               sizeof(multicast_request));
+#ifdef _WIN32
+    std::vector<std::string> joined_interfaces;
+#else
+    std::vector<JoinedMulticastInterface> joined_interfaces;
+#endif
+    sync_discovery_multicast_interfaces(socket, joined_interfaces);
+    auto last_interface_refresh = std::chrono::steady_clock::now();
+
+    while (core->running.load()) {
+      const auto loop_now = std::chrono::steady_clock::now();
+      if (loop_now - last_interface_refresh >= std::chrono::seconds(3)) {
+        sync_discovery_multicast_interfaces(socket, joined_interfaces);
+        last_interface_refresh = loop_now;
+      }
+      char buffer[4096] = {};
+      sockaddr_in source = {};
+#ifdef _WIN32
+      int source_len = sizeof(source);
+#else
+      socklen_t source_len = sizeof(source);
+#endif
+      const int received =
+          recvfrom(socket,
+                   buffer,
+                   static_cast<int>(sizeof(buffer) - 1),
+                   0,
+                   reinterpret_cast<sockaddr *>(&source),
+                   &source_len);
+      if (received <= 0) {
+        std::lock_guard<std::mutex> lock(core->mutex);
+        pruneExpiredLocked(*core);
+        continue;
+      }
+      std::string payload(buffer, buffer + received);
+      const bool current_protocol = payload.rfind(kPhoneDiscoveryPrefix, 0) == 0;
+      const bool legacy_protocol = payload.rfind(kLegacyPhoneDiscoveryPrefix, 0) == 0;
+      if (!current_protocol && !legacy_protocol) {
+        continue;
+      }
+      const char *prefix = current_protocol ? kPhoneDiscoveryPrefix : kLegacyPhoneDiscoveryPrefix;
+      const std::string json = payload.substr(std::strlen(prefix));
+      const std::string type = json_string_value(json, "type").value_or("");
+      if (type != "dev.shin.phone" && type != "dev.openstream.phone") {
+        continue;
+      }
+      char packet_host[INET_ADDRSTRLEN] = {};
+      inet_ntop(AF_INET, &source.sin_addr, packet_host, sizeof(packet_host));
+      PhoneDevice device;
+      device.name = json_string_value(json, "name").value_or("Android Phone");
+      if (device.name.size() > 128) {
+        device.name.resize(128);
+      }
+      device.instance_id = json_string_value(json, "instanceId").value_or("");
+      if (device.instance_id.size() > 256) {
+        continue;
+      }
+      device.host = packet_host;
+      const std::string advertised_transport = json_string_value(json, "transport").value_or("wifi");
+      device.transport = advertised_transport == "usb" ? "usb" : "wifi";
+      device.hotspot = !is_usb_phone(device) && json_string_value(json, "link").value_or("") == "hotspot";
+      device.port = json_int_value(json, "listenerPort").value_or(-1);
+      device.control_port = json_int_value(json, "controlPort").value_or(-1);
+      if (device.port < 1 || device.port > 65535 ||
+          device.control_port < 1 || device.control_port > 65535) {
+        continue;
+      }
+      if (device.instance_id.empty()) {
+        device.instance_id = device.host + ":" + std::to_string(device.port);
+      }
+      device.latency_ms = std::clamp(
+          json_int_value(json, "latencyMs").value_or(120), kMinLatencyMs, kMaxLatencyMs);
+      device.width = std::clamp(json_int_value(json, "width").value_or(1920), 16, 8192);
+      device.height = std::clamp(json_int_value(json, "height").value_or(1080), 16, 8192);
+      device.fps = std::clamp(json_int_value(json, "fps").value_or(30), 1, 240);
+      device.bitrate_mbps = std::clamp(
+          json_int_value(json, "bitrateMbps").value_or(kDefaultBitrateMbps),
+          kMinBitrateMbps,
+          kMaxBitrateMbps);
+      device.busy = json_bool_value(json, "busy").value_or(false);
+      device.reserved_by = json_string_value(json, "reservedBy").value_or("");
+      device.last_seen = std::chrono::steady_clock::now();
+      bool stored = false;
+      {
+        std::lock_guard<std::mutex> lock(core->mutex);
+        pruneExpiredLocked(*core);
+        const auto existing = core->devices_.find(device.instance_id);
+        PhoneDevice *existing_ptr =
+            existing != core->devices_.end() ? &existing->second : nullptr;
+        if (merge_discovered_phone(existing_ptr, device, device.last_seen)) {
+          // Overflow policy: evict eldest (oldest last_seen) with a warning,
+          // never grow unbounded.
+          if (core->devices_.size() >= kMaxDevices &&
+              existing == core->devices_.end()) {
+            auto eldest = core->devices_.begin();
+            for (auto it = core->devices_.begin(); it != core->devices_.end(); ++it) {
+              if (it->second.last_seen < eldest->second.last_seen) eldest = it;
+            }
+            blog(LOG_WARNING, "[OpenStream] Discovery cap (%zu) reached; evicting %s",
+                 kMaxDevices, eldest->first.c_str());
+            core->devices_.erase(eldest);
+          }
+          core->devices_[device.instance_id] = device;
+          stored = true;
+        }
+      }
+      if (stored) {
+        blog(LOG_INFO,
+             "[OpenStream] Discovered phone %s%s at %s:%d%s",
+             device.name.c_str(),
+             is_usb_phone(device) ? " [USB]" : "",
+             device.host.c_str(),
+             device.port,
+             device.busy ? " (busy)" : "");
+      }
+    }
+
+    close_socket(socket);
+  }
+};
+
+// Capability version is independent of the legacy discovery envelope version.
+std::string receiver_capabilities_json() {
+  const bool hevc = avcodec_find_decoder(AV_CODEC_ID_HEVC) != nullptr;
+  return std::string("{\"version\":1,\"codecs\":[\"video/avc\"") +
+      (hevc ? ",\"video/hevc\"" : "") +
+      "],\"maxWidth\":3840,\"maxHeight\":2160,\"maxFps\":30,\"dynamicRanges\":[\"sdr\"" +
+      (hevc ? ",\"hlg10\"" : "") + "]}";
+}
+
+bool accept_receiver_session(const std::string &response, PhoneDevice &phone) {
+  const auto value = control_json_value(response, "session");
+  if (value.isUndefined()) {
+    phone.session_codec.clear();
+    phone.session_dynamic_range.clear();
+    return true; // Legacy phones remain SDR compatible.
+  }
+  if (!value.isObject()) return false;
+  const std::string session = QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact).toStdString();
+  const auto codec = json_string_value(session, "codec");
+  const auto range = json_string_value(session, "dynamicRange");
+  const auto width = json_int_value(session, "width");
+  const auto height = json_int_value(session, "height");
+  const auto fps = json_int_value(session, "fps");
+  if (!codec || !range || !width || !height || !fps ||
+      *width <= 0 || *width > 3840 || *height <= 0 || *height > 2160 ||
+      *fps <= 0 || *fps > 60 ||
+      ((*width > 1920 || *height > 1080 || *range != "sdr") && *fps > 30) ||
+      (*codec != "video/avc" && *codec != "video/hevc") ||
+      (*codec == "video/hevc" && !avcodec_find_decoder(AV_CODEC_ID_HEVC)) ||
+      (*range != "sdr" && (*range != "hlg10" || *codec != "video/hevc"))) return false;
+  phone.session_codec = *codec;
+  phone.session_dynamic_range = *range;
+  phone.width = *width;
+  phone.height = *height;
+  phone.fps = *fps;
+  return true;
+}
+
+class DiscoveryAdvertiser {
+ public:
+  void start(int listener_port,
+             int latency_ms,
+             int bitrate_mbps,
+             std::string source_name,
+             std::string instance_id,
+             std::string slot_id,
+             std::string slot_label,
+             std::string pairing_url,
+             std::atomic<bool> *busy) {
+    stop();
+    listener_port_ = listener_port;
+    latency_ms_ = latency_ms;
+    bitrate_mbps_ = bitrate_mbps;
+    source_name_ = std::move(source_name);
+    instance_id_ = std::move(instance_id);
+    slot_id_ = std::move(slot_id);
+    slot_label_ = std::move(slot_label);
+    pairing_url_ = std::move(pairing_url);
+    busy_ = busy;
+    stop_requested_ = false;
+    worker_ = std::thread(&DiscoveryAdvertiser::run, this);
+  }
+
+  void stop() {
+    stop_requested_ = true;
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+  }
+
+  void set_source_name(std::string name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    source_name_ = std::move(name);
+  }
+
+  void set_phone_address(const std::string &address) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    phone_address_ = openstream::normalize_direct_host(address);
+  }
+
+ private:
+  // Some hotspots drop broadcast and multicast, so contact the gateway, phones
+  // already heard and the typed address directly. The phone answers the sender.
+  std::vector<std::string> direct_hosts() const {
+    std::vector<std::string> hosts = default_gateways();
+    for (std::string &host : PhoneDiscoveryReceiver::known_hosts()) hosts.push_back(std::move(host));
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!phone_address_.empty()) hosts.push_back(phone_address_);
+    }
+    std::sort(hosts.begin(), hosts.end());
+    hosts.erase(std::unique(hosts.begin(), hosts.end()), hosts.end());
+    return hosts;
+  }
+
+  std::string beacon_payload() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string host = first_pairing_host();
+    std::ostringstream payload;
+    payload << "SHIN/1 {"
+            << "\"type\":\"dev.shin.listener\","
+            << "\"version\":1,"
+            << "\"receiverCapabilities\":" << receiver_capabilities_json() << ","
+            << "\"name\":\"" << json_escape(source_name_) << "\","
+            << "\"instanceId\":\"" << json_escape(instance_id_) << "\","
+            << "\"slotId\":\"" << json_escape(slot_id_) << "\","
+            << "\"slotLabel\":\"" << json_escape(slot_label_) << "\","
+            << "\"host\":\"" << json_escape(host) << "\","
+            << "\"listenerPort\":" << listener_port_ << ","
+            << "\"latencyMs\":" << latency_ms_ << ","
+            << "\"bitrateMbps\":" << bitrate_mbps_ << ","
+            << "\"pairingUrl\":\"" << json_escape(pairing_url_) << "\","
+            << "\"busy\":" << ((busy_ && busy_->load()) ? "true" : "false")
+            << "}";
+    return payload.str();
+  }
+
+  void run() {
+    SocketHandle socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (socket == kInvalidSocket) {
+      blog(LOG_WARNING, "[OpenStream] Could not create discovery UDP socket");
+      return;
+    }
+
+#ifdef _WIN32
+    // A closed port on one device must not make later sends on this socket fail.
+    BOOL report_reset = FALSE;
+    DWORD ignored = 0;
+    constexpr DWORD udp_connection_reset = _WSAIOW(IOC_VENDOR, 12);
+    WSAIoctl(socket, udp_connection_reset, &report_reset, sizeof(report_reset), nullptr, 0,
+             &ignored, nullptr, nullptr);
+#endif
+    int broadcast = 1;
+    setsockopt(socket,
+               SOL_SOCKET,
+               SO_BROADCAST,
+               reinterpret_cast<const char *>(&broadcast),
+               sizeof(broadcast));
+    int ttl = 1;
+    setsockopt(socket,
+               IPPROTO_IP,
+               IP_MULTICAST_TTL,
+               reinterpret_cast<const char *>(&ttl),
+               sizeof(ttl));
+
+    sockaddr_in destination = {};
+    destination.sin_family = AF_INET;
+    destination.sin_port = htons(kDiscoveryPort);
+    sockaddr_in multicast_destination = destination;
+    multicast_destination.sin_addr.s_addr = inet_addr(kDiscoveryMulticastAddress);
+
+    while (!stop_requested_.load()) {
+      const std::string payload = beacon_payload();
+      // Re-enumerate adapters each tick so hot-plugged USB tethering interfaces
+      // immediately receive OBS discovery broadcasts and multicast packets.
+      std::vector<std::string> addresses = discovery_broadcast_addresses();
+      for (std::string &host : direct_hosts()) addresses.push_back(std::move(host));
+      for (const std::string &address : addresses) {
+        destination.sin_addr.s_addr = inet_addr(address.c_str());
+        // Datagram sends never raise SIGPIPE, but keep the same suppression
+        // flags so a future stream-socket reuse cannot reintroduce the crash.
+        sendto(socket,
+               payload.c_str(),
+               static_cast<int>(payload.size()),
+               openstream_socket_send_flags(),
+               reinterpret_cast<sockaddr *>(&destination),
+               sizeof(destination));
+      }
+      bool sent_multicast = false;
+      for (const std::string &local_address : local_ipv4_addresses()) {
+        if (local_address == "0.0.0.0") continue;
+        in_addr iface_addr = {};
+        if (inet_pton(AF_INET, local_address.c_str(), &iface_addr) != 1) continue;
+        if (setsockopt(socket,
+                       IPPROTO_IP,
+                       IP_MULTICAST_IF,
+                       reinterpret_cast<const char *>(&iface_addr),
+                       sizeof(iface_addr)) == 0) {
+          sendto(socket,
+                 payload.c_str(),
+                 static_cast<int>(payload.size()),
+                 openstream_socket_send_flags(),
+                 reinterpret_cast<sockaddr *>(&multicast_destination),
+                 sizeof(multicast_destination));
+          sent_multicast = true;
+        }
+      }
+      if (!sent_multicast) {
+        sendto(socket,
+               payload.c_str(),
+               static_cast<int>(payload.size()),
+               openstream_socket_send_flags(),
+               reinterpret_cast<sockaddr *>(&multicast_destination),
+               sizeof(multicast_destination));
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+
+    close_socket(socket);
+  }
+
+  std::atomic<bool> stop_requested_ = false;
+  mutable std::mutex mutex_;
+  std::thread worker_;
+  int listener_port_ = 9100;
+  int latency_ms_ = 120;
+  int bitrate_mbps_ = kDefaultBitrateMbps;
+  std::string source_name_ = kOpenStreamSourceName;
+  std::string instance_id_;
+  std::string slot_id_;
+  std::string slot_label_ = "Phone Camera";
+  std::string pairing_url_;
+  std::string phone_address_;
+  std::atomic<bool> *busy_ = nullptr;
+};
+

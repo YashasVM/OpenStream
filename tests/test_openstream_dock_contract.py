@@ -9,10 +9,12 @@ from pathlib import Path
 import re
 import unittest
 
+from _helpers import obs_source
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCK = (ROOT / "obs-plugin/src/openstream-dock.cpp").read_text(encoding="utf-8")
-SOURCE = (ROOT / "obs-plugin/src/openstream-source.cpp").read_text(encoding="utf-8")
+SOURCE = obs_source()
 
 
 class OpenStreamPluginContractTests(unittest.TestCase):

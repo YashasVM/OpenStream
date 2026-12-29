@@ -15,6 +15,8 @@ Unified design (prod-ready):
 
 from pathlib import Path
 
+from _helpers import obs_source
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -73,20 +75,20 @@ def test_reservation_model_preserved():
 
 
 def test_obs_discovery_registry_is_bounded():
-    src = read("obs-plugin/src/openstream-source.cpp")
+    src = obs_source()
     assert "kMaxDevices" in src
     assert "Discovery cap" in src
     assert "erase(eldest)" in src
 
 
 def test_reserved_state_names_srt_target():
-    src = read("obs-plugin/src/openstream-source.cpp")
+    src = obs_source()
     assert "Reserved — waiting for SRT media to " in src
     assert "control OK; waiting for media" in src
 
 
 def test_properties_stay_minimal_without_duplication():
-    src = read("obs-plugin/src/openstream-source.cpp")
+    src = obs_source()
     assert '"Test connection"' in src
     assert '"Disconnect / release phone"' in src
     assert '"Zoom"' in src

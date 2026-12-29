@@ -1,10 +1,12 @@
 """Contract between Android status, the OBS dock, and its serial control worker."""
 from pathlib import Path
 
+from _helpers import obs_source
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "obs-plugin/src"
 DOCK = (SRC / "openstream-dock.cpp").read_text(encoding="utf-8")
-SOURCE = (SRC / "openstream-source.cpp").read_text(encoding="utf-8")
+SOURCE = obs_source()
 PRESETS = (SRC / "camera-presets.hpp").read_text(encoding="utf-8")
 SERVER = (ROOT / "android/app/src/main/java/dev/openstream/app/control/CameraControlServer.kt").read_text(encoding="utf-8")
 

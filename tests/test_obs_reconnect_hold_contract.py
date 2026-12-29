@@ -1,12 +1,13 @@
 from pathlib import Path
 
+from _helpers import obs_source
+
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "obs-plugin" / "src" / "openstream-source.cpp"
 
 
 def test_auto_slot_reconnect_hold_is_single_shot_until_media_recovers() -> None:
-    source = SOURCE.read_text(encoding="utf-8")
+    source = obs_source()
 
     assert "bool reconnect_hold_exhausted = false;" in source
     assert "!phone.has_value() || reconnect_hold_exhausted" in source
@@ -33,7 +34,7 @@ def test_auto_slot_reconnect_hold_is_single_shot_until_media_recovers() -> None:
 
 
 def test_reconnect_episode_requires_sustained_decoded_video_per_reopen() -> None:
-    source = SOURCE.read_text(encoding="utf-8")
+    source = obs_source()
 
     assert "constexpr uint64_t kReconnectRecoveryVideoFrames = 30;" in source
     assert "uint64_t decode_packets(OpenStreamSource *ctx," in source
@@ -54,7 +55,7 @@ def test_reconnect_episode_requires_sustained_decoded_video_per_reopen() -> None
 
 
 def test_short_or_flapping_reconnect_attempt_cannot_inherit_old_frame_count() -> None:
-    source = SOURCE.read_text(encoding="utf-8")
+    source = obs_source()
 
     decode_start = source.index("uint64_t decode_packets(OpenStreamSource *ctx,")
     worker_start = source.index("void openstream_worker(", decode_start)
@@ -71,7 +72,7 @@ def test_short_or_flapping_reconnect_attempt_cannot_inherit_old_frame_count() ->
 
 
 def test_reservation_success_does_not_refresh_reconnect_deadline() -> None:
-    source = SOURCE.read_text(encoding="utf-8")
+    source = obs_source()
     selection_start = source.index(
         "while (!ctx->stop_requested.load()) {", source.index('srt_url == "shin:auto"')
     )
@@ -85,7 +86,7 @@ def test_reservation_success_does_not_refresh_reconnect_deadline() -> None:
 
 
 def test_unreserved_phone_never_reaches_active_or_srt_state_on_stop() -> None:
-    source = SOURCE.read_text(encoding="utf-8")
+    source = obs_source()
     auto_start = source.index('if (srt_url == "shin:auto")')
     success_flag = source.index("bool reservation_acquired = false;", auto_start)
     reserve_success = source.index("reservation_acquired = true;", success_flag)
@@ -103,7 +104,7 @@ def test_unreserved_phone_never_reaches_active_or_srt_state_on_stop() -> None:
 
 
 def test_expired_reconnect_phone_is_deprioritized_but_remains_fallback() -> None:
-    source = SOURCE.read_text(encoding="utf-8")
+    source = obs_source()
 
     selector_start = source.index("std::optional<PhoneDevice> select(")
     selector_end = source.index("\n private:", selector_start)

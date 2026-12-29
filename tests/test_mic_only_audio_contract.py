@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from _helpers import block_after, read_text as read
+from _helpers import block_after, obs_source, read_text as read
 
 
 def test_mpegts_muxer_emits_audio_only_pmt_with_audio_pcr() -> None:
@@ -21,7 +21,7 @@ def test_mpegts_muxer_emits_audio_only_pmt_with_audio_pcr() -> None:
 
 
 def test_obs_receiver_supports_audio_only_and_syncs_both_profile_states() -> None:
-    source = read("obs-plugin/src/openstream-source.cpp")
+    source = obs_source()
     assert "apply_mic_only_profile(" in source
     assert "if (!apply_mic_only_profile(" in source
     assert "previous_audio_only" in source

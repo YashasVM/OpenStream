@@ -9,13 +9,26 @@ the acceptance tests lives in test_production_contracts.py).
 """
 
 import json
+import re
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def obs_source() -> str:
+    """openstream-source.cpp with its .inc parts in place, as the compiler sees it."""
+    folder = ROOT / "obs-plugin/src"
+    return re.sub(
+        r'#include "(source-[a-z]+\.inc)"',
+        lambda part: (folder / part.group(1)).read_text(encoding="utf-8"),
+        (folder / "openstream-source.cpp").read_text(encoding="utf-8"),
+    )
+
+
 def read_text(path: str) -> str:
+    if path == "obs-plugin/src/openstream-source.cpp":
+        return obs_source()
     return (ROOT / path).read_text(encoding="utf-8")
 
 
