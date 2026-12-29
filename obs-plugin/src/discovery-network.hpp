@@ -33,10 +33,10 @@ template <class Clock = std::chrono::steady_clock>
 class DiscoveryNetworkCache {
  public:
   template <class Load>
-  std::shared_ptr<const DiscoveryNetwork> get(Load load) {
+  std::shared_ptr<const DiscoveryNetwork> get(Load load, bool refresh = false) {
     std::lock_guard lock(mutex_);
     const auto now = Clock::now();
-    if (!snapshot_ || now >= refresh_at_) {
+    if (refresh || !snapshot_ || now >= refresh_at_) {
       snapshot_ = std::make_shared<const DiscoveryNetwork>(load());
       refresh_at_ = now + std::chrono::seconds(1);
     }

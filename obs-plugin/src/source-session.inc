@@ -10,7 +10,6 @@ struct OpenStreamSource {
   std::string device_name;
   std::string phone_target_hint;
   std::string pairing_hint;
-  std::string pairing_url;
   std::string instance_id;
   std::string slot_id;
   std::string slot_label = "Phone Camera";
@@ -38,6 +37,14 @@ struct OpenStreamSource {
 
   void cancel_playback() {
     std::lock_guard<std::mutex> lock(playback_mutex);
+    if (active_playback) active_playback->cancel();
+  }
+
+  void request_renegotiation() {
+    std::lock_guard<std::mutex> lock(playback_mutex);
+    // Queue replacement uses the same lock. An old request cannot cancel the
+    // replacement queue after the worker clears the flag and reconnects.
+    renegotiate_requested = true;
     if (active_playback) active_playback->cancel();
   }
 
@@ -460,8 +467,7 @@ bool apply_mic_only_profile(OpenStreamSource *ctx, const std::string &host, int 
       obs_source_output_video(ctx->source, nullptr);
     }
     if (trigger_renegotiate && ctx) {
-      ctx->renegotiate_requested = true;
-      ctx->cancel_playback();
+      ctx->request_renegotiation();
     }
     blog(LOG_INFO, "[OpenStream] Phone confirmed stream profile: %s",
          audio_only ? "Audio Only" : "Camera + Audio");

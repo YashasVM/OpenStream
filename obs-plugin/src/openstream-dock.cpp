@@ -2329,8 +2329,8 @@ class OpenStreamDock final : public QWidget {
         source_options_->addWidget(choice);
         ++index;
       }
-      if (auto *choice = source_group_->button(source_index_)) choice->setChecked(true);
     }
+    if (auto *choice = source_group_->button(source_index_)) choice->setChecked(true);
     for (int i = 0; i < static_cast<int>(sources_.size()); ++i) {
       auto *choice = source_group_->button(i);
       if (!choice) continue;

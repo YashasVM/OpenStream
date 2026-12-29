@@ -49,6 +49,15 @@ void test_discovery_snapshot() {
   check(after_tethering->gateways.front() == "192.168.42.1");
   check(after_tethering->multicast_interfaces.front().ifindex == 4);
   check(before_tethering->gateways.empty());
+
+  // Saving pairing settings must pick up a network change during a cache interval.
+  const auto pairing = cache.get([] {
+    openstream::DiscoveryNetwork network;
+    network.local_addresses = {"192.168.43.10"};
+    return network;
+  }, /*refresh=*/true);
+  check(pairing->pairing_host() == "192.168.43.10");
+  check(cache.get(load) == pairing && reads == 2);
 }
 }  // namespace
 

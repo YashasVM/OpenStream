@@ -612,7 +612,6 @@ class DiscoveryAdvertiser {
              std::string instance_id,
              std::string slot_id,
              std::string slot_label,
-             std::string pairing_url,
              std::atomic<bool> *busy) {
     stop();
     listener_port_ = listener_port;
@@ -622,7 +621,7 @@ class DiscoveryAdvertiser {
     instance_id_ = std::move(instance_id);
     slot_id_ = std::move(slot_id);
     slot_label_ = std::move(slot_label);
-    pairing_url_ = std::move(pairing_url);
+    pairing_host_.clear();
     busy_ = busy;
     stop_requested_ = false;
     worker_ = std::thread(&DiscoveryAdvertiser::run, this);
@@ -664,9 +663,14 @@ class DiscoveryAdvertiser {
     return hosts;
   }
 
-  std::string beacon_payload(const openstream::DiscoveryNetwork &network) const {
+  std::string beacon_payload(const openstream::DiscoveryNetwork &network) {
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string host = network.pairing_host();
+    if (host != pairing_host_) {
+      pairing_url_ = pairing_url_for_slot(host, listener_port_, latency_ms_, bitrate_mbps_,
+                                          slot_id_, slot_label_, instance_id_);
+      pairing_host_ = host;
+    }
     std::ostringstream payload;
     payload << "SHIN/1 {"
             << "\"type\":\"dev.shin.listener\","
@@ -781,6 +785,7 @@ class DiscoveryAdvertiser {
   std::string instance_id_;
   std::string slot_id_;
   std::string slot_label_ = "Phone Camera";
+  std::string pairing_host_;
   std::string pairing_url_;
   std::string phone_address_;
   std::atomic<bool> *busy_ = nullptr;

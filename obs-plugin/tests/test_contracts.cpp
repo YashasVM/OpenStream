@@ -65,9 +65,23 @@ int main() {
     openstream::PlaybackQueue<int> queue;
     auto consumer = std::async(std::launch::async, [&] { return queue.take([] { return 0; }); });
     check(consumer.wait_for(milliseconds(20)) == std::future_status::timeout);
+    check(queue.push({3, 0, 0, 1}));
+    check(consumer.wait_for(seconds(1)) == std::future_status::ready && consumer.get()->packet == 3);
+  }
+
+  {
+    using namespace std::chrono;
+    openstream::PlaybackQueue<int> queue;
     check(queue.push({4, 0, 0, 32 * 1024 * 1024}));
-    auto producer = std::async(std::launch::async, [&] { return queue.push({5, 0, 0, 1}); });
-    check(consumer.wait_for(seconds(1)) == std::future_status::ready && consumer.get()->packet == 4);
+    std::promise<void> pushing;
+    auto started = pushing.get_future();
+    auto producer = std::async(std::launch::async, [&] {
+      pushing.set_value();
+      return queue.push({5, 0, 0, 1});
+    });
+    check(started.wait_for(seconds(1)) == std::future_status::ready);
+    check(producer.wait_for(milliseconds(100)) == std::future_status::timeout);
+    check(queue.take([] { return 0; })->packet == 4);
     check(producer.wait_for(seconds(1)) == std::future_status::ready && producer.get());
     queue.close();
     check(!queue.push({6, 0, 0, 1}));

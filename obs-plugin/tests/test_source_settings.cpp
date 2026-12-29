@@ -552,7 +552,64 @@ void test_receiver_session_negotiation() {
     require(!accept_receiver_session(parse_control_json(invalid), phone), "Unsupported session accepted");
 }
 
+void test_renegotiation_cancels_the_current_queue() {
+  using namespace std::chrono;
+  OpenStreamSource context;
+  openstream::PlaybackQueue<PacketPtr> current;
+  openstream::PlaybackQueue<PacketPtr> replacement;
+  std::unique_lock lock(context.playback_mutex);
+  context.active_playback = &current;
+  std::promise<void> requesting;
+  auto started = requesting.get_future();
+  auto control = std::async(std::launch::async, [&] {
+    requesting.set_value();
+    context.request_renegotiation();
+  });
+  require(started.wait_for(seconds(1)) == std::future_status::ready,
+          "Renegotiation request did not start");
+  require(control.wait_for(milliseconds(100)) == std::future_status::timeout,
+          "Renegotiation skipped the playback lock");
+  require(!context.renegotiate_requested.load(), "Renegotiation flag escaped the playback lock");
+  lock.unlock();
+  control.get();
+  require(context.renegotiate_requested.exchange(false), "Renegotiation was not requested");
+  require(!current.push({nullptr, 0, 0, 1}), "Renegotiation left the previous queue open");
+  context.active_playback = &replacement;
+  require(replacement.push({nullptr, 0, 0, 1}), "Renegotiation cancelled the replacement queue");
+  context.active_playback = nullptr;
+}
+
+void test_reservation_retry_survives_discovery_changes() {
+  using namespace std::chrono_literals;
+  ReservationRetries retries;
+  const auto now = ReservationRetries::Clock::time_point{};
+  PhoneDevice first;
+  first.instance_id = "first";
+  first.host = "192.168.42.10";
+  PhoneDevice second = first;
+  second.instance_id = "second";
+  second.host = "192.168.42.20";
+
+  retries.defer(first, now + 500ms);
+  require(retries.next_attempt(first, now + 10ms) == now + 500ms,
+          "Unrelated discovery change bypassed the first phone's retry deadline");
+  require(retries.next_attempt(second, now + 10ms) == now + 10ms,
+          "Different phone was delayed by the first phone's retry deadline");
+  retries.defer(second, now + 510ms);
+  require(retries.next_attempt(first, now + 20ms) == now + 500ms,
+          "A second failure overwrote the first phone's retry deadline");
+
+  auto fallback = first;
+  fallback.host = "192.168.43.10";
+  require(retries.next_attempt(fallback, now + 20ms) == now + 20ms,
+          "An alternate route was delayed by the primary route's retry deadline");
+  require(retries.next_attempt(first, now + 501ms) == now + 501ms,
+          "The first phone remained delayed past its retry deadline");
+}
+
 int main() {
+  test_renegotiation_cancels_the_current_queue();
+  test_reservation_retry_survives_discovery_changes();
   test_usb_route_preference_and_labeling();
   test_reserve_phone_uses_destination_bound_rebind_proof();
   test_hdr_preserves_ten_bit_output();

@@ -1,5 +1,28 @@
 // Part of openstream-source.cpp, included inside its unnamed namespace.
 // The receive loop: wait, reserve, connect, stream, reconnect.
+class ReservationRetries {
+ public:
+  using Clock = std::chrono::steady_clock;
+
+  Clock::time_point next_attempt(const PhoneDevice &phone, Clock::time_point now) {
+    std::erase_if(retry_at_, [now](const auto &entry) { return entry.second <= now; });
+    const auto it = retry_at_.find(key(phone));
+    return it == retry_at_.end() ? now : it->second;
+  }
+
+  void defer(const PhoneDevice &phone, Clock::time_point until) {
+    retry_at_.insert_or_assign(key(phone), until);
+  }
+
+ private:
+  using Target = std::tuple<std::string, std::string, int>;
+  static Target key(const PhoneDevice &phone) {
+    return {phone.instance_id, phone.host, phone.control_port};
+  }
+
+  std::map<Target, Clock::time_point> retry_at_;
+};
+
 void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::string selected_phone_id,
                        std::string connection_transport) {
   avformat_network_init();
@@ -36,6 +59,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     if (srt_url == "shin:auto") {
       std::optional<PhoneDevice> phone;
       bool reservation_acquired = false;
+      ReservationRetries retries;
       set_slot_status(ctx, connection_transport == kTransportUsb    ? "Waiting for USB phone"
                            : connection_transport == kTransportWifi ? "Waiting for Wi-Fi phone"
                                                                     : "Waiting");
@@ -62,19 +86,27 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
         phone = ctx->phone_discovery.select(
             effective_phone_id, ctx->instance_id, connection_transport, deprioritized_phone_id);
         const auto attempt_now = std::chrono::steady_clock::now();
-        if (phone.has_value() && fallback_for_phone_id == phone->instance_id) {
-          // USB-only sources never fail over to the phone's Wi-Fi route.
-          if (connection_transport == kTransportAuto) {
+        auto deadline = !reconnect_phone_id.empty() ? reconnect_deadline
+            : std::chrono::steady_clock::time_point::max();
+        if (phone.has_value()) {
+          if (connection_transport == kTransportAuto && fallback_for_phone_id == phone->instance_id) {
             apply_fallback_route(*phone, attempt_now);
           }
-          fallback_for_phone_id.clear();
-        }
-        if (phone.has_value() && reserve_phone(ctx, *phone)) {
-          reservation_acquired = true;
-          break;
-        }
-        if (phone.has_value() && is_usb_phone(*phone)) {
-          fallback_for_phone_id = phone->instance_id;
+          auto retry_at = retries.next_attempt(*phone, attempt_now);
+          if (retry_at <= attempt_now) {
+            if (fallback_for_phone_id == phone->instance_id) fallback_for_phone_id.clear();
+            if (reserve_phone(ctx, *phone)) {
+              reservation_acquired = true;
+              break;
+            }
+            if (is_usb_phone(*phone)) fallback_for_phone_id = phone->instance_id;
+            const auto delay = std::chrono::milliseconds(reconnect_phone_id.empty() ? 500 : 200);
+            retry_at = std::chrono::steady_clock::now() + delay;
+            retries.defer(*phone, retry_at);
+          }
+          // Discovery changes can select a different endpoint before this
+          // one can retry. Refreshes of the same endpoint keep its deadline.
+          deadline = std::min(deadline, retry_at);
         }
         const char *wait_message = !reconnect_phone_id.empty()
             ? "Waiting for previously connected Android phone"
@@ -83,13 +115,6 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
         if (last_wait_message != wait_message) {
           blog(LOG_INFO, "[OpenStream] %s", wait_message);
           last_wait_message = wait_message;
-        }
-        auto deadline = !reconnect_phone_id.empty() ? reconnect_deadline
-            : std::chrono::steady_clock::time_point::max();
-        if (phone.has_value()) {
-          // A failed reservation can recover without any change in the beacon.
-          const auto retry = std::chrono::milliseconds(reconnect_phone_id.empty() ? 500 : 200);
-          deadline = std::min(deadline, std::chrono::steady_clock::now() + retry);
         }
         ctx->phone_discovery.wait_for_selection(ctx->stop_requested, selection_generation, deadline);
       }

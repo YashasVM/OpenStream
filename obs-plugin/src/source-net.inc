@@ -261,11 +261,7 @@ openstream::DiscoveryNetwork read_discovery_network() {
   return network;
 }
 
-std::shared_ptr<const openstream::DiscoveryNetwork> discovery_network() {
+std::shared_ptr<const openstream::DiscoveryNetwork> discovery_network(bool refresh = false) {
   static openstream::DiscoveryNetworkCache<> cache;
-  return cache.get(read_discovery_network);
-}
-
-std::string first_pairing_host() {
-  return discovery_network()->pairing_host();
+  return cache.get(read_discovery_network, refresh);
 }

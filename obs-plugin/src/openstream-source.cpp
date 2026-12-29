@@ -55,6 +55,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 #include <algorithm>
@@ -151,7 +152,6 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   std::string instance_id;
   std::string slot_id;
   std::string slot_label;
-  std::string pairing_url;
   std::string selected_phone_id;
   std::string connection_transport;
   {
@@ -166,7 +166,6 @@ void openstream_start_worker(OpenStreamSource *ctx) {
     instance_id = ctx->instance_id;
     slot_id = ctx->slot_id;
     slot_label = ctx->slot_label;
-    pairing_url = ctx->pairing_url;
     selected_phone_id = ctx->selected_phone_id.empty()
                             ? PhoneDiscoveryReceiver::kAutoPhoneId
                             : ctx->selected_phone_id;
@@ -217,7 +216,6 @@ void openstream_start_worker(OpenStreamSource *ctx) {
                        instance_id,
                        slot_id,
                        slot_label,
-                       pairing_url,
                          &ctx->slot_busy);
   }
   ctx->worker = std::thread(openstream_worker, ctx, srt_url, selected_phone_id,
@@ -227,6 +225,7 @@ void openstream_start_worker(OpenStreamSource *ctx) {
 void openstream_update(void *data, obs_data_t *settings) {
   auto *ctx = static_cast<OpenStreamSource *>(data);
   ctx->discovery.set_phone_address(obs_data_get_string(settings, "phone_address"));
+  const auto pairing_host = discovery_network(/*refresh=*/true)->pairing_host();
   bool should_start = false;
   bool audio_only_changed = false;
   bool next_audio_only = false;
@@ -297,13 +296,9 @@ void openstream_update(void *data, obs_data_t *settings) {
               "?mode=listener&latency=" + std::to_string(ctx->latency_ms)
         : "shin:auto";
     obs_data_set_string(settings, "srt_url", ctx->srt_url.c_str());
-    ctx->pairing_url = pairing_url_for_slot(first_pairing_host(),
-                                            ctx->listener_port,
-                                            ctx->latency_ms,
-                                            ctx->bitrate_mbps,
-                                            ctx->slot_id,
-                                            ctx->slot_label,
-                                            ctx->instance_id);
+    const auto pairing_url = pairing_url_for_slot(pairing_host, ctx->listener_port, ctx->latency_ms,
+                                                   ctx->bitrate_mbps, ctx->slot_id, ctx->slot_label,
+                                                   ctx->instance_id);
     ctx->pairing_hint = "Open OpenStream on your phone, choose " + ctx->slot_label +
                         ", and connect over Wi-Fi or USB tethering. Pairing URL is in Advanced.";
     const std::vector<PhoneDevice> phones = ctx->phone_discovery.devices();
@@ -330,7 +325,7 @@ void openstream_update(void *data, obs_data_t *settings) {
     obs_data_set_string(settings, "slot_status", ctx->slot_status.c_str());
     obs_data_set_string(settings, "phone_target_hint", ctx->phone_target_hint.c_str());
     obs_data_set_string(settings, "pairing_hint", ctx->pairing_hint.c_str());
-    obs_data_set_string(settings, "pairing_url", ctx->pairing_url.c_str());
+    obs_data_set_string(settings, "pairing_url", pairing_url.c_str());
     should_start = ctx->enabled;
   }
   if (audio_only_changed && active_phone_for_mic.has_value()) {
