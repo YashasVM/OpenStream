@@ -1011,6 +1011,8 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   };
   BufferRefPtr cached_hw_frames_ctx(nullptr);
   std::unique_ptr<AVPixelFormat, decltype(&av_free)> cached_formats(nullptr, av_free);
+  int transfer_width = 0;
+  int transfer_height = 0;
   AVHWDeviceType reported_device = AV_HWDEVICE_TYPE_NONE;
   int consecutive_hw_errors = 0;
   constexpr int kHwFallbackErrorThreshold = 3;
@@ -1117,14 +1119,35 @@ uint64_t decode_packets(OpenStreamSource *ctx,
           (video_hw_state && video_hw_state->hw_active && video_hw_state->hw_negotiated &&
            frame->format == video_hw_state->hw_pix_fmt)) {
         const AVPixelFormat transfer_fmt = select_hw_transfer_format(frame.get());
-        av_frame_unref(sw_frame.get());
+        int transfer_res = AVERROR(EINVAL);
         if (transfer_fmt != AV_PIX_FMT_NONE) {
-          sw_frame->format = transfer_fmt;
+          const auto *pool = reinterpret_cast<const AVHWFramesContext *>(frame->hw_frames_ctx->data);
+          transfer_res = 0;
+          if (sw_frame->format != transfer_fmt || transfer_width != pool->width ||
+              transfer_height != pool->height || !av_frame_is_writable(sw_frame.get())) {
+            av_frame_unref(sw_frame.get());
+            sw_frame->format = transfer_fmt;
+            transfer_width = pool->width;
+            transfer_height = pool->height;
+            sw_frame->width = transfer_width;
+            sw_frame->height = transfer_height;
+            transfer_res = av_frame_get_buffer(sw_frame.get(), 0);
+          }
+          if (transfer_res >= 0) {
+            // Transfer into the full hardware surface, then expose the visible
+            // dimensions just as FFmpeg does for an unallocated destination.
+            sw_frame->width = transfer_width;
+            sw_frame->height = transfer_height;
+            transfer_res = av_hwframe_transfer_data(sw_frame.get(), frame.get(), 0);
+            sw_frame->width = frame->width;
+            sw_frame->height = frame->height;
+            // Copy this frame's properties without accumulating side data or
+            // tags from previous frames on the retained pixel buffer.
+            while (sw_frame->nb_side_data > 0)
+              av_frame_remove_side_data(sw_frame.get(), sw_frame->side_data[0]->type);
+            av_dict_free(&sw_frame->metadata);
+          }
         }
-        const int transfer_res =
-            transfer_fmt == AV_PIX_FMT_NONE
-                ? AVERROR(EINVAL)
-                : av_hwframe_transfer_data(sw_frame.get(), frame.get(), 0);
         if (transfer_res < 0 || av_frame_copy_props(sw_frame.get(), frame.get()) < 0) {
           av_frame_unref(sw_frame.get());
           av_frame_unref(frame.get());
@@ -1144,7 +1167,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
             (keyframe_candidate_pts != AV_NOPTS_VALUE &&
              frame_to_output->pts == keyframe_candidate_pts);
         if (!verified_keyframe) {
-          if (frame_to_output == sw_frame.get()) av_frame_unref(sw_frame.get());
           av_frame_unref(frame.get());
           continue;
         }
@@ -1157,7 +1179,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       const auto timestamp = presentation(frame.get(), video_time_base,
                                           MediaClock::Stream::Video, now_ns);
       if (!timestamp) {
-        if (frame_to_output == sw_frame.get()) av_frame_unref(sw_frame.get());
         av_frame_unref(frame.get());
         continue;
       }
@@ -1165,9 +1186,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       if (last_video_out_ns != 0 && out_timestamp_ns <= last_video_out_ns) {
         const uint64_t nudged = last_video_out_ns + 1'000'000ULL;
         if (nudged > now_ns + 40'000'000ULL) {
-          if (frame_to_output == sw_frame.get()) {
-            av_frame_unref(sw_frame.get());
-          }
           av_frame_unref(frame.get());
           continue;
         }
@@ -1193,9 +1211,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         } else if (video_frames_output % 300 == 0) {
           queue_clock_sync(ctx, false);
         }
-      }
-      if (frame_to_output == sw_frame.get()) {
-        av_frame_unref(sw_frame.get());
       }
       av_frame_unref(frame.get());
     }
