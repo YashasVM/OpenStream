@@ -300,7 +300,7 @@ class MainActivity : Activity() {
     @Volatile private var lastLearnedBitrate: Int? = null
     @Volatile private var lastUnifiedKeyframeNs: Long = 0L
     @Volatile private var forceAvcForPeer = false
-    private val codecNegotiationGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val listenerNegotiationGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile private var adaptationPending = false
     @Volatile private var adaptiveFeedback = ""
     private val adaptationWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -2944,26 +2944,26 @@ class MainActivity : Activity() {
             streamClient.requiredPeerAddress = null
             // On a hotspot without internet, the video has to be sent over the network OBS is on.
             val networkHandle = LocalNetworks(this).handleForLocal(localAddress)
-            val networkChanged = streamClient.networkHandle != networkHandle
-            streamClient.networkHandle = networkHandle
             val peerLacksHevc = streamConfig.codecPreference == dev.openstream.app.encoder.CodecPreference.HevcSdr &&
                 !ReceiverCapabilities.supportsCodec(capabilities, "video/hevc")
-            var restartPendingListener = networkChanged && phoneServerRunning && !phoneConnected
-            if (forceAvcForPeer != peerLacksHevc) {
-                forceAvcForPeer = peerLacksHevc
-                synchronized(callerLifecycleLock) {
-                    codecNegotiationGeneration.incrementAndGet()
+            synchronized(callerLifecycleLock) {
+                val networkChanged = streamClient.networkHandle != networkHandle
+                streamClient.networkHandle = networkHandle
+                var restartPendingListener = networkChanged
+                if (forceAvcForPeer != peerLacksHevc) {
+                    forceAvcForPeer = peerLacksHevc
                     if (activeTargetName == null) {
                         encoder.stop()
                         encoder = createVideoEncoder(activeStreamBitrate)
-                        restartPendingListener = phoneServerRunning && !phoneConnected
+                        restartPendingListener = true
                     }
                 }
-            }
-            // Restart a pending SRT listener so it uses the network OBS is on and
-            // its native MPEG-TS PMT matches the negotiated codec.
-            if (restartPendingListener) {
-                streamClient.disconnect()
+                // Cancel the pending accept so the replacement can bind on the selected route
+                // while OBS is still attempting its first SRT handshake.
+                if (restartPendingListener && phoneServerRunning && !phoneConnected) {
+                    listenerNegotiationGeneration.incrementAndGet()
+                    streamClient.disconnect()
+                }
             }
             return true
         }
@@ -3080,14 +3080,14 @@ class MainActivity : Activity() {
                         capturedClient.requiredPeerAddress = route.targetAddress
                     }
                     val listenUrl = "srt://0.0.0.0:${loopPort}?mode=listener&latency=${loopConfig.latencyMs}"
+                    var negotiationGen = 0L
                     val listenResult = runCatching {
-                        val (resolvedMime, negotiationGen) = uiForLoop?.let { ui ->
+                        val resolvedMime = uiForLoop?.let { ui ->
                             synchronized(ui.callerLifecycleLock) {
-                                val gen = ui.codecNegotiationGeneration.get()
-                                val mime = ui.encoder.resolvedCodecMime().also { ui.activeSessionMime = it }
-                                mime to gen
+                                negotiationGen = ui.listenerNegotiationGeneration.get()
+                                ui.encoder.resolvedCodecMime().also { ui.activeSessionMime = it }
                             }
-                        } ?: ("video/avc" to 0L)
+                        } ?: "video/avc"
                         capturedClient.listen(
                             url = listenUrl,
                             codecMime = resolvedMime,
@@ -3096,7 +3096,7 @@ class MainActivity : Activity() {
                             fps = loopConfig.fps,
                             audioOnly = loopMicOnly,
                             shouldContinue = {
-                                uiForLoop == null || uiForLoop.codecNegotiationGeneration.get() == negotiationGen
+                                uiForLoop == null || uiForLoop.listenerNegotiationGeneration.get() == negotiationGen
                             },
                         )
                         if (!isListenerActiveOrRetained(generation)) {
@@ -3174,7 +3174,9 @@ class MainActivity : Activity() {
                         }
                     }
 
-                    val startupError = listenResult.exceptionOrNull()
+                    val renegotiating = uiForLoop != null &&
+                        uiForLoop.listenerNegotiationGeneration.get() != negotiationGen
+                    val startupError = listenResult.exceptionOrNull()?.takeUnless { renegotiating }
                     val uiAfter = activeUiInstance
                     if (startupError != null && isListenerActiveOrRetained(generation)) {
                         Log.w("OpenStream", "OBS listener attempt failed", startupError)

@@ -45,6 +45,7 @@ HARNESS_PRELUDE = r"""
 #include <net/if.h>
 #include <netdb.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #include <srt/srt.h>
 #define OPENSTREAM_HAVE_LIBSRT 1
 typedef int64_t jlong;
@@ -76,6 +77,7 @@ int rejectReason = SRT_REJ_BADSECRET;
 int addressCount = 1;
 std::function<int(SRTSOCKET)> connectHook = [](SRTSOCKET) { return 0; };
 std::function<void()> dnsHook = [] {};
+std::function<void()> bindHook = [] {};
 
 void touch(SRTSOCKET socket) {
   std::lock_guard<std::mutex> lock(fakeMutex);
@@ -149,7 +151,10 @@ int srt_epoll_add_usock(int, SRTSOCKET, const int *) { return SRT_ERROR; }
 int srt_epoll_uwait(int, SRT_EPOLL_EVENT *, int, int64_t) { return SRT_ERROR; }
 int srt_epoll_remove_usock(int, SRTSOCKET) { return 0; }
 int srt_epoll_release(int) { return 0; }
-int srt_bind(SRTSOCKET, const struct sockaddr *, int) { return SRT_ERROR; }
+int srt_bind(SRTSOCKET, const struct sockaddr *, int) {
+  bindHook();
+  return 0;
+}
 int srt_bind_acquire(SRTSOCKET, UDPSOCKET) { return SRT_ERROR; }
 int srt_getsockname(SRTSOCKET, struct sockaddr *, int *) { return SRT_ERROR; }
 int srt_listen(SRTSOCKET, int) { return SRT_ERROR; }
@@ -340,6 +345,49 @@ int main() {
   assert(closes[socketG] == 0);
   sender.disconnect();
   assert(closes[socketG] == 1);
+
+  // 7. A listener that moves to another network waits until libsrt lets go of
+  // the old UDP socket. Binding earlier would silently reuse the old network.
+  // Reconnecting on the same network must not wait.
+  sockaddr_in held{};
+  held.sin_family = AF_INET;
+  held.sin_addr.s_addr = INADDR_ANY;
+  const int holder = ::socket(AF_INET, SOCK_DGRAM, 0);
+  assert(::bind(holder, reinterpret_cast<sockaddr *>(&held), sizeof held) == 0);
+  socklen_t heldLength = sizeof held;
+  assert(::getsockname(holder, reinterpret_cast<sockaddr *>(&held), &heldLength) == 0);
+  std::atomic<bool> released{false};
+  std::atomic<int> binds{0};
+  std::atomic<bool> boundWhileHeld{false};
+  bindHook = [&] { ++binds; boundWhileHeld = !released; };
+  const std::string listenUrl = "srt://0.0.0.0:" + std::to_string(ntohs(held.sin_port)) + "?mode=listener";
+  sender.advanceLifecycleGeneration(10);
+  std::thread release([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    released = true;
+    ::close(holder);
+  });
+  sender.listen(listenUrl + "&nethandle=7", 10);  // the fake listener never accepts
+  release.join();
+  assert(binds == 1 && !boundWhileHeld);
+
+  const int lingering = ::socket(AF_INET, SOCK_DGRAM, 0);
+  assert(::bind(lingering, reinterpret_cast<sockaddr *>(&held), sizeof held) == 0);
+  released = false;
+  sender.listen(listenUrl + "&nethandle=7", 10);
+  assert(binds == 2 && boundWhileHeld);
+
+  // Cancelling ends the wait without binding.
+  std::thread cancel([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    sender.advanceLifecycleGeneration(11);
+  });
+  const auto waitStarted = std::chrono::steady_clock::now();
+  assert(!sender.listen(listenUrl, 10));
+  cancel.join();
+  assert(binds == 2);
+  assert(std::chrono::steady_clock::now() - waitStarted < std::chrono::seconds(2));
+  ::close(lingering);
 
   assert(useAfterClose == 0);
   for (const auto &[socket, count] : closes) assert(count <= 1);
