@@ -46,7 +46,7 @@ class FrameRateLimiterTest {
     fun changingDeliveryBetweenThirtyAndSixtyTracksThirtyFpsTarget() {
         val timestamps = variableRateTimestamps(listOf(30 to 20, 60 to 20, 30 to 20))
         val outputs = select(timestamps, targetFps = 30)
-        assertCadence(outputs, timestamps, expectedFps = 30)
+        assertCadence(outputs, timestamps, expectedFps = 30.0)
         assertNoBunching(outputs, targetFps = 30)
     }
 
