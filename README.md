@@ -74,13 +74,16 @@ Most Android phone-camera tools cap free users at 480p, charge $40/year for manu
 See the [tested devices](docs/devices.md) for phones checked on real hardware.
 
 ### 1. Install
-- **Windows & Android:** Download the signed APK and Windows OBS installer from [GitHub Releases](https://github.com/YashasVM/OpenStream/releases/latest).
-- **Linux:** Download `openstream-obs-linux-x86_64.tar.gz` from the same page, then install it for your user:
+- **Windows & Android:** Download the v1.7.0 signed APK and Windows OBS installer from [GitHub Releases](https://github.com/YashasVM/OpenStream/releases/tag/v1.7.0).
+- **Linux:** Download `openstream-obs-linux-x86_64.tar.gz` for Ubuntu 24.04 or `openstream-obs-linux-x86_64-ffmpeg8.tar.gz` for Ubuntu 26.04 from the same page. Extract the archive you downloaded, then install it for your user:
   ```bash
+  # Ubuntu 24.04
   tar -xzf openstream-obs-linux-x86_64.tar.gz
+  # Ubuntu 26.04
+  tar -xzf openstream-obs-linux-x86_64-ffmpeg8.tar.gz
   ./openstream-obs-linux-x86_64/install-openstream-plugin-linux.sh
   ```
-  It is built on Ubuntu 24.04. If OBS does not load it on your system, [build it yourself](#building-from-source).
+  Each package is built against the FFmpeg ABI shipped by its Ubuntu version. If OBS does not load it on your system, [build it yourself](#building-from-source).
 
 ### 2. Connect
 1. Open **OpenStream** on each Android phone and grant camera access. Grant microphone access if you want audio.

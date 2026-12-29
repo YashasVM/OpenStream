@@ -314,11 +314,76 @@ jobs:
             artifacts/openstream-obs-linux-x86_64.tar.gz.sha256
           if-no-files-found: error
 
+  obs-plugin-linux-ffmpeg8:
+    name: Build native Linux OBS plugin (Ubuntu 26.04 / FFmpeg 8)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build and verify in clean Ubuntu 26.04 container
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          export OPENSTREAM_VERSION="${RELEASE_TAG#v}"
+          mkdir -p artifacts
+          docker run --rm \
+            -e OPENSTREAM_VERSION \
+            -e OPENSTREAM_PLUGIN_PACKAGE_DIR=/src/artifacts \
+            -v "$GITHUB_WORKSPACE:/src" -w /src \
+            ubuntu:26.04 bash -euc '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                ca-certificates cmake g++ make pkg-config libobs-dev obs-studio xvfb xauth util-linux \
+                libavformat-dev libavcodec-dev libavutil-dev libswscale-dev qt6-base-dev
+              obs --version
+              ./build_plugin_linux.sh
+              ldd obs-plugin/build/openstream-obs.so | tee /tmp/openstream-ldd.txt
+              if grep -F "not found" /tmp/openstream-ldd.txt; then
+                echo "Plugin has unresolved runtime libraries" >&2
+                exit 1
+              fi
+              smoke_dir="$(mktemp -d)"
+              tar -xzf artifacts/openstream-obs-linux-x86_64.tar.gz -C "$smoke_dir"
+              export HOME="$smoke_dir/home"
+              mkdir -p "$HOME"
+              package_dir="$smoke_dir/openstream-obs-linux-x86_64"
+              (cd "$package_dir" && ./install-openstream-plugin-linux.sh)
+              plugin_so="$HOME/.config/obs-studio/plugins/openstream-obs/bin/64bit/openstream-obs.so"
+              test -f "$plugin_so"
+              chown -R nobody "$smoke_dir"
+              obs_status=0
+              runuser -u nobody -- env HOME="$HOME" \
+                timeout 20s xvfb-run -a obs --verbose > "$smoke_dir/obs.log" 2>&1 || obs_status=$?
+              test "$obs_status" -eq 0 || test "$obs_status" -eq 124 || test "$obs_status" -eq 130
+              awk "/Loaded Modules:/{loaded=1} loaded && /openstream-obs[.]so/{found=1} END{exit !found}" "$smoke_dir/obs.log"
+              grep -E "libavformat\.so\.62" /tmp/openstream-ldd.txt
+            '
+          mv artifacts/openstream-obs-linux-x86_64.tar.gz artifacts/openstream-obs-linux-x86_64-ffmpeg8.tar.gz
+          cd artifacts
+          sha256sum openstream-obs-linux-x86_64-ffmpeg8.tar.gz > openstream-obs-linux-x86_64-ffmpeg8.tar.gz.sha256
+
+      - name: Upload Ubuntu 26.04 Linux plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openstream-obs-linux-x86_64-ffmpeg8
+          path: |
+            artifacts/openstream-obs-linux-x86_64-ffmpeg8.tar.gz
+            artifacts/openstream-obs-linux-x86_64-ffmpeg8.tar.gz.sha256
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub release
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [android, obs-plugin, obs-plugin-linux]
+    needs: [android, obs-plugin, obs-plugin-linux, obs-plugin-linux-ffmpeg8]
     permissions:
       contents: write
 
@@ -346,10 +411,13 @@ jobs:
           test -f dist/openstream-obs-windows-x64.zip.sha256
           test -f dist/openstream-obs-linux-x86_64.tar.gz
           test -f dist/openstream-obs-linux-x86_64.tar.gz.sha256
+          test -f dist/openstream-obs-linux-x86_64-ffmpeg8.tar.gz
+          test -f dist/openstream-obs-linux-x86_64-ffmpeg8.tar.gz.sha256
           (cd dist && sha256sum --check openstream-android.apk.sha256)
           (cd dist && sha256sum --check openstream-obs-windows-x64.zip.sha256)
           (cd dist && sha256sum --check openstream-obs-plugin-installer-windows-x64.exe.sha256)
           (cd dist && sha256sum --check openstream-obs-linux-x86_64.tar.gz.sha256)
+          (cd dist && sha256sum --check openstream-obs-linux-x86_64-ffmpeg8.tar.gz.sha256)
 
       - name: Create release
         env:
@@ -363,7 +431,8 @@ jobs:
           case "$TAG_NAME" in
             *-beta.*|*-rc.*) RELEASE_FLAGS=(--prerelease --latest=false) ;;
           esac
-          gh release create "$TAG_NAME" \
+          RELEASE_NOTES="docs/release/${TAG_NAME}.md"
+          GH_RELEASE_ARGS=(
             dist/openstream-android.apk \
             dist/openstream-android.apk.sha256 \
             dist/openstream-obs-plugin-installer-windows-x64.exe \
@@ -372,6 +441,15 @@ jobs:
             dist/openstream-obs-windows-x64.zip.sha256 \
             dist/openstream-obs-linux-x86_64.tar.gz \
             dist/openstream-obs-linux-x86_64.tar.gz.sha256 \
+            dist/openstream-obs-linux-x86_64-ffmpeg8.tar.gz \
+            dist/openstream-obs-linux-x86_64-ffmpeg8.tar.gz.sha256 \
+          )
+          if [[ -f "$RELEASE_NOTES" ]]; then
+            GH_RELEASE_ARGS+=(--notes-file "$RELEASE_NOTES")
+          else
+            GH_RELEASE_ARGS+=(--generate-notes)
+          fi
+          gh release create "$TAG_NAME" "${GH_RELEASE_ARGS[@]}" \
             --target "$RELEASE_COMMIT" \
             --title "OpenStream ${TAG_NAME}" \
-            --generate-notes "${RELEASE_FLAGS[@]}"
+            "${RELEASE_FLAGS[@]}"

@@ -1,4 +1,4 @@
-export const releaseVersion = "v1.6.0";
+export const releaseVersion = "v1.7.0";
 
 const repo = "https://github.com/YashasVM/OpenStream";
 const assets = `${repo}/releases/download/${releaseVersion}`;
@@ -10,6 +10,8 @@ export const links = {
   zip: `${assets}/openstream-obs-windows-x64.zip`,
   linux: `${assets}/openstream-obs-linux-x86_64.tar.gz`,
   linuxSha: `${assets}/openstream-obs-linux-x86_64.tar.gz.sha256`,
+  linuxFfmpeg8: `${assets}/openstream-obs-linux-x86_64-ffmpeg8.tar.gz`,
+  linuxFfmpeg8Sha: `${assets}/openstream-obs-linux-x86_64-ffmpeg8.tar.gz.sha256`,
   license: `${repo}/blob/main/LICENSE`,
   release: `${repo}/releases/tag/${releaseVersion}`,
   repo,
@@ -212,8 +214,10 @@ export const platforms = {
     label: "Linux",
     need: "Linux x86_64 · Native OBS Studio",
     files: [
-      { name: "OBS plugin tarball", desc: "Prebuilt x86_64 package", ext: "tar.gz", href: links.linux, primary: true },
-      { name: "SHA-256 checksum", desc: "Verify package integrity", ext: "sha256", href: links.linuxSha },
+      { name: "Ubuntu 24.04 plugin tarball", desc: "FFmpeg 7 · libavformat 60", ext: "tar.gz", href: links.linux, primary: true },
+      { name: "Ubuntu 24.04 SHA-256 checksum", desc: "Verify package integrity", ext: "sha256", href: links.linuxSha },
+      { name: "Ubuntu 26.04 plugin tarball", desc: "FFmpeg 8 · libavformat 62", ext: "tar.gz", href: links.linuxFfmpeg8 },
+      { name: "Ubuntu 26.04 SHA-256 checksum", desc: "Verify package integrity", ext: "sha256", href: links.linuxFfmpeg8Sha },
     ],
     steps: [
       { title: "Extract the tarball", body: "Close OBS, extract the archive, and open a terminal in that folder." },
