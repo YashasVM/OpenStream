@@ -36,7 +36,7 @@ data class StreamConfig(
             fps = 30,
             bitrate = 12_000_000,
             keyframeIntervalSeconds = 2,
-            latencyMs = 80,
+            latencyMs = ConnectionTarget.DEFAULT_LATENCY_MS,
             codecPreference = CodecPreference.ForceAvc,
             audioSampleRate = 48_000,
             audioChannelCount = 1,

@@ -125,4 +125,6 @@
     <string name="camera_live_title">Streaming your camera</string>
     <string name="camera_live_text">Live to %1$s. Tap to open OpenStream.</string>
     <string name="camera_live_stop">Stop streaming</string>
+    <string name="status_wifi_limits_quality">Wi-Fi is limiting quality</string>
+    <string name="status_network_limits_quality">Network is limiting quality</string>
 </resources>

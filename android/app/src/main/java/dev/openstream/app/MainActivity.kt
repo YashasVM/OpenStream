@@ -303,6 +303,8 @@ class MainActivity : Activity() {
     private val listenerNegotiationGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile private var adaptationPending = false
     @Volatile private var adaptiveFeedback = ""
+    @Volatile private var adaptiveQualityWarning: String? = null
+    @Volatile private var obsRouteUsesWifi: Boolean? = null
     private val adaptationWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val streamLocksLock = Any()
     private var streamWakeLock: PowerManager.WakeLock? = null
@@ -2856,7 +2858,9 @@ class MainActivity : Activity() {
         val thread = Thread({
             var connected = false
             try {
-                streamClient.networkHandle = LocalNetworks(this).handleForHost(target.host)
+                val networks = LocalNetworks(this)
+                obsRouteUsesWifi = networks.usesWifiForHost(target.host)
+                streamClient.networkHandle = networks.handleForHost(target.host)
                 val resolvedMime = synchronized(callerLifecycleLock) {
                     encoder.resolvedCodecMime().also { activeSessionMime = it }
                 }
@@ -2943,7 +2947,9 @@ class MainActivity : Activity() {
             streamClient.requiredInterfaceName = null
             streamClient.requiredPeerAddress = null
             // On a hotspot without internet, the video has to be sent over the network OBS is on.
-            val networkHandle = LocalNetworks(this).handleForLocal(localAddress)
+            val networks = LocalNetworks(this)
+            val networkHandle = networks.handleForLocal(localAddress)
+            obsRouteUsesWifi = networks.usesWifiForLocal(localAddress)
             val peerLacksHevc = streamConfig.codecPreference == dev.openstream.app.encoder.CodecPreference.HevcSdr &&
                 !ReceiverCapabilities.supportsCodec(capabilities, "video/hevc")
             synchronized(callerLifecycleLock) {
@@ -3277,6 +3283,7 @@ class MainActivity : Activity() {
         clearReservation: Boolean = true,
         updateStatus: Boolean = true,
     ) {
+        obsRouteUsesWifi = null
         // Fast, non-blocking section: flip flags on the caller thread so new
         // connects/listens cannot start. Heavy teardown (native disconnect,
         // thread joins, encoder stop) runs off the UI thread per AGENTS.md 6.
@@ -3363,6 +3370,7 @@ class MainActivity : Activity() {
         encoder.stop()
         audioEncoder.stop()
         releaseStreamLocks()
+        adaptiveQualityWarning = null
         if (updateStatus) {
             statusText.text = getString(R.string.status_stopped)
             statusDetail.text = "Camera preview remains active"
@@ -3388,6 +3396,7 @@ class MainActivity : Activity() {
             val initialRate = startingBitrate(abrEnabled)
             if (initialRate < activeStreamBitrate) encoder.setBitrate(initialRate)
         }
+        camera.setDynamicFps(streamConfig.fps)
         camera.faceDetectEnabled = encoder.isRoiSupported
         camera.streamAspectRatio = streamConfig.width.toFloat() / streamConfig.height.coerceAtLeast(1)
         if (startAudio) {
@@ -3722,11 +3731,19 @@ class MainActivity : Activity() {
         adaptationPending = true
         adaptationWorker.execute {
             try {
-                val sample = streamClient.telemetry() ?: run { adaptiveFeedback = "SRT telemetry unavailable"; return@execute }
+                val sample = streamClient.telemetry() ?: run {
+                    adaptiveFeedback = "SRT telemetry unavailable"
+                    adaptiveQualityWarning = null
+                    return@execute
+                }
                 val enabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
                     .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
                 if (adaptiveSession != sample.sessionGeneration) {
                     adaptiveSession = sample.sessionGeneration
+                    adaptiveQualityWarning = null
+                    if (obsRouteUsesWifi == null) {
+                        obsRouteUsesWifi = LocalNetworks(this).links().any { it.isDefault && it.wifi }
+                    }
                     val lowFpsThreshold = when {
                         streamConfig.width >= 1920 -> 1_100_000
                         streamConfig.width >= 1280 -> 550_000
@@ -3768,6 +3785,7 @@ class MainActivity : Activity() {
                     requestKeyframeThrottled(sample.sessionGeneration)
                 }
                 if (!enabled || adaptiveFailed) {
+                    adaptiveQualityWarning = null
                     adaptiveFeedback = if (adaptiveFailed) "Encoder rejected adaptive bitrate" else "Fixed bitrate"
                     return@execute
                 }
@@ -3784,6 +3802,7 @@ class MainActivity : Activity() {
                             val nextFps = decision.targetFps
                             if (nextFps != null && !screenCaptureActive && !streamConfig.requiresUsb) {
                                 camera.setDynamicFps(nextFps)
+                                dynamicScaleSurface?.maxOutputFps = if (nextFps < streamConfig.fps) nextFps else 0
                             }
                             // Feature #3: Preflighted, EGL-paused seamless mid-stream resolution scaling
                             // with automatic rollback if swap or reconfigure fails (never freezes video!).
@@ -3845,6 +3864,17 @@ class MainActivity : Activity() {
                     if (w != streamConfig.width || h != streamConfig.height) " · ${h}p" else ""
                 }.orEmpty()
                 val fpsNote = if (controller.currentTargetFps < streamConfig.fps) " · ${controller.currentTargetFps}fps" else ""
+                val reducedMode = resNote.isNotEmpty() || fpsNote.isNotEmpty()
+                adaptiveQualityWarning = if (reducedMode && !adaptiveFailed &&
+                    !streamConfig.requiresUsb && !screenCaptureActive
+                ) {
+                    val message = getString(if (obsRouteUsesWifi == true) {
+                        R.string.status_wifi_limits_quality
+                    } else {
+                        R.string.status_network_limits_quality
+                    })
+                    message + resNote + fpsNote
+                } else null
                 adaptiveFeedback = String.format(
                     "%.1f Mbps%s%s · RTT %.0f ms · q %.0f ms%s",
                     controller.currentBitrate / 1_000_000.0,
@@ -3868,7 +3898,11 @@ class MainActivity : Activity() {
         if (streamWifiLocks.isEmpty()) {
             val wifi = applicationContext.getSystemService(WifiManager::class.java)
             @Suppress("DEPRECATION")
-            val modes = listOf(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, WifiManager.WIFI_MODE_FULL_HIGH_PERF)
+            val modes = if (Build.VERSION.SDK_INT >= 34) {
+                listOf(WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
+            } else {
+                listOf(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, WifiManager.WIFI_MODE_FULL_HIGH_PERF)
+            }
             streamWifiLocks = modes.mapNotNull { mode ->
                 runCatching {
                     wifi?.createWifiLock(mode, "OpenStream:ObsLive:$mode")
@@ -3889,6 +3923,7 @@ class MainActivity : Activity() {
         if (activeTargetName == null) return
         val stats = streamClient.stats
         val megabits = stats.bytesSent * 8.0 / 1_000_000.0
+        val qualityWarning = adaptiveQualityWarning.takeUnless { micOnlyMode || screenCaptureActive }
 
         if (forceFailure || stats.sendFailures > 0) {
             statusText.text = "Send issue"
@@ -3912,13 +3947,13 @@ class MainActivity : Activity() {
         } else {
             statusText.text = getString(R.string.status_live)
             statusText.setTextColor(getColor(R.color.os_text_primary))
-            setStatusDotColor(R.color.os_live_red)
+            setStatusDotColor(if (qualityWarning != null) R.color.os_warning else R.color.os_live_red)
         }
 
-        statusDetail.text = if (audioSilencedBySystem) {
-            "Microphone silenced by Android privacy switch or another app"
-        } else {
-            String.format(
+        statusDetail.text = when {
+            audioSilencedBySystem -> "Microphone silenced by Android privacy switch or another app"
+            qualityWarning != null && !forceFailure && stats.sendFailures == 0L -> qualityWarning
+            else -> String.format(
                 "%.1f Mb sent, %d errors, %s%s",
                 megabits,
                 stats.sendFailures,

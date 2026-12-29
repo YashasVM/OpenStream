@@ -46,6 +46,8 @@ class DynamicScaleSurface(
     private val outputPaused = AtomicBoolean(false)
     private val flashFramesRemaining = AtomicInteger(0)
     private var consecutiveSwapErrors = 0
+    private var lastOutputPtsNs = 0L
+    @Volatile var maxOutputFps = 0
     @Volatile var onFatalOutputError: ((String) -> Unit)? = null
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
@@ -291,6 +293,17 @@ class DynamicScaleSurface(
             // Always consume incoming camera buffer so Camera2 never stalls even while paused.
             st.updateTexImage()
             if (outputPaused.get() || encoderEglSurface == EGL14.EGL_NO_SURFACE) return
+            val ptsNs = if (sensorUsesRealtimeClock && st.timestamp > 0L) {
+                st.timestamp
+            } else {
+                SystemClock.elapsedRealtimeNanos()
+            }
+            // Camera2 may only offer a range whose upper bound exceeds the target.
+            // Tolerate capture jitter so frames at the requested cadence still pass.
+            val fpsLimit = maxOutputFps
+            if (fpsLimit > 0 && ptsNs > lastOutputPtsNs &&
+                ptsNs - lastOutputPtsNs < 900_000_000L / fpsLimit
+            ) return
             st.getTransformMatrix(texMatrix)
             // Preserve the producer crop and remove any HAL rotation, reflection and GL Y flip.
             // The quad already samples in raw top-left sensor coordinates.
@@ -322,11 +335,6 @@ class DynamicScaleSurface(
                 GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, coordinates)
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             }
-            val ptsNs = if (sensorUsesRealtimeClock && st.timestamp > 0L) {
-                st.timestamp
-            } else {
-                SystemClock.elapsedRealtimeNanos()
-            }
             EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, ptsNs)
             if (!EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)) {
                 val err = EGL14.eglGetError()
@@ -338,6 +346,7 @@ class DynamicScaleSurface(
                 }
             } else {
                 consecutiveSwapErrors = 0
+                lastOutputPtsNs = ptsNs
             }
         } catch (t: Throwable) {
             Log.w(TAG, "GL scaler frame blit skipped: ${t.message}")

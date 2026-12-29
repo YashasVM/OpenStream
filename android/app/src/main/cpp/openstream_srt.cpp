@@ -1891,15 +1891,15 @@ class NativeSender {
     // DSCP AF41 (0x88) maps to 802.11e WMM VI (Video) on Wi-Fi routers for lower
     // channel contention delay under congestion. Leave SRTO_MAXBW at SRT's live
     // default (-1) so SRT's pacer never artificially delays IDR keyframes past
-    // tight 40-80 ms TLPKTDROP deadlines. Keep SRTO_SNDBUF bounded (384 KB for
-    // OBS) so congestion back-pressures into sendMedia() for GOP-clean video
-    // shedding and audio preservation instead of multi-MB blind bufferbloat.
+    // tight TLPKTDROP deadlines. Leave room in the OBS SRT buffer for both
+    // RTT flight bytes and an IDR burst. sendMedia() still bounds excess
+    // backlog for GOP-clean video shedding and audio preservation.
     const int ipTos = 0x88;
     const int lossMaxTtl = isIrl ? 20 : 10;
     const int nakReport = 1;
     const int overheadBw = isIrl ? 35 : 30;
     const int udpSndBuf = isIrl ? 1024 * 1024 : 512 * 1024;
-    const int srtSndBuf = isIrl ? 2 * 1024 * 1024 : 384 * 1024;
+    const int srtSndBuf = isIrl ? 2 * 1024 * 1024 : 768 * 1024;
     srt_setsockopt(socket, 0, SRTO_IPTOS, &ipTos, sizeof ipTos);
     srt_setsockopt(socket, 0, SRTO_LOSSMAXTTL, &lossMaxTtl, sizeof lossMaxTtl);
     srt_setsockopt(socket, 0, SRTO_NAKREPORT, &nakReport, sizeof nakReport);
