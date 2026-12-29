@@ -110,8 +110,7 @@ void CameraOverview::set_all(bool connect) {
       &connect);
 }
 
-void CameraOverview::refresh(const std::vector<obs_source_t *> &sources) {
-  QStringList ids;
+void CameraOverview::refresh(const std::vector<obs_source_t *> &sources, bool render) {
   std::vector<OpenStreamConnectionStatus> states;
   int wireless = 0;
   int enabled = 0;
@@ -119,12 +118,20 @@ void CameraOverview::refresh(const std::vector<obs_source_t *> &sources) {
     return state.receiving && !state.manual && state.phone_transport != "usb";
   };
   for (obs_source_t *source : sources) {
-    ids << QString::fromUtf8(obs_source_get_uuid(source));
     states.push_back(openstream_camera_connection_status(source));
     enabled += states.back().enabled;
     wireless += is_wireless(states.back());
   }
 
+  const int share = shared_video_kbps(budget_->value(), wireless);
+  for (size_t i = 0; i < sources.size(); ++i) {
+    openstream_set_bitrate_limit(sources[i], is_wireless(states[i]) ? share : 0);
+    if (states[i].receiving && !states[i].manual) openstream_request_camera_status(sources[i]);
+  }
+  if (!render) return;
+
+  QStringList ids;
+  for (auto *source : sources) ids << QString::fromUtf8(obs_source_get_uuid(source));
   if (ids != shown_) {
     shown_ = ids;
     labels_.clear();
@@ -142,10 +149,7 @@ void CameraOverview::refresh(const std::vector<obs_source_t *> &sources) {
     }
   }
 
-  const int share = shared_video_kbps(budget_->value(), wireless);
   for (size_t i = 0; i < sources.size(); ++i) {
-    openstream_set_bitrate_limit(sources[i], is_wireless(states[i]) ? share : 0);
-    if (states[i].receiving && !states[i].manual) openstream_request_camera_status(sources[i]);
     const QString text = describe(sources[i], states[i]);
     auto *row = labels_.value(ids[static_cast<qsizetype>(i)]);
     if (row->text() != text) row->setText(text);

@@ -25,9 +25,12 @@ class TimelineTests(unittest.TestCase):
             'settings.value("iso/exportFcpxml", true)',
             "cfg.timeline = timeline_",
             "QUrl::fromLocalFile",
-            "iso_export_status_->setText(export_result_.get())",
+            "iso_export_status_->setText(export_status_)",
         ):
             self.assertIn(token, dock)
+        status = dock[dock.index("void refreshIsoStatus()"):]
+        self.assertLess(status.index("export_status_ = export_result_.get()"),
+                        status.index("if (!dockVisible()) return;"))
         self.assertIn("config_.timeline->elapsed(SessionClock::now())", recorder)
         finish = recorder.index("active_timeline_->finish_clip")
         self.assertLess(recorder.index("trailer_result = av_write_trailer"), finish)
