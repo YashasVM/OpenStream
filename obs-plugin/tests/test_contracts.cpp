@@ -4,6 +4,7 @@
 #include "../src/iso-recorder-utils.hpp"
 #include "../src/iso-video-params.hpp"
 #include "../src/media-clock.hpp"
+#include "../src/smooth-playout.hpp"
 #include "../src/camera-sync.hpp"
 #include "../src/playback-queue.hpp"
 #include "../src/vendor-request-gate.hpp"
@@ -958,5 +959,35 @@ int main() {
     check(backoff.record_failure(10'000'000'000LL) == IsoOpenBackoff::kMaxDelayNs);
     backoff.reset();
     check(backoff.can_attempt(0) && backoff.failures() == 0);
+  }
+
+  // Smooth playout: newest-frame until 500 ms of steady arrivals, then buffered.
+  {
+    constexpr uint64_t ms = 1'000'000ULL;
+    SmoothPlayout playout;
+    uint64_t now = 1'000 * ms, pts = 5'000 * ms;
+    check(!playout.on_frame(now, pts));
+    bool buffered = false;
+    for (int i = 0; i < 14; ++i) buffered = playout.on_frame(now += 33 * ms, pts += 33 * ms);
+    check(!buffered);  // 462 ms in
+    for (int i = 0; i < 3; ++i) buffered = playout.on_frame(now += 33 * ms, pts += 33 * ms);
+    check(buffered);
+    // Ordinary jitter below the hiccup limit keeps it buffered.
+    check(playout.on_frame(now += 90 * ms, pts += 33 * ms));
+    check(playout.on_frame(now += 1 * ms, pts += 33 * ms));
+    // A stall drops back to the newest frame for its whole backlog.
+    check(!playout.on_frame(now += 1'200 * ms, pts += 33 * ms));
+    for (int i = 0; i < 35; ++i) check(!playout.on_frame(now += 2 * ms, pts += 33 * ms));
+    for (int i = 0; i < 20; ++i) buffered = playout.on_frame(now += 33 * ms, pts += 33 * ms);
+    check(buffered);
+    // Lost media and timestamp rewinds also resynchronise.
+    check(!playout.on_frame(now += 33 * ms, pts += 400 * ms));
+    for (int i = 0; i < 20; ++i) buffered = playout.on_frame(now += 33 * ms, pts += 33 * ms);
+    check(buffered);
+    check(!playout.on_frame(now += 33 * ms, pts -= 1'000 * ms));
+    for (int i = 0; i < 20; ++i) buffered = playout.on_frame(now += 33 * ms, pts += 33 * ms);
+    check(buffered);
+    playout.restart();
+    check(!playout.on_frame(now += 33 * ms, pts += 33 * ms));
   }
 }

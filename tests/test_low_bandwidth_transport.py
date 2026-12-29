@@ -197,6 +197,7 @@ def test_obs_low_bandwidth_decoder_and_srt_options():
     assert "avcodec_flush_buffers(" in source
     assert "AV_EF_CAREFUL | AV_EF_BITSTREAM | AV_EF_BUFFER" in source
     assert "obs_source_set_async_unbuffered(ctx->source, true)" in source
+    assert "ctx->source, !smooth_playout.on_frame(now_ns, out_timestamp_ns))" in source
     assert "awaiting_clean_keyframe" in source
     assert "TCP_NODELAY" in source
 

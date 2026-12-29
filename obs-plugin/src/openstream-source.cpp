@@ -26,6 +26,7 @@
 #include "iso-recorder.hpp"
 #include "openstream-control-api.hpp"
 #include "media-clock.hpp"
+#include "smooth-playout.hpp"
 #include "camera-sync.hpp"
 #include "playback-queue.hpp"
 #include "control-json.hpp"
@@ -383,8 +384,8 @@ void *openstream_create(obs_data_t *settings, obs_source_t *source) {
   auto shared = std::make_shared<OpenStreamSource>();
   OpenStreamSource *ctx = shared.get();
   ctx->source = source;
-  // Disable OBS's hidden async video frame buffer (~100-300 ms lag) so every
-  // decoded frame renders on the very next compositor tick for tight mic sync.
+  // Start without OBS's async video buffer so the first frame shows at once.
+  // SmoothPlayout turns it on per session while frames arrive steadily.
   if (ctx->source) {
     obs_source_set_async_unbuffered(ctx->source, true);
   }

@@ -788,8 +788,9 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
   // new segment on the first keyframe carrying complete parameter sets for the
   // new resolution. Drop non-keyframes while waiting for that split point so
   // frames from the new resolution are never mixed into the old container.
-  if (out_ctx_ && pending_resolution_split_) {
-    if (!is_video || !is_keyframe || !local_video_params_.is_ready_to_open()) {
+  // Audio keeps going to the current segment until then.
+  if (out_ctx_ && is_video && pending_resolution_split_) {
+    if (!is_keyframe || !local_video_params_.is_ready_to_open()) {
       av_packet_free(&pkt);
       return;
     }
