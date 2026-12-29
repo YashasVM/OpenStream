@@ -98,19 +98,279 @@ int main() {
     constexpr uint64_t origin = 10'000 * ms;
     check(clock.map(3000 * ms, origin, nullptr, stream) == origin);
     // Even a multi-second rewind must not bypass stale-frame rejection.
+    uint64_t t = 0;
     for (int pts : {2700, 100, 2700}) {
-      check(!clock.map(pts * ms, origin + 10 * ms, nullptr, stream));
-      check(clock.map(3020 * ms, origin + 25 * ms, nullptr, other) == origin + 20 * ms);
-      check(clock.map(3030 * ms, origin + 35 * ms, nullptr, stream) == origin + 30 * ms);
+      t += 40;
+      check(!clock.map(pts * ms, origin + t * ms, nullptr, stream));
+      check(clock.map((3000 + static_cast<int>(t)) * ms, origin + (t + 5) * ms, nullptr, other) ==
+            origin + t * ms);
+      check(clock.map((3010 + static_cast<int>(t)) * ms, origin + (t + 15) * ms, nullptr, stream) ==
+            origin + (t + 10) * ms);
     }
     check(clock.gap_count() == 0);
-    check(!clock.map(2800 * ms, origin + 100 * ms, nullptr, stream));
-    check(!clock.map(2820 * ms, origin + 120 * ms, nullptr, stream));
-    check(clock.map(3130 * ms, origin + 135 * ms, nullptr, other) == origin + 130 * ms);
+    // Late frames while the sibling stream is still healthy on the current
+    // origin (or before the hysteresis hold elapses) must be dropped without
+    // re-anchoring.
+    const uint64_t base_t = t + 100;
+    check(!clock.map(2800 * ms, origin + base_t * ms, nullptr, stream));
+    check(!clock.map(2820 * ms, origin + (base_t + 20) * ms, nullptr, stream));
+    check(clock.map((3000 + static_cast<int>(base_t + 30)) * ms, origin + (base_t + 35) * ms,
+                    nullptr, other) == origin + (base_t + 30) * ms);
+    check(!clock.map(2840 * ms, origin + (base_t + 40) * ms, nullptr, stream));
+    check(clock.gap_count() == 0);
+
+    // Once both streams stop producing healthy frames on the old origin and
+    // lateness persists across kReanchorHoldNs (150 ms), audio and video
+    // re-anchor together once and preserve their relative offset.
+    const uint64_t shift_t = base_t + 200;
+    check(!clock.map(2800 * ms, origin + shift_t * ms, nullptr, stream));
+    check(!clock.map(2850 * ms, origin + (shift_t + 50) * ms, nullptr, stream));
+    check(!clock.map(2900 * ms, origin + (shift_t + 100) * ms, nullptr, stream));
+    check(clock.gap_count() == 0);
     bool gap = false;
-    check(clock.map(2840 * ms, origin + 140 * ms, &gap, stream) == origin + 140 * ms);
+    const auto reanchored =
+        clock.map(2960 * ms, origin + (shift_t + 160) * ms, &gap, stream);
+    check(reanchored && *reanchored == origin + (shift_t + 160) * ms);
     check(gap && clock.gap_count() == 1);
-    check(clock.map(2850 * ms, origin + 155 * ms, nullptr, other) == origin + 150 * ms);
+    check(clock.map(2970 * ms, origin + (shift_t + 175) * ms, nullptr, other) ==
+          origin + (shift_t + 170) * ms);
+  }
+
+  {
+    // Deterministic stall + burst tests (0.3 s, 1 s, and 3 s stalls) and
+    // steady clock drift tests: timestamps given to OBS never fall more than
+    // kMaxLateNs (100 ms) behind now, never go backwards, stay in A/V sync,
+    // and have zero drops/discontinuities in normal jittered playback.
+    using Stream = MediaClock::Stream;
+    constexpr uint64_t ms = 1'000'000ULL;
+    constexpr int64_t kAvOffsetNs = 12'000'000LL;  // audio leads video by 12 ms
+
+    // 1. Normal playback with +/-40 ms deterministic Wi-Fi jitter: zero drops,
+    // zero discontinuities, exact A/V sync.
+    {
+      MediaClock clock;
+      uint64_t obs_base = 100'000 * ms;
+      uint64_t last_v = 0, last_a = 0;
+      const int64_t jitter_pattern[] = {-35, 25, -15, 40, -20, 30, -40, 10};
+      for (int i = 0; i < 300; ++i) {
+        const int64_t pts = static_cast<int64_t>(i) * 20 * static_cast<int64_t>(ms);
+        const int64_t jitter = jitter_pattern[i % 8] * static_cast<int64_t>(ms);
+        const uint64_t now = static_cast<uint64_t>(static_cast<int64_t>(obs_base) + pts + jitter);
+        bool gap_v = false, gap_a = false;
+        const auto v = clock.map(pts, now, &gap_v, Stream::Video);
+        const auto a = clock.map(pts + kAvOffsetNs, now, &gap_a, Stream::Audio);
+        check(v.has_value() && a.has_value());
+        check(!gap_v && !gap_a);
+        check(*v > last_v && *a > last_a);
+        const int64_t av_diff = static_cast<int64_t>(*a) - static_cast<int64_t>(*v);
+        check(std::abs(av_diff - kAvOffsetNs) <= 500'000LL);
+        check(*v + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+        check(*a + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+        last_v = *v;
+        last_a = *a;
+      }
+      check(clock.gap_count() == 0);
+    }
+
+    // 2. Stalls of 0.3 s, 1.0 s, and 3.0 s followed by a fast burst (phone PTS
+    // kept real-time pace during stall): late burst audio/video dropped, zero
+    // premature re-anchors, timestamps bounded behind now, strictly monotonic.
+    for (int stall_ms : {300, 1000, 3000}) {
+      MediaClock clock;
+      const uint64_t obs_base = 100'000 * ms;
+      uint64_t last_v = 0, last_a = 0;
+      auto emit = [&](int64_t pts, uint64_t now, Stream s) -> std::optional<uint64_t> {
+        auto out = clock.map(pts, now, nullptr, s);
+        if (out) {
+          uint64_t &last = (s == Stream::Video) ? last_v : last_a;
+          check(*out > last);
+          check(*out + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+          check(*out <= now + static_cast<uint64_t>(MediaClock::kMaxAheadNs));
+          last = *out;
+        }
+        return out;
+      };
+
+      // 2 s of steady playback before the stall.
+      int64_t t_ms = 0;
+      for (; t_ms < 2000; t_ms += 20) {
+        const auto v = emit(t_ms * ms, obs_base + t_ms * ms, Stream::Video);
+        const auto a = emit(t_ms * ms + kAvOffsetNs, obs_base + t_ms * ms, Stream::Audio);
+        check(v.has_value() && a.has_value());
+      }
+      check(clock.gap_count() == 0);
+
+      // Network stalls for stall_ms, then flushes all buffered packets in a
+      // 15 ms burst.
+      const int64_t stall_end_ms = t_ms + stall_ms;
+      const int burst_steps = stall_ms / 20;
+      int dropped_audio_in_burst = 0;
+      for (int i = 0; i < burst_steps; ++i) {
+        const int64_t pts_ms = t_ms + i * 20;
+        const uint64_t arrival =
+            obs_base + static_cast<uint64_t>(stall_end_ms) * ms +
+            static_cast<uint64_t>((i * 15) / std::max(1, burst_steps)) * ms;
+        emit(pts_ms * ms, arrival, Stream::Video);
+        if (!emit(pts_ms * ms + kAvOffsetNs, arrival, Stream::Audio)) {
+          ++dropped_audio_in_burst;
+        }
+      }
+      check(dropped_audio_in_burst > 0);
+
+      // Live playback resumes after the burst: A/V sync must still hold!
+      int resumed_pairs = 0;
+      for (int i = 1; i <= 50; ++i) {
+        const int64_t live_ms = stall_end_ms + i * 20;
+        const auto v = emit(live_ms * ms, obs_base + live_ms * ms, Stream::Video);
+        const auto a = emit(live_ms * ms + kAvOffsetNs, obs_base + live_ms * ms, Stream::Audio);
+        if (v && a) {
+          check(*a - *v == static_cast<uint64_t>(kAvOffsetNs));
+          ++resumed_pairs;
+        }
+      }
+      check(resumed_pairs == 50);
+      // 0.3 s and 1 s stalls have 0 discontinuities; 3 s (>2 s source_gap)
+      // surfaces at most 1 gap for the whole episode.
+      check(clock.gap_count() <= (stall_ms > 2000 ? 1u : 0u));
+    }
+
+    // 3. Stalls of 0.3 s, 1.0 s, and 3.0 s followed by a burst AND a permanent
+    // +350 ms shift (e.g., SRT buffer expansion / paused encoder clock):
+    // stale burst dropped, re-anchors audio & video together ONCE with
+    // hysteresis, A/V stays synced, strictly monotonic, bounded behind now.
+    for (int stall_ms : {300, 1000, 3000}) {
+      MediaClock clock;
+      const uint64_t obs_base = 200'000 * ms;
+      uint64_t last_v = 0, last_a = 0;
+      auto emit = [&](int64_t pts, uint64_t now, Stream s) -> std::optional<uint64_t> {
+        auto out = clock.map(pts, now, nullptr, s);
+        if (out) {
+          uint64_t &last = (s == Stream::Video) ? last_v : last_a;
+          check(*out > last);
+          check(*out + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+          check(*out <= now + static_cast<uint64_t>(MediaClock::kMaxAheadNs));
+          last = *out;
+        }
+        return out;
+      };
+
+      int64_t pts_ms = 0;
+      for (; pts_ms < 2000; pts_ms += 20) {
+        check(emit(pts_ms * ms, obs_base + pts_ms * ms, Stream::Video).has_value());
+        check(emit(pts_ms * ms + kAvOffsetNs, obs_base + pts_ms * ms, Stream::Audio).has_value());
+      }
+
+      // Stall for stall_ms; phone paused PTS during 350 ms of the stall (or
+      // permanent +350 ms network queue), and bursts the rest over 20 ms.
+      const int64_t permanent_shift_ms = 350;
+      const int64_t obs_after_stall_ms = pts_ms + stall_ms;
+      const int64_t burst_end_pts_ms =
+          std::max(pts_ms, obs_after_stall_ms - permanent_shift_ms);
+      const int burst_steps = static_cast<int>((burst_end_pts_ms - pts_ms) / 20);
+      for (int i = 0; i < burst_steps; ++i) {
+        const int64_t p = pts_ms + i * 20;
+        const uint64_t arrival =
+            obs_base + static_cast<uint64_t>(obs_after_stall_ms) * ms +
+            static_cast<uint64_t>((i * 20) / std::max(1, burst_steps)) * ms;
+        emit(p * ms, arrival, Stream::Video);
+        emit(p * ms + kAvOffsetNs, arrival, Stream::Audio);
+      }
+
+      // Post-burst live packets arrive at real-time pace, permanently 350 ms
+      // behind the old origin -> must re-anchor ONCE after hysteresis!
+      int64_t p = burst_end_pts_ms;
+      uint64_t obs_ms = static_cast<uint64_t>(obs_after_stall_ms + 20);
+      int synced_after = 0;
+      for (int i = 0; i < 60; ++i, p += 20, obs_ms += 20) {
+        const auto v = emit(p * ms, obs_base + obs_ms * ms, Stream::Video);
+        const auto a = emit(p * ms + kAvOffsetNs, obs_base + obs_ms * ms, Stream::Audio);
+        if (v && a) {
+          check(*a - *v == static_cast<uint64_t>(kAvOffsetNs));
+          ++synced_after;
+        }
+      }
+      check(clock.gap_count() == 1);
+      check(synced_after >= 45);
+    }
+
+    // 4. Slow-draining burst (3x real-time) after a 3 s stall: never prematurely
+    // re-anchors mid-burst, never shoots ahead, never goes backwards.
+    {
+      MediaClock clock;
+      const uint64_t obs_base = 300'000 * ms;
+      uint64_t last_v = 0, last_a = 0;
+      for (int t = 0; t < 1000; t += 20) {
+        auto v = clock.map(t * ms, obs_base + t * ms, nullptr, Stream::Video);
+        auto a = clock.map(t * ms + kAvOffsetNs, obs_base + t * ms, nullptr, Stream::Audio);
+        check(v && a);
+        last_v = *v;
+        last_a = *a;
+      }
+      // 3 s stall followed by 1.5 s of 3x catch-up burst (pts advances 60 ms
+      // every 20 ms of wall clock) until catching up to live at t=5500 ms.
+      int64_t pts_ms = 1000;
+      uint64_t obs_ms = 4000;
+      for (; pts_ms < static_cast<int64_t>(obs_ms); pts_ms += 60, obs_ms += 20) {
+        for (int sub = 0; sub < 3; ++sub) {
+          const int64_t p = pts_ms + sub * 20;
+          const uint64_t now = obs_base + (obs_ms + static_cast<uint64_t>(sub * 6)) * ms;
+          if (auto v = clock.map(p * ms, now, nullptr, Stream::Video)) {
+            check(*v > last_v && *v + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now &&
+                  *v <= now + static_cast<uint64_t>(MediaClock::kMaxAheadNs));
+            last_v = *v;
+          }
+          if (auto a = clock.map(p * ms + kAvOffsetNs, now, nullptr, Stream::Audio)) {
+            check(*a > last_a && *a + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now &&
+                  *a <= now + static_cast<uint64_t>(MediaClock::kMaxAheadNs));
+            last_a = *a;
+          }
+        }
+      }
+      check(clock.gap_count() <= 1);
+    }
+
+    // 5. Steady clock drift in BOTH directions (-1000 ppm slower and +1000 ppm
+    // faster over 300 s = 300 ms cumulative drift, plus extreme +/-8000 ppm):
+    // timestamps stay tightly bounded near now, never go backwards, keep A/V
+    // sync, and realistic +/-1000 ppm drift produces zero drops/discontinuities.
+    for (int drift_us_per_sec : {-1000, 1000, -8000, 8000}) {
+      MediaClock clock;
+      const uint64_t obs_base = 500'000 * ms;
+      uint64_t last_v = 0, last_a = 0;
+      const int total_steps = 15'000;  // 300 s at 20 ms cadence
+      int dropped_a = 0;
+      for (int i = 0; i < total_steps; ++i) {
+        const uint64_t wall_ns = static_cast<uint64_t>(i) * 20 * ms;
+        const int64_t drift_ns =
+            (static_cast<int64_t>(i) * 20LL * drift_us_per_sec);
+        const int64_t pts_ns = static_cast<int64_t>(wall_ns) + drift_ns;
+        const uint64_t now = obs_base + wall_ns;
+        const auto v = clock.map(pts_ns, now, nullptr, Stream::Video);
+        const auto a = clock.map(pts_ns + kAvOffsetNs, now, nullptr, Stream::Audio);
+        if (v) {
+          check(*v > last_v);
+          check(*v + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+          check(*v <= now + static_cast<uint64_t>(MediaClock::kMaxAheadNs));
+          last_v = *v;
+        }
+        if (a) {
+          check(*a > last_a);
+          check(*a + static_cast<uint64_t>(MediaClock::kMaxLateNs) >= now);
+          check(*a <= now + static_cast<uint64_t>(MediaClock::kMaxAheadNs));
+          last_a = *a;
+        } else {
+          ++dropped_a;
+        }
+        if (v && a) {
+          const int64_t av_diff = static_cast<int64_t>(*a) - static_cast<int64_t>(*v);
+          check(std::abs(av_diff - kAvOffsetNs) <= 2'000'000LL);
+        }
+      }
+      if (std::abs(drift_us_per_sec) <= 1000) {
+        check(dropped_a == 0);
+        check(clock.gap_count() == 0);
+      }
+    }
   }
 
   {

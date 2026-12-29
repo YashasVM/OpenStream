@@ -1004,8 +1004,14 @@ uint64_t decode_packets(OpenStreamSource *ctx,
                                 MediaClock::Stream kind, uint64_t fallback) -> std::optional<uint64_t> {
     const auto pts = source_timestamp_ns(decoded, time_base);
     if (!pts || *pts < 0) return fallback;
+    const uint64_t now_ns = os_gettime_ns();
+    // If decoding fell behind the PlaybackQueue deadline, advance obs_now_ns
+    // to match the actual output clock so MediaClock never emits timestamps
+    // further behind OBS's real clock than its lateness bound.
+    const uint64_t obs_now_ns =
+        now_ns > delay_ns ? std::max(arrival_ns, now_ns - delay_ns) : arrival_ns;
     bool gap = false;
-    const auto mapped = media_clock.map(*pts, arrival_ns, &gap, kind);
+    const auto mapped = media_clock.map(*pts, obs_now_ns, &gap, kind);
     if (gap) blog(LOG_WARNING, "[OpenStream] Media timestamp discontinuity");
     if (!mapped) return std::nullopt;
     return MediaClock::present(*mapped, delay_ns);
@@ -1027,6 +1033,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   bool quarantine_next_video_packet = false;
   uint64_t decoder_epoch = 0;
   uint64_t last_video_out_ns = 0;
+  uint64_t last_audio_out_ns = 0;
   int64_t keyframe_candidate_pts = AV_NOPTS_VALUE;
   uint64_t audio_clock_ns = 0;
 
@@ -1245,23 +1252,36 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         return AVERROR(EINVAL);
       }
 
-      // Missing AAC timestamps continue from the preceding sample boundary.
+      // Missing AAC timestamps continue from the preceding sample boundary,
+      // clamped so a stall never feeds a stale fallback timestamp to OBS.
+      const uint64_t now_ns = os_gettime_ns();
       const uint64_t frame_duration_ns =
           static_cast<uint64_t>(audio_frame->nb_samples) * 1'000'000'000ULL /
           static_cast<uint64_t>(sample_rate);
-      const auto timestamp = presentation(audio_frame.get(), audio_time_base, MediaClock::Stream::Audio,
-                                          audio_clock_ns ? audio_clock_ns : arrival_ns + delay_ns);
+      uint64_t fallback_ns =
+          audio_clock_ns ? audio_clock_ns : std::max(arrival_ns + delay_ns, now_ns);
+      if (now_ns > fallback_ns &&
+          now_ns - fallback_ns > static_cast<uint64_t>(MediaClock::kMaxLateNs)) {
+        fallback_ns = now_ns;
+      }
+      const auto timestamp = presentation(audio_frame.get(), audio_time_base,
+                                          MediaClock::Stream::Audio, fallback_ns);
       if (!timestamp) {
         av_frame_unref(audio_frame.get());
         continue;
       }
-      audio_clock_ns = *timestamp;
+      const uint64_t out_audio_ns = *timestamp;
+      if (last_audio_out_ns != 0 && out_audio_ns <= last_audio_out_ns) {
+        av_frame_unref(audio_frame.get());
+        continue;
+      }
+      last_audio_out_ns = out_audio_ns;
 
       struct obs_source_audio obs_audio = {};
       obs_audio.samples_per_sec = sample_rate;
       obs_audio.frames = static_cast<uint32_t>(audio_frame->nb_samples);
-      obs_audio.timestamp = audio_clock_ns;
-      audio_clock_ns += frame_duration_ns;
+      obs_audio.timestamp = out_audio_ns;
+      audio_clock_ns = out_audio_ns + frame_duration_ns;
       obs_audio.format = obs_format;
       obs_audio.speakers = speakers;
       for (int i = 0; i < MAX_AV_PLANES && audio_frame->data[i]; i++) {
