@@ -10,7 +10,6 @@ import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
 import dev.openstream.app.stream.SafetyBitrate
-import dev.openstream.app.stream.StreamConfig
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 
@@ -36,131 +35,6 @@ internal fun encoderTuningTiers(
     add(EncoderTuningTier.LOW_LATENCY_AND_COLOR)
     add(EncoderTuningTier.CORE)
 }
-
-/**
- * Returns the maximum bitrate that the configured quality profile can reach via
- * runtime setBitrate() (e.g. OBS raising bitrate without reconfiguring the encoder),
- * so the chosen codec level stays valid across the full session.
- */
-internal fun profileLevelBitrateCeiling(
-    preference: CodecPreference,
-    width: Int,
-    fps: Int,
-    configuredBitrate: Int,
-): Int {
-    val profileCeiling = when {
-        width >= 3840 -> if (preference == CodecPreference.HevcMain10) 40_000_000 else 35_000_000
-        preference == CodecPreference.HevcMain10 -> 20_000_000
-        width >= 1920 -> 25_000_000
-        width >= 1280 -> if (preference == CodecPreference.HevcSdr) 2_500_000 else 5_000_000
-        else -> 1_000_000
-    }
-    // High-FPS (>30) profiles can reach at least 25 Mbps even if initially reserved lower.
-    val fpsFloor = if (fps > 30) 25_000_000 else 0
-    return maxOf(configuredBitrate, profileCeiling, fpsFloor)
-        .coerceAtMost(StreamConfig.MAX_BITRATE_MBPS * 1_000_000)
-}
-
-/**
- * Picks the lowest supported codec level that satisfies [width]x[height]@[fps]
- * and [bitrate], preferring Main tier over High tier for HEVC. Avoids tagging
- * 1080p30 streams as Level 5.2/6.2 or HEVC High Tier 6.2, which can push weak
- * PC decoders off hardware acceleration or cause encoder configure rejections.
- */
-internal fun selectRecommendedCodecLevel(
-    mime: String,
-    width: Int,
-    height: Int,
-    fps: Int,
-    bitrate: Int,
-    supportedLevels: Collection<Int>,
-): Int? {
-    if (supportedLevels.isEmpty()) return null
-    val supportedSet = supportedLevels.toSet()
-    val safeW = width.coerceAtLeast(16)
-    val safeH = height.coerceAtLeast(16)
-    val safeFps = fps.coerceAtLeast(1)
-    val safeBitrate = bitrate.coerceAtLeast(1)
-    return when (mime) {
-        MediaFormat.MIMETYPE_VIDEO_AVC -> {
-            val mbW = (safeW + 15) / 16
-            val mbH = (safeH + 15) / 16
-            val mbPerFrame = mbW.toLong() * mbH
-            val mbPerSecond = mbPerFrame * safeFps
-            AVC_LEVEL_LIMITS.firstOrNull { spec ->
-                spec.level in supportedSet &&
-                    mbPerFrame <= spec.maxFrameUnits &&
-                    mbPerSecond <= spec.maxUnitsPerSec &&
-                    safeBitrate <= spec.maxBitrate
-            }?.level ?: supportedLevels.maxOrNull()
-        }
-        MediaFormat.MIMETYPE_VIDEO_HEVC -> {
-            val samplesPerFrame = safeW.toLong() * safeH
-            val samplesPerSecond = samplesPerFrame * safeFps
-            HEVC_MAIN_TIER_LEVEL_LIMITS.firstOrNull { spec ->
-                spec.level in supportedSet &&
-                    samplesPerFrame <= spec.maxFrameUnits &&
-                    samplesPerSecond <= spec.maxUnitsPerSec &&
-                    safeBitrate <= spec.maxBitrate
-            }?.level ?: HEVC_HIGH_TIER_LEVEL_LIMITS.firstOrNull { spec ->
-                spec.level in supportedSet &&
-                    samplesPerFrame <= spec.maxFrameUnits &&
-                    samplesPerSecond <= spec.maxUnitsPerSec &&
-                    safeBitrate <= spec.maxBitrate
-            }?.level ?: supportedLevels.maxOrNull()
-        }
-        else -> supportedLevels.maxOrNull()
-    }
-}
-
-private data class CodecLevelLimit(
-    val level: Int,
-    val maxFrameUnits: Long,
-    val maxUnitsPerSec: Long,
-    val maxBitrate: Int,
-)
-
-// ITU-T H.264 Table A-1 (Main/High profile ceilings; High allows 1.25x Main bitrate,
-// using Main ceilings here keeps a safe margin for decoders with strict level checks).
-private val AVC_LEVEL_LIMITS = listOf(
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel3, 1_620L, 40_500L, 10_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel31, 3_600L, 108_000L, 14_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel32, 5_120L, 216_000L, 20_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel4, 8_192L, 245_760L, 20_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel41, 8_192L, 245_760L, 50_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel42, 8_704L, 522_240L, 50_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel5, 22_080L, 589_824L, 135_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel51, 36_864L, 983_040L, 240_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel52, 36_864L, 2_073_600L, 240_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel6, 139_264L, 4_177_920L, 240_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel61, 139_264L, 8_355_840L, 480_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel62, 139_264L, 16_711_680L, 800_000_000),
-)
-
-// ITU-T H.265 Table A.8 / A.9 (Main tier first so SDR/HLG streams don't advertise High Tier unnecessarily).
-private val HEVC_MAIN_TIER_LEVEL_LIMITS = listOf(
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel3, 552_960L, 16_588_800L, 6_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel31, 983_040L, 33_177_600L, 10_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4, 2_228_224L, 66_846_720L, 12_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41, 2_228_224L, 133_693_440L, 20_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5, 8_912_896L, 267_386_880L, 25_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51, 8_912_896L, 534_773_760L, 40_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel52, 8_912_896L, 1_069_547_520L, 60_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel6, 35_651_584L, 1_069_547_520L, 60_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel61, 35_651_584L, 2_139_095_040L, 120_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel62, 35_651_584L, 4_278_190_080L, 240_000_000),
-)
-
-private val HEVC_HIGH_TIER_LEVEL_LIMITS = listOf(
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel4, 2_228_224L, 66_846_720L, 30_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel41, 2_228_224L, 133_693_440L, 50_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel5, 8_912_896L, 267_386_880L, 100_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel51, 8_912_896L, 534_773_760L, 160_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel52, 8_912_896L, 1_069_547_520L, 240_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel6, 35_651_584L, 1_069_547_520L, 240_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel61, 35_651_584L, 2_139_095_040L, 480_000_000),
-    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel62, 35_651_584L, 4_278_190_080L, 800_000_000),
-)
 
 enum class CodecPreference {
     ForceAvc,
@@ -563,9 +437,8 @@ class MediaCodecVideoEncoder(
         repeatPreviousFrameAfterUs: Long?,
     ): MediaCodec {
         val hasAdvancedHints = supportsQpBounds || supportsRoi
-        val hasProfileOrLevel = (preference != CodecPreference.HevcMain10 &&
-            resolvedOptionalProfile != null && resolvedOptionalLevel != null) ||
-            (preference == CodecPreference.HevcMain10 && resolvedOptionalLevel != null)
+        val hasProfileOrLevel = preference != CodecPreference.HevcMain10 &&
+            resolvedOptionalProfile != null && resolvedOptionalLevel != null
         val optionalTiers = encoderTuningTiers(hasAdvancedHints, hasProfileOrLevel)
             .filter { it != EncoderTuningTier.CORE }
         var firstError: Throwable? = null
@@ -627,9 +500,6 @@ class MediaCodecVideoEncoder(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             if (preference == CodecPreference.HevcMain10) {
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
-                if (applyProfileAndLevel) {
-                    resolvedOptionalLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
-                }
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
@@ -728,12 +598,6 @@ class MediaCodecVideoEncoder(
     ): List<CandidateHints> {
         val mime = preference.advertisedMimeType()
         val effectiveMime = pinnedMime ?: mime
-        val levelBitrate = profileLevelBitrateCeiling(
-            preference = preference,
-            width = maxOf(this.width, width),
-            fps = fps,
-            configuredBitrate = maxOf(this.bitrate, bitrate),
-        )
         val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
         fun findForMime(targetMime: String): List<CandidateHints> {
             val candidates = infos.mapNotNull { candidate ->
@@ -810,23 +674,21 @@ class MediaCodecVideoEncoder(
                         MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
                         MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
                     ).firstOrNull { it in supportedProfiles }
-                    MediaFormat.MIMETYPE_VIDEO_HEVC -> when (preference) {
-                        CodecPreference.HevcMain10 -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
-                            .takeIf { it in supportedProfiles }
-                        CodecPreference.HevcSdr -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
-                            .takeIf { it in supportedProfiles }
-                        else -> null
+                    MediaFormat.MIMETYPE_VIDEO_HEVC -> if (preference == CodecPreference.HevcSdr &&
+                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain in supportedProfiles
+                    ) {
+                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                    } else {
+                        null
                     }
                     else -> null
                 }
-                // Pair KEY_PROFILE with the lowest supported KEY_LEVEL that meets the
-                // target resolution/fps and the quality profile's bitrate ceiling, so
-                // neither encoders nor weak PC decoders choke on over-advertised levels.
+                // Always pair KEY_PROFILE with a supported KEY_LEVEL so vendor encoders
+                // never reject configure() and silently drop KEY_LATENCY/KEY_MAX_B_FRAMES.
                 val optionalLevel = optionalProfile?.let { prof ->
-                    val levelsForProfile = capabilities.profileLevels
+                    capabilities.profileLevels
                         .filter { it.profile == prof }
-                        .map { it.level }
-                    selectRecommendedCodecLevel(targetMime, width, height, fps, levelBitrate, levelsForProfile)
+                        .maxOfOrNull { it.level }
                 }
 
                 CandidateHints(

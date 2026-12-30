@@ -27,13 +27,15 @@ import kotlin.math.max
  *
  * Anchors on the first actual AudioRecord read (eliminating startRecording()
  * cold-start bias), uses HAL AudioRecord.getTimestamp(TIMEBASE_BOOTTIME) when
- * valid to smoothly slew ADC crystal drift and step forward past overruns or
- * audio route switches, and never steps backwards so AAC sample cadence stays intact.
+ * valid to smoothly slew clock drift (including large backward offsets at
+ * <= 2 ms per poll so AAC sample spacing stays intact), and steps forward only
+ * after consecutive readings agree on an overrun or route-switch jump.
  */
 internal class AudioTimestampTracker(private val sampleRate: Int) {
     private var anchored = false
     private var halAnchored = false
     private var consecutiveHalFailures = 0
+    private var pendingForwardSteps = 0
     private var anchorPtsUs = 0L
 
     fun nextPresentationTimeUs(
@@ -84,32 +86,47 @@ internal class AudioTimestampTracker(private val sampleRate: Int) {
             val nominalPtsUs = anchorPtsUs + sampleOffsetUs
             if (halPtsUs != null) {
                 halAnchored = true
-                val errorUs = halPtsUs - nominalPtsUs
-                when {
-                    // Forward jump (overrun or route switch): resync immediately.
-                    errorUs >= STEP_THRESHOLD_US -> anchorPtsUs += errorUs
-                    // Backward jump: never step backwards and collapse sample spacing.
-                    errorUs <= -STEP_THRESHOLD_US -> Unit
-                    abs(errorUs) >= DEADBAND_US -> {
-                        anchorPtsUs += (errorUs / 4L).coerceIn(-maxSlewUs, maxSlewUs)
-                    }
-                }
+                applyError(
+                    errorUs = halPtsUs - nominalPtsUs,
+                    deadbandUs = DEADBAND_US,
+                    stepThresholdUs = STEP_THRESHOLD_US,
+                    maxSlewUs = maxSlewUs,
+                )
             } else if (!halAnchored) {
-                val fallbackErrorUs = fallbackPtsUs - nominalPtsUs
-                when {
-                    fallbackErrorUs >= FALLBACK_STEP_THRESHOLD_US -> anchorPtsUs += fallbackErrorUs
-                    fallbackErrorUs <= -FALLBACK_STEP_THRESHOLD_US -> Unit
-                    abs(fallbackErrorUs) >= FALLBACK_DRIFT_THRESHOLD_US -> {
-                        anchorPtsUs += (fallbackErrorUs / 4L).coerceIn(-maxSlewUs, maxSlewUs)
-                    }
-                }
+                applyError(
+                    errorUs = fallbackPtsUs - nominalPtsUs,
+                    deadbandUs = FALLBACK_DRIFT_THRESHOLD_US,
+                    stepThresholdUs = FALLBACK_STEP_THRESHOLD_US,
+                    maxSlewUs = maxSlewUs,
+                )
             }
         }
 
         return anchorPtsUs + sampleOffsetUs
     }
 
+    private fun applyError(
+        errorUs: Long,
+        deadbandUs: Long,
+        stepThresholdUs: Long,
+        maxSlewUs: Long,
+    ) {
+        if (errorUs >= stepThresholdUs) {
+            pendingForwardSteps += 1
+            if (pendingForwardSteps >= FORWARD_STEP_CONFIRMATIONS) {
+                anchorPtsUs += errorUs
+                pendingForwardSteps = 0
+            }
+            return
+        }
+        pendingForwardSteps = 0
+        if (abs(errorUs) >= deadbandUs) {
+            anchorPtsUs += (errorUs / 4L).coerceIn(-maxSlewUs, maxSlewUs)
+        }
+    }
+
     val isHalAnchored: Boolean get() = halAnchored
+    val needsFastPoll: Boolean get() = pendingForwardSteps > 0
 
     companion object {
         private const val MAX_HAL_PAST_US = 500_000L
@@ -117,6 +134,7 @@ internal class AudioTimestampTracker(private val sampleRate: Int) {
         private const val DEADBAND_US = 4_000L
         private const val MAX_SLEW_STEP_US = 2_000L
         private const val STEP_THRESHOLD_US = 120_000L
+        private const val FORWARD_STEP_CONFIRMATIONS = 3
         private const val FALLBACK_DRIFT_THRESHOLD_US = 150_000L
         private const val FALLBACK_STEP_THRESHOLD_US = 300_000L
         private const val MAX_CONSECUTIVE_HAL_FAILURES = 3
@@ -241,6 +259,7 @@ class MediaCodecAudioEncoder(
                                 SystemClock.elapsedRealtimeNanos()
                             }.getOrElse { System.nanoTime() }
                             val shouldPollTimestamp = !timestampTracker.isHalAnchored ||
+                                timestampTracker.needsFastPoll ||
                                 ++timestampPollCounter >= TIMESTAMP_POLL_INTERVAL_FRAMES
                             var halFramePosition: Long? = null
                             var halTimestampNs: Long? = null

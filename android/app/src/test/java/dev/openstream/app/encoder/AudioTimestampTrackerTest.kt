@@ -74,7 +74,7 @@ class AudioTimestampTrackerTest {
     }
 
     @Test
-    fun stepsForwardImmediatelyOnOverrunOrRouteSwitch() {
+    fun singleWrongReadingDoesNotMoveClockNoticeably() {
         val tracker = AudioTimestampTracker(SAMPLE_RATE)
         val startUs = 20_000_000L
         val frameUs = SAMPLES_PER_FRAME * 1_000_000L / SAMPLE_RATE
@@ -88,8 +88,60 @@ class AudioTimestampTrackerTest {
         )
         assertEquals(startUs, pts0)
 
-        // Simulate a 250 ms AudioRecord overrun / route switch gap.
+        // Single spurious +250 ms forward reading must not step the clock.
+        val pts1 = tracker.nextPresentationTimeUs(
+            capturedSamplesBeforeRead = SAMPLES_PER_FRAME.toLong(),
+            samplesRead = SAMPLES_PER_FRAME,
+            nowBoottimeNs = (startUs + 2 * frameUs + 250_000L) * 1_000L,
+            halFramePosition = (2 * SAMPLES_PER_FRAME).toLong(),
+            halTimestampNs = (startUs + 2 * frameUs + 250_000L) * 1_000L,
+        )
+        assertTrue(tracker.needsFastPoll)
+        assertEquals(startUs + frameUs, pts1)
+
+        // Next reading is normal -> confirmation resets with zero clock shift.
+        val pts2 = tracker.nextPresentationTimeUs(
+            capturedSamplesBeforeRead = 2L * SAMPLES_PER_FRAME,
+            samplesRead = SAMPLES_PER_FRAME,
+            nowBoottimeNs = (startUs + 3 * frameUs) * 1_000L,
+            halFramePosition = (3 * SAMPLES_PER_FRAME).toLong(),
+            halTimestampNs = (startUs + 3 * frameUs) * 1_000L,
+        )
+        assertFalse(tracker.needsFastPoll)
+        assertEquals(startUs + 2 * frameUs, pts2)
+
+        // Single spurious -200 ms backward reading slews by at most 2 ms.
+        val pts3 = tracker.nextPresentationTimeUs(
+            capturedSamplesBeforeRead = 3L * SAMPLES_PER_FRAME,
+            samplesRead = SAMPLES_PER_FRAME,
+            nowBoottimeNs = (startUs + 4 * frameUs) * 1_000L,
+            halFramePosition = (4 * SAMPLES_PER_FRAME).toLong(),
+            halTimestampNs = (startUs + 4 * frameUs - 200_000L) * 1_000L,
+        )
+        val expectedNominal3 = startUs + 3L * SAMPLES_PER_FRAME * 1_000_000L / SAMPLE_RATE
+        assertTrue(
+            "Single wrong backward reading moved clock by ${kotlin.math.abs(pts3 - expectedNominal3)} us",
+            kotlin.math.abs(pts3 - expectedNominal3) <= 2_000L,
+        )
+    }
+
+    @Test
+    fun stepsForwardOnlyAfterConsecutiveAgreeingOverrunReadings() {
+        val tracker = AudioTimestampTracker(SAMPLE_RATE)
+        val startUs = 20_000_000L
+        val frameUs = SAMPLES_PER_FRAME * 1_000_000L / SAMPLE_RATE
+
+        val pts0 = tracker.nextPresentationTimeUs(
+            capturedSamplesBeforeRead = 0L,
+            samplesRead = SAMPLES_PER_FRAME,
+            nowBoottimeNs = (startUs + frameUs) * 1_000L,
+            halFramePosition = SAMPLES_PER_FRAME.toLong(),
+            halTimestampNs = (startUs + frameUs) * 1_000L,
+        )
+        assertEquals(startUs, pts0)
+
         val overrunUs = 250_000L
+        // First two readings confirm pending forward step without jumping yet.
         val pts1 = tracker.nextPresentationTimeUs(
             capturedSamplesBeforeRead = SAMPLES_PER_FRAME.toLong(),
             samplesRead = SAMPLES_PER_FRAME,
@@ -97,7 +149,70 @@ class AudioTimestampTrackerTest {
             halFramePosition = (2 * SAMPLES_PER_FRAME).toLong(),
             halTimestampNs = (startUs + 2 * frameUs + overrunUs) * 1_000L,
         )
-        assertEquals(startUs + frameUs + overrunUs, pts1)
+        assertEquals(startUs + frameUs, pts1)
+
+        val pts2 = tracker.nextPresentationTimeUs(
+            capturedSamplesBeforeRead = 2L * SAMPLES_PER_FRAME,
+            samplesRead = SAMPLES_PER_FRAME,
+            nowBoottimeNs = (startUs + 3 * frameUs + overrunUs) * 1_000L,
+            halFramePosition = (3 * SAMPLES_PER_FRAME).toLong(),
+            halTimestampNs = (startUs + 3 * frameUs + overrunUs) * 1_000L,
+        )
+        assertEquals(startUs + 2 * frameUs, pts2)
+
+        // Third agreeing reading confirms the overrun and steps forward cleanly.
+        val pts3 = tracker.nextPresentationTimeUs(
+            capturedSamplesBeforeRead = 3L * SAMPLES_PER_FRAME,
+            samplesRead = SAMPLES_PER_FRAME,
+            nowBoottimeNs = (startUs + 4 * frameUs + overrunUs) * 1_000L,
+            halFramePosition = (4 * SAMPLES_PER_FRAME).toLong(),
+            halTimestampNs = (startUs + 4 * frameUs + overrunUs) * 1_000L,
+        )
+        assertFalse(tracker.needsFastPoll)
+        assertEquals(startUs + 3 * frameUs + overrunUs, pts3)
+    }
+
+    @Test
+    fun sustainedLargeBackwardErrorConvergesSmoothlyWhilePreservingCadence() {
+        val tracker = AudioTimestampTracker(SAMPLE_RATE)
+        val trueStartUs = 40_000_000L
+        val frameUs = SAMPLES_PER_FRAME * 1_000_000L / SAMPLE_RATE
+
+        // First getTimestamp fails, leaving the fallback anchor 200 ms ahead of true HAL capture.
+        var prevPts = tracker.nextPresentationTimeUs(
+            capturedSamplesBeforeRead = 0L,
+            samplesRead = SAMPLES_PER_FRAME,
+            nowBoottimeNs = (trueStartUs + 200_000L + frameUs) * 1_000L,
+            halPollFailed = true,
+        )
+        assertFalse(tracker.isHalAnchored)
+
+        // Subsequent HAL readings consistently report trueStartUs (-200 ms error).
+        // Tracker must converge to within the deadband while keeping ~21.33 ms frame spacing.
+        var captured = SAMPLES_PER_FRAME.toLong()
+        repeat(150) { i ->
+            val trueNowUs = trueStartUs + (captured + SAMPLES_PER_FRAME) * 1_000_000L / SAMPLE_RATE
+            val pts = tracker.nextPresentationTimeUs(
+                capturedSamplesBeforeRead = captured,
+                samplesRead = SAMPLES_PER_FRAME,
+                nowBoottimeNs = (trueNowUs + 200_000L) * 1_000L,
+                halFramePosition = captured + SAMPLES_PER_FRAME,
+                halTimestampNs = trueNowUs * 1_000L,
+            )
+            val step = pts - prevPts
+            assertTrue(
+                "Frame $i spacing must stay near $frameUs us (was $step us)",
+                step in (frameUs - 2_001L)..(frameUs + 1L),
+            )
+            prevPts = pts
+            captured += SAMPLES_PER_FRAME
+        }
+
+        val finalTruePts = trueStartUs + (captured - SAMPLES_PER_FRAME) * 1_000_000L / SAMPLE_RATE
+        assertTrue(
+            "Sustained backward error should converge within deadband (remaining=${kotlin.math.abs(prevPts - finalTruePts)} us)",
+            kotlin.math.abs(prevPts - finalTruePts) <= 4_000L,
+        )
     }
 
     @Test
@@ -133,9 +248,10 @@ class AudioTimestampTrackerTest {
         )
         assertTrue(tracker.isHalAnchored)
 
-        // Three failed polls drop HAL anchoring so wall-clock fallback catches a large overrun.
+        // Three failed polls drop HAL anchoring, then three agreeing wall-clock overrun
+        // readings step forward to recover.
         var captured = SAMPLES_PER_FRAME.toLong()
-        repeat(2) {
+        repeat(3) {
             tracker.nextPresentationTimeUs(
                 capturedSamplesBeforeRead = captured,
                 samplesRead = SAMPLES_PER_FRAME,
@@ -144,51 +260,20 @@ class AudioTimestampTrackerTest {
             )
             captured += SAMPLES_PER_FRAME
         }
-        val jumpUs = 350_000L
-        val recoveredPts = tracker.nextPresentationTimeUs(
-            capturedSamplesBeforeRead = captured,
-            samplesRead = SAMPLES_PER_FRAME,
-            nowBoottimeNs = (startUs + (captured + SAMPLES_PER_FRAME) * 1_000_000L / SAMPLE_RATE + jumpUs) * 1_000L,
-            halPollFailed = true,
-        )
         assertFalse(tracker.isHalAnchored)
-        assertEquals(startUs + captured * 1_000_000L / SAMPLE_RATE + jumpUs, recoveredPts)
-    }
 
-    @Test
-    fun backwardHalJumpPreservesNormalSampleCadenceAcrossFollowingFrames() {
-        val tracker = AudioTimestampTracker(SAMPLE_RATE)
-        val startUs = 40_000_000L
-        val frameUs = SAMPLES_PER_FRAME * 1_000_000L / SAMPLE_RATE
-
-        var prevPts = tracker.nextPresentationTimeUs(
-            capturedSamplesBeforeRead = 0L,
-            samplesRead = SAMPLES_PER_FRAME,
-            nowBoottimeNs = (startUs + frameUs) * 1_000L,
-            halFramePosition = SAMPLES_PER_FRAME.toLong(),
-            halTimestampNs = (startUs + frameUs) * 1_000L,
-        )
-
-        // Inject a sudden -200 ms backward HAL jump, then 15 normal frames.
-        // Every frame must keep ~21.33 ms spacing (never collapsing to 1 ms).
-        for (i in 1..15) {
-            val captured = i.toLong() * SAMPLES_PER_FRAME
-            val nowUs = startUs + (i + 1) * frameUs
-            val halUs = if (i == 1) nowUs - 200_000L else null
-            val pts = tracker.nextPresentationTimeUs(
+        val jumpUs = 350_000L
+        var recoveredPts = 0L
+        repeat(3) {
+            recoveredPts = tracker.nextPresentationTimeUs(
                 capturedSamplesBeforeRead = captured,
                 samplesRead = SAMPLES_PER_FRAME,
-                nowBoottimeNs = nowUs * 1_000L,
-                halFramePosition = if (halUs != null) captured + SAMPLES_PER_FRAME else null,
-                halTimestampNs = halUs?.times(1_000L),
+                nowBoottimeNs = (startUs + (captured + SAMPLES_PER_FRAME) * 1_000_000L / SAMPLE_RATE + jumpUs) * 1_000L,
+                halPollFailed = true,
             )
-            val step = pts - prevPts
-            assertTrue(
-                "Frame $i spacing collapsed after backward jump (step=$step us, expected ~$frameUs us)",
-                step in (frameUs - 3_000L)..(frameUs + 3_000L),
-            )
-            prevPts = pts
+            captured += SAMPLES_PER_FRAME
         }
+        assertEquals(startUs + (captured - SAMPLES_PER_FRAME) * 1_000_000L / SAMPLE_RATE + jumpUs, recoveredPts)
     }
 
     private companion object {
