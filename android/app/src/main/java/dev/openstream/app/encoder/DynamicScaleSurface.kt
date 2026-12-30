@@ -25,6 +25,55 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+internal fun isDuplicateSensorTimestamp(rawTimestampNs: Long, lastRawTimestampNs: Long): Boolean =
+    rawTimestampNs > 0L && rawTimestampNs == lastRawTimestampNs
+
+internal data class DownscaleFilterParams(
+    val useMultiTap: Boolean,
+    val stepU: Float,
+    val stepV: Float,
+    val minU: Float,
+    val minV: Float,
+    val maxU: Float,
+    val maxV: Float,
+)
+
+/**
+ * Selects between the fast 1-tap passthrough shader and a 4-tap bilinear
+ * prefilter when downscaling by more than 1.25x (e.g. 1080p -> 720p/480p/360p
+ * or portrait-in-landscape). Offsets are computed in normalized sensor texture
+ * coordinates and clamped to the producer crop bounds so padded camera buffers
+ * (e.g. 1920x1088) never bleed edge pixels.
+ */
+internal fun computeDownscaleFilterParams(
+    captureWidth: Int,
+    captureHeight: Int,
+    viewportWidth: Int,
+    viewportHeight: Int,
+    swapsAxes: Boolean,
+    texScaleU: Float,
+    texScaleV: Float,
+    texOffsetU: Float,
+    texOffsetV: Float,
+): DownscaleFilterParams {
+    val safeViewportW = viewportWidth.coerceAtLeast(1)
+    val safeViewportH = viewportHeight.coerceAtLeast(1)
+    val outSamplesAlongSensorX = if (swapsAxes) safeViewportH else safeViewportW
+    val outSamplesAlongSensorY = if (swapsAxes) safeViewportW else safeViewportH
+    val ratioX = captureWidth.toFloat() / outSamplesAlongSensorX
+    val ratioY = captureHeight.toFloat() / outSamplesAlongSensorY
+    val useMultiTap = maxOf(ratioX, ratioY) > DOWNSCALE_MULTITAP_THRESHOLD
+    val stepU = if (useMultiTap) 0.25f * texScaleU / outSamplesAlongSensorX else 0f
+    val stepV = if (useMultiTap) 0.25f * texScaleV / outSamplesAlongSensorY else 0f
+    val minU = texOffsetU
+    val minV = texOffsetV
+    val maxU = texOffsetU + texScaleU
+    val maxV = texOffsetV + texScaleV
+    return DownscaleFilterParams(useMultiTap, stepU, stepV, minU, minV, maxU, maxV)
+}
+
+private const val DOWNSCALE_MULTITAP_THRESHOLD = 1.25f
+
 /**
  * Feature #3: Thin EGL/GLES 2.0 surface bridge sitting between Camera2 and
  * MediaCodec so the encoder can switch resolution live (1080p -> 720p -> 480p
@@ -47,6 +96,7 @@ class DynamicScaleSurface(
     private val flashFramesRemaining = AtomicInteger(0)
     private val frameRateLimiter = FrameRateLimiter()
     private var consecutiveSwapErrors = 0
+    private var lastRawSensorTimestampNs = 0L
     @Volatile var maxOutputFps = 0
     @Volatile var onFatalOutputError: ((String) -> Unit)? = null
     private var glThread: HandlerThread? = null
@@ -65,6 +115,13 @@ class DynamicScaleSurface(
     private var aPositionLoc: Int = -1
     private var aTexCoordLoc: Int = -1
     private var uTexMatrixLoc: Int = -1
+    private var downscaleProgramId: Int = 0
+    private var dsPositionLoc: Int = -1
+    private var dsTexCoordLoc: Int = -1
+    private var dsTexMatrixLoc: Int = -1
+    private var dsTexStepLoc: Int = -1
+    private var dsTexBoundsLoc: Int = -1
+    private var activeProgramId: Int = 0
     private val texMatrix = FloatArray(16)
     private var appliedTransform: FrameTransform? = null
     private val coordinates = floatBufferOf(*FloatArray(8))
@@ -232,26 +289,41 @@ class DynamicScaleSurface(
             "eglMakeCurrent(pbuffer) failed"
         }
 
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glDisable(GLES20.GL_CULL_FACE)
+        GLES20.glDisable(GLES20.GL_DITHER)
+
         val texIds = IntArray(1)
         GLES20.glGenTextures(1, texIds, 0)
         oesTextureId = texIds[0]
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-        val vs = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
-        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
-        programId = GLES20.glCreateProgram()
-        GLES20.glAttachShader(programId, vs)
-        GLES20.glAttachShader(programId, fs)
-        GLES20.glLinkProgram(programId)
-        GLES20.glDeleteShader(vs)
-        GLES20.glDeleteShader(fs)
+        programId = linkProgram(VERTEX_SHADER, FRAGMENT_SHADER)
         aPositionLoc = GLES20.glGetAttribLocation(programId, "aPosition")
         aTexCoordLoc = GLES20.glGetAttribLocation(programId, "aTexCoord")
         uTexMatrixLoc = GLES20.glGetUniformLocation(programId, "uTexMatrix")
+
+        // The 4-tap downscale shader is optional: fall back to the 1-tap shader if
+        // a driver refuses to compile or link it.
+        runCatching {
+            val dsProgram = linkProgram(VERTEX_SHADER, DOWNSCALE_FRAGMENT_SHADER)
+            downscaleProgramId = dsProgram
+            dsPositionLoc = GLES20.glGetAttribLocation(dsProgram, "aPosition")
+            dsTexCoordLoc = GLES20.glGetAttribLocation(dsProgram, "aTexCoord")
+            dsTexMatrixLoc = GLES20.glGetUniformLocation(dsProgram, "uTexMatrix")
+            dsTexStepLoc = GLES20.glGetUniformLocation(dsProgram, "uTexStep")
+            dsTexBoundsLoc = GLES20.glGetUniformLocation(dsProgram, "uTexBounds")
+        }.onFailure { err ->
+            Log.w(TAG, "4-tap downscale shader unavailable; using 1-tap shader", err)
+            downscaleProgramId = 0
+        }
+        activeProgramId = 0
     }
 
     private fun bindOutputSurfaceOnGlThread(surface: Surface, width: Int, height: Int) {
@@ -267,6 +339,8 @@ class DynamicScaleSurface(
             "eglMakeCurrent(encoder) failed"
         }
         appliedTransform = null
+        activeProgramId = 0
+        consecutiveSwapErrors = 0
         outputWidth = width
         outputHeight = height
     }
@@ -293,8 +367,11 @@ class DynamicScaleSurface(
             // Always consume incoming camera buffer so Camera2 never stalls even while paused.
             st.updateTexImage()
             if (outputPaused.get() || encoderEglSurface == EGL14.EGL_NO_SURFACE) return
-            val ptsNs = if (sensorUsesRealtimeClock && st.timestamp > 0L) {
-                st.timestamp
+            val rawTimestampNs = st.timestamp
+            if (isDuplicateSensorTimestamp(rawTimestampNs, lastRawSensorTimestampNs)) return
+            if (rawTimestampNs > 0L) lastRawSensorTimestampNs = rawTimestampNs
+            val ptsNs = if (sensorUsesRealtimeClock && rawTimestampNs > 0L) {
+                rawTimestampNs
             } else {
                 SystemClock.elapsedRealtimeNanos()
             }
@@ -310,24 +387,58 @@ class DynamicScaleSurface(
                 texMatrix[axis + 4] = if (axis == 1) abs(dx) + abs(dy) else 0f
             }
             updateGeometry(frameTransform())
-            if (viewportWidth != outputWidth || viewportHeight != outputHeight) {
-                GLES20.glClearColor(0f, 0f, 0f, 1f)
-                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            }
-            GLES20.glViewport((outputWidth - viewportWidth) / 2, (outputHeight - viewportHeight) / 2,
-                viewportWidth, viewportHeight)
-            if (flashFramesRemaining.getAndUpdate { if (it > 0) it - 1 else 0 } > 0) {
+            val swapsAxes = appliedTransform?.swapsAxes == true
+            val isFlashFrame = flashFramesRemaining.get() > 0 &&
+                flashFramesRemaining.getAndUpdate { if (it > 0) it - 1 else 0 } > 0
+            if (isFlashFrame) {
+                GLES20.glViewport(0, 0, outputWidth, outputHeight)
                 GLES20.glClearColor(1.0f, 1.0f, 1.0f, 1.0f)
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             } else {
-                GLES20.glUseProgram(programId)
+                if (viewportWidth != outputWidth || viewportHeight != outputHeight) {
+                    GLES20.glClearColor(0f, 0f, 0f, 1f)
+                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                }
+                GLES20.glViewport(
+                    (outputWidth - viewportWidth) / 2,
+                    (outputHeight - viewportHeight) / 2,
+                    viewportWidth,
+                    viewportHeight,
+                )
+                val filter = computeDownscaleFilterParams(
+                    captureWidth = captureWidth,
+                    captureHeight = captureHeight,
+                    viewportWidth = viewportWidth,
+                    viewportHeight = viewportHeight,
+                    swapsAxes = swapsAxes,
+                    texScaleU = texMatrix[0],
+                    texScaleV = texMatrix[5],
+                    texOffsetU = texMatrix[12],
+                    texOffsetV = texMatrix[13],
+                )
+                val useMultiTap = filter.useMultiTap && downscaleProgramId != 0
+                val targetProgram = if (useMultiTap) downscaleProgramId else programId
+                if (activeProgramId != targetProgram) {
+                    GLES20.glUseProgram(targetProgram)
+                    activeProgramId = targetProgram
+                }
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
                 GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-                GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
-                GLES20.glEnableVertexAttribArray(aPositionLoc)
-                GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, QUAD_POSITIONS)
-                GLES20.glEnableVertexAttribArray(aTexCoordLoc)
-                GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, coordinates)
+                if (useMultiTap) {
+                    GLES20.glUniformMatrix4fv(dsTexMatrixLoc, 1, false, texMatrix, 0)
+                    GLES20.glUniform2f(dsTexStepLoc, filter.stepU, filter.stepV)
+                    GLES20.glUniform4f(dsTexBoundsLoc, filter.minU, filter.minV, filter.maxU, filter.maxV)
+                    GLES20.glEnableVertexAttribArray(dsPositionLoc)
+                    GLES20.glVertexAttribPointer(dsPositionLoc, 2, GLES20.GL_FLOAT, false, 0, QUAD_POSITIONS)
+                    GLES20.glEnableVertexAttribArray(dsTexCoordLoc)
+                    GLES20.glVertexAttribPointer(dsTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, coordinates)
+                } else {
+                    GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
+                    GLES20.glEnableVertexAttribArray(aPositionLoc)
+                    GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, QUAD_POSITIONS)
+                    GLES20.glEnableVertexAttribArray(aTexCoordLoc)
+                    GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, coordinates)
+                }
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             }
             EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, ptsNs)
@@ -348,6 +459,7 @@ class DynamicScaleSurface(
     }
 
     private fun cleanupOnGlThread() {
+        lastRawSensorTimestampNs = 0L
         runCatching { surfaceTexture?.setOnFrameAvailableListener(null) }
         runCatching { cameraInputSurface?.release() }
         cameraInputSurface = null
@@ -367,6 +479,11 @@ class DynamicScaleSurface(
                 GLES20.glDeleteProgram(programId)
                 programId = 0
             }
+            if (downscaleProgramId != 0) {
+                GLES20.glDeleteProgram(downscaleProgramId)
+                downscaleProgramId = 0
+            }
+            activeProgramId = 0
             if (oesTextureId != 0) {
                 GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
                 oesTextureId = 0
@@ -380,13 +497,41 @@ class DynamicScaleSurface(
         }
     }
 
+    private fun linkProgram(vertexSource: String, fragmentSource: String): Int {
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexSource)
+        val fs = try {
+            compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
+        } catch (t: Throwable) {
+            GLES20.glDeleteShader(vs)
+            throw t
+        }
+        val program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, vs)
+        GLES20.glAttachShader(program, fs)
+        GLES20.glLinkProgram(program)
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, status, 0)
+        if (status[0] == 0) {
+            val log = GLES20.glGetProgramInfoLog(program)
+            GLES20.glDeleteProgram(program)
+            error("Program link failed: $log")
+        }
+        return program
+    }
+
     private fun compileShader(type: Int, source: String): Int {
         val shader = GLES20.glCreateShader(type)
         GLES20.glShaderSource(shader, source)
         GLES20.glCompileShader(shader)
         val status = IntArray(1)
         GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
-        check(status[0] != 0) { "Shader compile failed: ${GLES20.glGetShaderInfoLog(shader)}" }
+        if (status[0] == 0) {
+            val log = GLES20.glGetShaderInfoLog(shader)
+            GLES20.glDeleteShader(shader)
+            error("Shader compile failed: $log")
+        }
         return shader
     }
 
@@ -422,13 +567,44 @@ class DynamicScaleSurface(
             }
         """
 
+        // Use highp texture coordinates when available: mediump (fp16) has only
+        // 1024 steps across [0.5, 1.0], which quantizes texel positions on 1080p/4K.
         private const val FRAGMENT_SHADER = """
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
-            uniform samplerExternalOES sTexture;
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            varying highp vec2 vTexCoord;
+            #else
             varying vec2 vTexCoord;
+            #endif
+            uniform samplerExternalOES sTexture;
             void main() {
                 gl_FragColor = texture2D(sTexture, vTexCoord);
+            }
+        """
+
+        // 4-tap hardware-bilinear box/tent filter for >1.25x downscaling.
+        // Clamps tap coordinates to uTexBounds (minU, minV, maxU, maxV) so
+        // stride-padded camera buffers (e.g. 1920x1088) never bleed edge pixels.
+        private const val DOWNSCALE_FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            varying highp vec2 vTexCoord;
+            uniform highp vec2 uTexStep;
+            uniform highp vec4 uTexBounds;
+            #else
+            varying vec2 vTexCoord;
+            uniform vec2 uTexStep;
+            uniform vec4 uTexBounds;
+            #endif
+            uniform samplerExternalOES sTexture;
+            void main() {
+                vec4 c0 = texture2D(sTexture, clamp(vTexCoord + vec2(-uTexStep.x, -uTexStep.y), uTexBounds.xy, uTexBounds.zw));
+                vec4 c1 = texture2D(sTexture, clamp(vTexCoord + vec2( uTexStep.x, -uTexStep.y), uTexBounds.xy, uTexBounds.zw));
+                vec4 c2 = texture2D(sTexture, clamp(vTexCoord + vec2(-uTexStep.x,  uTexStep.y), uTexBounds.xy, uTexBounds.zw));
+                vec4 c3 = texture2D(sTexture, clamp(vTexCoord + vec2( uTexStep.x,  uTexStep.y), uTexBounds.xy, uTexBounds.zw));
+                gl_FragColor = (c0 + c1 + c2 + c3) * 0.25;
             }
         """
     }
