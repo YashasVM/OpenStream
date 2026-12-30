@@ -27,6 +27,7 @@
 #include "openstream-control-api.hpp"
 #include "media-clock.hpp"
 #include "smooth-playout.hpp"
+#include "video-load.hpp"
 #include "camera-sync.hpp"
 #include "playback-queue.hpp"
 #include "control-json.hpp"

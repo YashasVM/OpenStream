@@ -20,6 +20,10 @@
 //   stream carries a positive stream_lead_ns_, so neither stream falls behind
 //   obs_now_ns and neither healthy stream is ever dropped continuously, while
 //   preserving exact A/V sync (mapped_audio - mapped_video == pts_audio - pts_video).
+// - The slower stream sets the pace. Video leaves the phone later than audio,
+//   has to be decoded, and appears one canvas frame after OBS receives it, so a
+//   clock that suits audio alone plays sound ahead of the picture. Set
+//   expect_video() so audio waits for the picture instead.
 // - Slow steady clock drift beyond a click-free deadband (+/-25 ms relative to
 //   each stream's expected lead) is tracked by slewing the shared origin at
 //   <=0.5% (5 ms/s), preserving A/V sync and strict monotonicity without clicks.
@@ -50,7 +54,21 @@ class MediaClock {
   static constexpr int64_t kMaxDriftSlewDivisor = 200;  // 0.5% max slew (5 ms/s)
   static constexpr uint64_t kMinMonotonicStepNs = 1'000'000ULL;
 
+  // How much later than audio a phone's video is usually ready to show, before
+  // this session has measured it.
+  static constexpr uint64_t kTypicalVideoLagNs = 90'000'000ULL;
+  static constexpr uint64_t kMaxLearnedVideoLagNs = 250'000'000ULL;
+  static constexpr uint64_t kPictureTimeoutNs = 1'000'000'000ULL;
+
   enum class Stream : std::size_t { Generic = 0, Video = 1, Audio = 2 };
+
+  // Call before the first map() when the session has video. display_ns is how
+  // long OBS takes to show a frame once it has it: one canvas frame.
+  void expect_video(uint64_t display_ns) {
+    video_expected_ = true;
+    video_display_ns_ = display_ns;
+    video_lag_ns_ = kTypicalVideoLagNs;
+  }
 
   // Computes the OBS timestamp for an audio frame without a source PTS.
   // Snaps forward if a stall left audio_clock_ns stale (>kMaxLateNs behind
@@ -81,16 +99,16 @@ class MediaClock {
     const std::size_t stream_index = static_cast<std::size_t>(stream);
     if (!source_origin_ns_) {
       source_origin_ns_ = source_ns;
-      obs_origin_ns_ = obs_now_ns;
+      obs_origin_ns_ = obs_now_ns + picture_wait_ns(stream);
       last_source_ns_[stream_index] = source_ns;
       if (stream != Stream::Generic) {
         stream_seen_[stream_index] = true;
         stream_lead_ns_[stream_index] = 0;
-        last_emitted_ns_[stream_index] = obs_now_ns;
+        last_emitted_ns_[stream_index] = obs_origin_ns_;
         last_healthy_obs_ns_[stream_index] = obs_now_ns;
         last_drift_obs_ns_ = obs_now_ns;
       }
-      return obs_now_ns;
+      return obs_origin_ns_;
     }
 
     const auto mapped = compute_mapped(source_ns);
@@ -215,7 +233,7 @@ class MediaClock {
       const uint64_t target_lead = stream_lead_ns_[stream_index];
       uint64_t anchor_obs =
           obs_now_ns <= (std::numeric_limits<uint64_t>::max)() - target_lead
-              ? obs_now_ns + target_lead
+              ? obs_now_ns + std::max(target_lead, picture_wait_ns(stream))
               : (std::numeric_limits<uint64_t>::max)();
       for (std::size_t s : {std::size_t{1}, std::size_t{2}}) {
         if (last_emitted_ns_[s].has_value()) {
@@ -243,8 +261,7 @@ class MediaClock {
       obs_origin_ns_ = anchor_obs;
       clear_pending_outlier();
       clear_all_offset_candidates();
-      drift_ewma_ns_ = 0;
-      last_drift_obs_ns_ = obs_now_ns;
+      reset_drift(obs_now_ns);
       last_source_ns_.fill(std::nullopt);
       last_source_ns_[stream_index] = source_ns;
       last_healthy_obs_ns_.fill(std::nullopt);
@@ -281,7 +298,7 @@ class MediaClock {
     last_source_ns_[stream_index] = source_ns;
     last_healthy_obs_ns_[stream_index] = obs_now_ns;
     last_emitted_ns_[stream_index] = mapped_ns;
-    track_steady_drift(mapped_ns, expected_ns, obs_now_ns);
+    track_steady_drift(stream_index, mapped_ns, expected_ns, obs_now_ns);
     return mapped_ns;
   }
 
@@ -293,8 +310,7 @@ class MediaClock {
     clear_all_offset_candidates();
     stream_lead_ns_.fill(0);
     stream_seen_.fill(false);
-    drift_ewma_ns_ = 0;
-    last_drift_obs_ns_ = obs_now_ns;
+    reset_drift(obs_now_ns);
     last_source_ns_.fill(std::nullopt);
     last_emitted_ns_.fill(std::nullopt);
     last_healthy_obs_ns_.fill(std::nullopt);
@@ -425,8 +441,7 @@ class MediaClock {
         *adjusted <= *last_emitted_ns_[stream_index]) {
       return std::nullopt;
     }
-    drift_ewma_ns_ = 0;
-    last_drift_obs_ns_ = obs_now_ns;
+    reset_drift(obs_now_ns);
     stream_seen_[stream_index] = true;
     last_source_ns_[stream_index] = source_ns;
     last_healthy_obs_ns_[stream_index] = obs_now_ns;
@@ -434,13 +449,58 @@ class MediaClock {
     return *adjusted;
   }
 
-  void track_steady_drift(uint64_t mapped_ns, uint64_t expected_ns,
-                          uint64_t obs_now_ns) {
-    const int64_t error_ns =
-        mapped_ns <= expected_ns
-            ? static_cast<int64_t>(expected_ns - mapped_ns)
-            : -static_cast<int64_t>(mapped_ns - expected_ns);
-    drift_ewma_ns_ = (drift_ewma_ns_ * 15 + error_ns) / 16;
+  // How far ahead of now this stream has to be stamped for the picture that
+  // belongs to it to be on screen in time.
+  uint64_t picture_wait_ns(Stream stream) const {
+    if (!video_expected_) return 0;
+    if (stream == Stream::Audio) return video_lag_ns_;
+    return stream == Stream::Video ? video_display_ns_ : 0;
+  }
+
+  void reset_drift(uint64_t obs_now_ns) {
+    drift_ewma_ns_ = 0;
+    stream_late_ns_.fill(std::nullopt);
+    last_drift_obs_ns_ = obs_now_ns;
+  }
+
+  static int64_t late_by(uint64_t mapped_ns, uint64_t due_ns) {
+    return mapped_ns <= due_ns ? static_cast<int64_t>(due_ns - mapped_ns)
+                               : -static_cast<int64_t>(mapped_ns - due_ns);
+  }
+
+  void track_steady_drift(std::size_t stream_index, uint64_t mapped_ns,
+                          uint64_t expected_ns, uint64_t obs_now_ns) {
+    if (video_expected_) {
+      const bool is_video = stream_index == static_cast<std::size_t>(Stream::Video);
+      const int64_t late_ns = late_by(mapped_ns, obs_now_ns) +
+                              (is_video ? static_cast<int64_t>(video_display_ns_) : 0);
+      auto &average = stream_late_ns_[stream_index];
+      average = average ? (*average * 15 + late_ns) / 16 : late_ns;
+      // The lead a stream started with shrinks as the clock follows the picture.
+      // Measuring lateness against the old lead would drop healthy audio.
+      const int64_t lead_ns = (is_video ? static_cast<int64_t>(video_display_ns_) : 0) - *average;
+      stream_lead_ns_[stream_index] = std::min(
+          stream_lead_ns_[stream_index], static_cast<uint64_t>(std::max<int64_t>(0, lead_ns)));
+      auto &video = stream_late_ns_[static_cast<std::size_t>(Stream::Video)];
+      const auto &audio = stream_late_ns_[static_cast<std::size_t>(Stream::Audio)];
+      const auto &video_seen = last_healthy_obs_ns_[static_cast<std::size_t>(Stream::Video)];
+      if (video && (!video_seen || obs_now_ns - *video_seen > kPictureTimeoutNs)) video.reset();
+      if (video && audio) {
+        const int64_t lag_ns = std::clamp<int64_t>(
+            *video - *audio, 0, static_cast<int64_t>(kMaxLearnedVideoLagNs));
+        video_lag_ns_ = static_cast<uint64_t>(
+            (static_cast<int64_t>(video_lag_ns_) * 63 + lag_ns) / 64);
+      }
+      // With no picture, for example while the camera is hidden, audio keeps the
+      // offset it had so sync is right when the picture returns.
+      if (!video) {
+        drift_ewma_ns_ = *audio + static_cast<int64_t>(video_lag_ns_);
+      } else {
+        drift_ewma_ns_ = audio ? std::max(*video, *audio) : *video;
+      }
+    } else {
+      drift_ewma_ns_ = (drift_ewma_ns_ * 15 + late_by(mapped_ns, expected_ns)) / 16;
+    }
     if (obs_now_ns <= last_drift_obs_ns_) return;
 
     const uint64_t dt_ns =
@@ -459,17 +519,24 @@ class MediaClock {
         const uint64_t step = static_cast<uint64_t>(slew);
         if (obs_origin_ns_ <= (std::numeric_limits<uint64_t>::max)() - step) {
           obs_origin_ns_ += step;
-          drift_ewma_ns_ -= slew;
+          note_slew(slew);
         }
       } else {
         const uint64_t step = static_cast<uint64_t>(-slew);
         if (obs_origin_ns_ >= step) {
           obs_origin_ns_ -= step;
-          drift_ewma_ns_ -= slew;
+          note_slew(slew);
         }
       }
     }
     last_drift_obs_ns_ = obs_now_ns;
+  }
+
+  void note_slew(int64_t slew_ns) {
+    drift_ewma_ns_ -= slew_ns;
+    for (auto &late_ns : stream_late_ns_) {
+      if (late_ns) *late_ns -= slew_ns;
+    }
   }
 
   std::optional<int64_t> source_origin_ns_;
@@ -485,6 +552,10 @@ class MediaClock {
   uint64_t pending_min_late_ns_ = 0;
   unsigned pending_samples_ = 0;
   int64_t drift_ewma_ns_ = 0;
+  std::array<std::optional<int64_t>, 3> stream_late_ns_{};
+  bool video_expected_ = false;
+  uint64_t video_display_ns_ = 0;
+  uint64_t video_lag_ns_ = 0;
   uint64_t last_drift_obs_ns_ = 0;
   std::optional<uint64_t> last_gap_obs_ns_;
   uint64_t gap_count_ = 0;

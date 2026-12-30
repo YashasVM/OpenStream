@@ -5,11 +5,13 @@
 #include "../src/iso-video-params.hpp"
 #include "../src/media-clock.hpp"
 #include "../src/smooth-playout.hpp"
+#include "../src/video-load.hpp"
 #include "../src/camera-sync.hpp"
 #include "../src/playback-queue.hpp"
 #include "../src/vendor-request-gate.hpp"
 #include "contract_helpers.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -961,6 +963,87 @@ int main() {
     check(backoff.can_attempt(0) && backoff.failures() == 0);
   }
 
+  // With video expected, audio waits for the picture instead of playing early.
+  {
+    constexpr uint64_t ms = 1'000'000ULL;
+    constexpr uint64_t display = 33 * ms;
+    // Video is ready video_lag after the audio that was captured with it.
+    const auto run = [&](uint64_t video_lag, uint64_t stall_at, uint64_t stall, bool expect) {
+      MediaClock clock;
+      if (expect) clock.expect_video(display);
+      uint64_t next_audio = 0, next_video = 0;
+      int64_t worst = 0;
+      for (uint64_t t = 0; t < 30'000; ++t) {  // 1 ms steps
+        const auto arrive = [&](uint64_t media, uint64_t lag) {
+          uint64_t at = media + lag;
+          if (stall && at >= stall_at && at < stall_at + stall) at = stall_at + stall;
+          return at;
+        };
+        while (arrive(next_audio, 0) <= t) {
+          clock.map(int64_t(next_audio * ms), (10'000 + t) * ms, nullptr, MediaClock::Stream::Audio);
+          next_audio += 21;
+        }
+        while (arrive(next_video, video_lag) <= t) {
+          const auto mapped = clock.map(int64_t(next_video * ms), (10'000 + t) * ms, nullptr,
+                                        MediaClock::Stream::Video);
+          const bool settled = t > 4'000 && (!stall || t < stall_at || t > stall_at + stall + 4'000);
+          // Audio with this capture time plays at `mapped`; the picture shows now + display.
+          if (settled) {
+            check(mapped.has_value());
+            const int64_t early = int64_t((10'000 + t) * ms + display) - int64_t(*mapped);
+            if (std::llabs(early) > std::llabs(worst)) worst = early;
+          }
+          next_video += 33;
+        }
+      }
+      return worst / int64_t(ms);
+    };
+    for (const uint64_t lag : {30, 60, 100}) {
+      check(std::llabs(run(lag, 0, 0, true)) <= 30);
+      check(std::llabs(run(lag, 12'000, 300, true)) <= 30);
+      check(std::llabs(run(lag, 12'000, 1'200, true)) <= 30);
+    }
+    check(run(60, 0, 0, false) > 60);  // What it did before.
+
+    // OBS starts slowly, so video is late at first and then catches up. Audio
+    // moves back with it, without dropping any of it.
+    for (const bool video_first : {false, true}) {
+      MediaClock starting;
+      starting.expect_video(display);
+      uint64_t next_audio = video_first ? 400 : 0, next_video = 0, jitter = 1;
+      unsigned lost = 0;
+      for (uint64_t t = 0; t < 60'000; ++t) {
+        const uint64_t lag = t < 5'000 ? 350 : t < 8'000 ? 350 - (t - 5'000) / 10 : 50;
+        const auto wobble = [&] { return (jitter = jitter * 48'271 % 2'147'483'647) % 40; };
+        while (next_audio <= t) {
+          const auto mapped = starting.map(int64_t(next_audio * ms), (10'000 + t + wobble()) * ms,
+                                           nullptr, MediaClock::Stream::Audio);
+          if (!mapped) ++lost;
+          next_audio += 21;
+        }
+        while (next_video + lag <= t) {
+          starting.map(int64_t(next_video * ms), (10'000 + t + wobble()) * ms, nullptr,
+                       MediaClock::Stream::Video);
+          next_video += 33;
+        }
+      }
+      check(lost == 0);
+    }
+
+    // Hidden camera: audio alone, from a phone whose clock runs 100 ppm slow.
+    MediaClock hidden;
+    hidden.expect_video(display);
+    uint64_t last = 0;
+    for (uint64_t i = 0; i < 170'000; ++i) {  // About an hour.
+      const uint64_t now = 10'000 * ms + i * 21'335'467ULL;
+      const auto mapped = hidden.map(int64_t(i * 21'333'333ULL), now, nullptr, MediaClock::Stream::Audio);
+      check(mapped && *mapped > last);
+      last = *mapped;
+      check(*mapped + 30 * ms >= now + MediaClock::kTypicalVideoLagNs);
+    }
+    check(hidden.gap_count() == 0);
+  }
+
   // Smooth playout: newest-frame until 500 ms of steady arrivals, then buffered.
   {
     constexpr uint64_t ms = 1'000'000ULL;
@@ -989,5 +1072,75 @@ int main() {
     check(buffered);
     playout.restart();
     check(!playout.on_frame(now += 33 * ms, pts += 33 * ms));
+  }
+
+  // Video load: a camera faster than the canvas is thinned to an even cadence.
+  {
+    constexpr uint64_t ms = 1'000'000ULL;
+    constexpr uint64_t canvas30 = 33'333'333ULL;
+    const auto shown_per_second = [&](double fps, uint64_t canvas_ns, int jitter_ms, int64_t *longest_gap) {
+      openstream::VideoLoad load;
+      int shown = 0;
+      int64_t last = -1;
+      if (longest_gap) *longest_gap = 0;
+      const int frames = static_cast<int>(fps * 10);
+      for (int i = 0; i < frames; ++i) {
+        const int64_t pts = static_cast<int64_t>(i * 1e9 / fps) + (i * 7 % 5 - 2) * jitter_ms * int64_t(ms) / 2;
+        if (!load.show_frame(std::max<int64_t>(0, pts), 1'000 * ms + pts, 0, canvas_ns)) continue;
+        ++shown;
+        // Leave out the first second, while the camera's rate is still being learned.
+        if (longest_gap && last >= 1'000'000'000) *longest_gap = std::max(*longest_gap, pts - last);
+        last = pts;
+      }
+      return shown / 10.0;
+    };
+    int64_t gap = 0;
+    const double from60 = shown_per_second(60, canvas30, 0, &gap);
+    check(from60 >= 29.9 && from60 <= 31.5);
+    check(gap <= 34'000'000);
+    const double from60_jitter = shown_per_second(60, canvas30, 4, &gap);
+    check(from60_jitter >= 29.5 && from60_jitter <= 31.5);
+    check(gap <= 52'000'000);
+    // A camera at the canvas rate keeps every frame, whatever its jitter.
+    check(shown_per_second(30, canvas30, 8, nullptr) == 30.0);
+    check(shown_per_second(29.97, canvas30, 8, nullptr) >= 29.9);
+    check(shown_per_second(60, 16'666'667ULL, 4, nullptr) == 60.0);
+    check(shown_per_second(60, 0, 0, nullptr) == 60.0);  // No canvas known.
+  }
+
+  // Video load: while decoding is late the picture moves, but costs less.
+  {
+    constexpr uint64_t ms = 1'000'000ULL;
+    openstream::VideoLoad load;
+    uint64_t now = 1'000 * ms;
+    int64_t pts = 0;
+    check(load.show_frame(pts, now, 200 * ms, 0));  // Never hold back the first frame.
+    int shown = 0;
+    for (int i = 0; i < 100; ++i) shown += load.show_frame(pts += 33 * ms, now += 10 * ms, 200 * ms, 0);
+    check(shown == 10);
+    check(load.take_late_frames() == 90 && load.take_late_frames() == 0);
+    check(load.show_frame(pts += 33 * ms, now += 1 * ms, 10 * ms, 0));  // Caught up.
+  }
+
+  // Video load: a decoder that cannot keep up jumps ahead instead of drifting.
+  {
+    constexpr uint64_t ms = 1'000'000ULL;
+    openstream::VideoLoad load;
+    check(!load.drop_packet(0));
+    check(!load.drop_packet(400 * ms));
+    check(load.drop_packet(401 * ms));
+    check(load.drop_packet(250 * ms));  // Keeps dropping until the backlog is gone.
+    check(!load.drop_packet(100 * ms));
+    check(!load.drop_packet(250 * ms));
+    // 60 fps arriving, 45 fps decoded, for ten minutes. The delay stays bounded.
+    openstream::VideoLoad slow;
+    uint64_t now = 0, worst = 0;
+    for (uint64_t i = 0; i < 36'000; ++i) {
+      const uint64_t arrival = i * 16'666'667ULL;
+      now = std::max(now, arrival);
+      worst = std::max(worst, now - arrival);
+      now += slow.drop_packet(now - arrival) ? ms / 10 : 22'222'222ULL;
+    }
+    check(worst < 430 * ms);
   }
 }

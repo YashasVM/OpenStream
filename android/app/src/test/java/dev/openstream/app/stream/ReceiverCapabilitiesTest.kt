@@ -25,4 +25,17 @@ class ReceiverCapabilitiesTest {
         assertEquals("hlg10", ReceiverCapabilities.session(hdr).getString("dynamicRange"))
         assertEquals("video/hevc", ReceiverCapabilities.session(hdr).getString("codec"))
     }
+    @Test fun sendsNoMoreFramesThanTheObsCanvasShows() {
+        fun fps(canvas: Any?) = ReceiverCapabilities.sessionFps(60,
+            ReceiverCapabilities.canvasFps(receiver().apply { if (canvas != null) put("canvasFps", canvas) }))
+        assertEquals(30, fps(30))
+        assertEquals(60, fps(60))
+        assertEquals(60, fps(120))
+        // Older OBS plugins and unusable values keep the chosen frame rate.
+        assertEquals(60, fps(null))
+        assertEquals(60, fps(0))
+        assertEquals(60, fps("30"))
+        assertEquals(60, ReceiverCapabilities.sessionFps(60, ReceiverCapabilities.canvasFps(null)))
+        assertEquals(24, ReceiverCapabilities.sessionFps(24, 30))
+    }
 }

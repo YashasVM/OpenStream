@@ -933,6 +933,8 @@ const char *live_decode_status(AVHWDeviceType type) {
   }
 }
 
+constexpr uint64_t kLoadReportIntervalNs = 10'000'000'000ULL;
+
 uint64_t decode_packets(OpenStreamSource *ctx,
                         AVFormatContext *format_ctx,
                         int video_stream_index,
@@ -974,6 +976,10 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   // not look like timestamp rewinds.
   MediaClock media_clock;
   SmoothPlayout smooth_playout;
+  openstream::VideoLoad video_load;
+  uint64_t canvas_period_ns = canvas_frame_period_ns();
+  uint64_t last_load_report_ns = 0;
+  if (video_decoder_ctx) media_clock.expect_video(canvas_period_ns);
   uint64_t video_frames_output = 0;
   uint64_t audio_frames_output = 0;
   struct Session {
@@ -1002,6 +1008,12 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     }
   }
   uint64_t arrival_ns = 0, delay_ns = 0;
+  // How far decoding is behind the packet being played.
+  uint64_t deadline_ns = 0;
+  const auto playback_lag_ns = [&] {
+    const uint64_t now_ns = os_gettime_ns();
+    return now_ns > deadline_ns ? now_ns - deadline_ns : 0;
+  };
   ctx->srt_transport_ms = 0;
   ctx->measured_video_latency_ns = 0;
   const auto presentation = [&](const AVFrame *decoded, AVRational time_base,
@@ -1128,6 +1140,28 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         return 0;
       }
 
+      if (keyframe_candidate_pending) {
+        const bool verified_keyframe =
+            (frame->flags & AV_FRAME_FLAG_KEY) != 0 ||
+            frame->pict_type == AV_PICTURE_TYPE_I ||
+            (keyframe_candidate_pts != AV_NOPTS_VALUE &&
+             frame->pts == keyframe_candidate_pts);
+        if (!verified_keyframe) {
+          av_frame_unref(frame.get());
+          continue;
+        }
+        awaiting_clean_keyframe = false;
+        keyframe_candidate_pending = false;
+        keyframe_candidate_pts = AV_NOPTS_VALUE;
+      }
+
+      const uint64_t lag_ns = playback_lag_ns();
+      if (!video_load.show_frame(source_timestamp_ns(frame.get(), video_time_base).value_or(-1),
+                                 os_gettime_ns(), lag_ns, canvas_period_ns)) {
+        av_frame_unref(frame.get());
+        continue;
+      }
+
       AVFrame *frame_to_output = frame.get();
       if (frame->hw_frames_ctx != nullptr ||
           (video_hw_state && video_hw_state->hw_active && video_hw_state->hw_negotiated &&
@@ -1174,21 +1208,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         frame_to_output = sw_frame.get();
       }
       consecutive_hw_errors = 0;
-      if (keyframe_candidate_pending) {
-        const bool verified_keyframe =
-            (frame_to_output->flags & AV_FRAME_FLAG_KEY) != 0 ||
-            frame_to_output->pict_type == AV_PICTURE_TYPE_I ||
-            (keyframe_candidate_pts != AV_NOPTS_VALUE &&
-             frame_to_output->pts == keyframe_candidate_pts);
-        if (!verified_keyframe) {
-          av_frame_unref(frame.get());
-          continue;
-        }
-        awaiting_clean_keyframe = false;
-        keyframe_candidate_pending = false;
-        keyframe_candidate_pts = AV_NOPTS_VALUE;
-      }
-
       const uint64_t now_ns = os_gettime_ns();
       auto timestamp = presentation(frame.get(), video_time_base,
                                     MediaClock::Stream::Video, now_ns);
@@ -1228,6 +1247,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
           queue_clock_sync(ctx, true);
         } else if (video_frames_output % 300 == 0) {
           queue_clock_sync(ctx, false);
+          canvas_period_ns = canvas_frame_period_ns();
         }
       }
       av_frame_unref(frame.get());
@@ -1389,6 +1409,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     packet = std::move(ready->packet);
     arrival_ns = ready->arrival_ns;
     delay_ns = ready->delay_ns;
+    deadline_ns = arrival_ns + delay_ns;
     ctx->applied_delay_ns = delay_ns;
     if (video_decoder_ctx && packet->stream_index == video_stream_index) {
       const bool preview_wanted =
@@ -1399,6 +1420,17 @@ uint64_t decode_packets(OpenStreamSource *ctx,
           !obs_source_showing(ctx->source) && !preview_wanted;
       if (skip_hidden_decode) {
         skipped_hidden_video_decode = true;
+        av_packet_unref(packet.get());
+        continue;
+      }
+      const uint64_t lag_ns = playback_lag_ns();
+      if (video_load.drop_packet(lag_ns)) {
+        if (!awaiting_clean_keyframe || keyframe_candidate_pending) {
+          blog(LOG_WARNING,
+               "[OpenStream] Video is %" PRIu64 " ms behind; skipping to a new keyframe",
+               static_cast<uint64_t>(lag_ns / 1'000'000));
+          invalidate_video_chain("video fell behind");
+        }
         av_packet_unref(packet.get());
         continue;
       }
@@ -1466,6 +1498,16 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         continue;
       }
       drain_video();
+      const uint64_t now_ns = os_gettime_ns();
+      if (now_ns - last_load_report_ns >= kLoadReportIntervalNs) {
+        last_load_report_ns = now_ns;
+        if (const uint64_t late = video_load.take_late_frames()) {
+          blog(LOG_INFO,
+               "[OpenStream] This computer was too busy to show %" PRIu64
+               " phone frame(s); kept the video live instead",
+               late);
+        }
+      }
     } else if (audio_stream_index >= 0 && packet->stream_index == audio_stream_index) {
       if (!audio_decoder_ctx && audio_decoder_ctx_ptr && audio_params) {
         int open_err = 0;
