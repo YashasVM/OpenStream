@@ -35,6 +35,7 @@ class Phone:
         self.sender = None
         self.running = True
         self.open = True
+        self.radio = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         phone = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -83,18 +84,17 @@ class Phone:
             return {"ok": True, "micOnly": body["enabled"]}
         return {"ok": True}
 
+    def say(self, message):
+        beacon = {"type": "dev.shin.phone", "version": 1, "instanceId": "synthetic-phone", **message}
+        self.radio.sendto(b"SHIN_PHONE/1 " + json.dumps(beacon).encode(), ("127.0.0.1", DISCOVERY_PORT))
+
     def announce(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
-            while self.running:
-                if not self.open:
-                    time.sleep(0.05)
-                    continue
-                beacon = {"type": "dev.shin.phone", "version": 1, "name": "Synthetic phone",
-                          "instanceId": "synthetic-phone", "listenerPort": self.media_port,
+        while self.running:
+            if self.open:
+                self.say({"name": "Synthetic phone", "listenerPort": self.media_port,
                           "controlPort": self.server.server_port, "latencyMs": 80,
-                          "busy": bool(self.owner), "reservedBy": self.owner}
-                out.sendto(b"SHIN_PHONE/1 " + json.dumps(beacon).encode(), ("127.0.0.1", DISCOVERY_PORT))
-                time.sleep(0.3)
+                          "busy": bool(self.owner), "reservedBy": self.owner})
+            time.sleep(0.3)
 
     def start_camera(self):
         command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-re",
@@ -129,9 +129,7 @@ class Phone:
         self.open = False
         self.owner = ""
         self.stop_camera()
-        goodbye = {"type": "dev.shin.phone", "version": 1, "instanceId": "synthetic-phone", "closed": True}
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
-            out.sendto(b"SHIN_PHONE/1 " + json.dumps(goodbye).encode(), ("127.0.0.1", DISCOVERY_PORT))
+        self.say({"closed": True})
 
     def connect(self):
         self.start_camera()
