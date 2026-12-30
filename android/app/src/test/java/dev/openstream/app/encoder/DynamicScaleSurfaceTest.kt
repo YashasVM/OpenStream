@@ -7,26 +7,11 @@ import org.junit.Test
 
 class DynamicScaleSurfaceTest {
     @Test
-    fun twoQueuedFramesPreservesBothInsteadOfDroppingOnShortHiccup() {
-        // Single queued frame renders normally with zero drops.
-        assertEquals(FrameDrainPlan(skipCount = 0, consumeCount = 1), computeFrameDrainPlan(1))
-
-        // Two queued frames (e.g. one ~33 ms GL hiccup): render the older frame first
-        // and leave 1 frame pending so both frames keep their own sensor timestamps.
-        val firstPass = computeFrameDrainPlan(2)
-        assertEquals(FrameDrainPlan(skipCount = 0, consumeCount = 1), firstPass)
-        val remaining = 2 - firstPass.consumeCount
-        assertEquals(1, remaining)
-        val secondPass = computeFrameDrainPlan(remaining)
-        assertEquals(FrameDrainPlan(skipCount = 0, consumeCount = 1), secondPass)
-        assertEquals(0, remaining - secondPass.consumeCount)
-    }
-
-    @Test
-    fun realBacklogOfThreeOrMoreFramesDropsStaleFramesToLatest() {
-        assertEquals(FrameDrainPlan(skipCount = 2, consumeCount = 3), computeFrameDrainPlan(3))
-        assertEquals(FrameDrainPlan(skipCount = 4, consumeCount = 5), computeFrameDrainPlan(5))
-        assertEquals(FrameDrainPlan(skipCount = 0, consumeCount = 0), computeFrameDrainPlan(0))
+    fun skipsUnchangedPositiveRawSensorTimestampsOnly() {
+        assertFalse(isDuplicateSensorTimestamp(rawTimestampNs = 100_000_000L, lastRawTimestampNs = 0L))
+        assertTrue(isDuplicateSensorTimestamp(rawTimestampNs = 100_000_000L, lastRawTimestampNs = 100_000_000L))
+        assertFalse(isDuplicateSensorTimestamp(rawTimestampNs = 133_333_333L, lastRawTimestampNs = 100_000_000L))
+        assertFalse(isDuplicateSensorTimestamp(rawTimestampNs = 0L, lastRawTimestampNs = 0L))
     }
 
     @Test
@@ -101,83 +86,5 @@ class DynamicScaleSurfaceTest {
         // Sensor X (1920) maps to viewportHeight (1080); sensor Y (1080) maps to viewportWidth (608).
         assertEquals(0.25f / 1080f, params.stepU, 1e-7f)
         assertEquals(0.25f / 608f, params.stepV, 1e-7f)
-    }
-
-    @Test
-    fun realtimeSensorTimestampPassesThroughUnchanged() {
-        val ts = 123_456_789_000L
-        assertEquals(
-            ts,
-            normalizeFrameTimestampNs(
-                rawTimestampNs = ts,
-                sensorUsesRealtimeClock = true,
-                monotonicNs = 0L,
-                boottimeNs = 0L,
-                lastSubmittedNs = 0L,
-            ),
-        )
-    }
-
-    @Test
-    fun monotonicSensorTimestampTranslatesToBoottimeWithoutCallbackJitter() {
-        val sleepOffsetNs = 600_000_000_000L // 10 min sleep gap between MONOTONIC and BOOTTIME
-        val frame1SensorMonoNs = 50_000_000_000L
-        val frame2SensorMonoNs = 50_033_333_333L
-
-        // Frame 1 arrives after 8 ms GL delay; frame 2 arrives after 22 ms GL delay.
-        val out1 = normalizeFrameTimestampNs(
-            rawTimestampNs = frame1SensorMonoNs,
-            sensorUsesRealtimeClock = false,
-            monotonicNs = frame1SensorMonoNs + 8_000_000L,
-            boottimeNs = frame1SensorMonoNs + 8_000_000L + sleepOffsetNs,
-            lastSubmittedNs = 0L,
-        )
-        val out2 = normalizeFrameTimestampNs(
-            rawTimestampNs = frame2SensorMonoNs,
-            sensorUsesRealtimeClock = false,
-            monotonicNs = frame2SensorMonoNs + 22_000_000L,
-            boottimeNs = frame2SensorMonoNs + 22_000_000L + sleepOffsetNs,
-            lastSubmittedNs = out1,
-        )
-
-        assertEquals(frame1SensorMonoNs + sleepOffsetNs, out1)
-        assertEquals(frame2SensorMonoNs + sleepOffsetNs, out2)
-        // Hardware 33.333 ms cadence is preserved exactly despite 14 ms callback jitter.
-        assertEquals(33_333_333L, out2 - out1)
-    }
-
-    @Test
-    fun nonMonotonicOrZeroTimestampFallsBackSafelyAndStaysMonotonic() {
-        val boottimeNs = 900_000_000_000L
-        assertEquals(
-            boottimeNs,
-            normalizeFrameTimestampNs(
-                rawTimestampNs = 0L,
-                sensorUsesRealtimeClock = false,
-                monotonicNs = 100_000_000_000L,
-                boottimeNs = boottimeNs,
-                lastSubmittedNs = 0L,
-            ),
-        )
-        // Implausible raw timestamp (10 seconds off from monotonic) falls back to boottime.
-        assertEquals(
-            boottimeNs,
-            normalizeFrameTimestampNs(
-                rawTimestampNs = 90_000_000_000L,
-                sensorUsesRealtimeClock = false,
-                monotonicNs = 100_000_000_000L,
-                boottimeNs = boottimeNs,
-                lastSubmittedNs = 0L,
-            ),
-        )
-        // Duplicate or backward timestamp still advances monotonically.
-        val monotonic = normalizeFrameTimestampNs(
-            rawTimestampNs = boottimeNs - 5_000L,
-            sensorUsesRealtimeClock = true,
-            monotonicNs = 0L,
-            boottimeNs = boottimeNs,
-            lastSubmittedNs = boottimeNs,
-        )
-        assertTrue(monotonic > boottimeNs)
     }
 }

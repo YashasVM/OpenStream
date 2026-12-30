@@ -27,15 +27,14 @@ import kotlin.math.max
  *
  * Anchors on the first actual AudioRecord read (eliminating startRecording()
  * cold-start bias), uses HAL AudioRecord.getTimestamp(TIMEBASE_BOOTTIME) when
- * valid to smoothly correct ADC crystal drift and step past overruns or audio
- * route switches, and guarantees strictly monotonic PTS.
+ * valid to smoothly slew ADC crystal drift and step forward past overruns or
+ * audio route switches, and never steps backwards so AAC sample cadence stays intact.
  */
 internal class AudioTimestampTracker(private val sampleRate: Int) {
     private var anchored = false
     private var halAnchored = false
     private var consecutiveHalFailures = 0
     private var anchorPtsUs = 0L
-    private var lastEmittedPtsUs = Long.MIN_VALUE
 
     fun nextPresentationTimeUs(
         capturedSamplesBeforeRead: Long,
@@ -51,8 +50,6 @@ internal class AudioTimestampTracker(private val sampleRate: Int) {
 
         val halPtsUs = if (halFramePosition != null && halTimestampNs != null && halTimestampNs > 0L) {
             val frameDelta = capturedSamplesBeforeRead - halFramePosition
-            // Reject implausible frame deltas (e.g. broken HAL wrap/reset) and
-            // timestamps from the wrong clock domain (e.g. CLOCK_MONOTONIC after sleep).
             if (abs(frameDelta) <= sampleRate.toLong()) {
                 val candidateUs = halTimestampNs / 1_000L + frameDelta * 1_000_000L / sampleRate
                 if (candidateUs in (nowUs - MAX_HAL_PAST_US)..(nowUs + MAX_HAL_FUTURE_US)) {
@@ -78,6 +75,7 @@ internal class AudioTimestampTracker(private val sampleRate: Int) {
         }
 
         val sampleOffsetUs = capturedSamplesBeforeRead * 1_000_000L / sampleRate
+        val maxSlewUs = minOf(MAX_SLEW_STEP_US, (blockDurationUs / 4L).coerceAtLeast(1L))
         if (!anchored) {
             anchored = true
             halAnchored = halPtsUs != null
@@ -87,41 +85,28 @@ internal class AudioTimestampTracker(private val sampleRate: Int) {
             if (halPtsUs != null) {
                 halAnchored = true
                 val errorUs = halPtsUs - nominalPtsUs
-                val absErrorUs = abs(errorUs)
                 when {
-                    absErrorUs >= STEP_THRESHOLD_US -> {
-                        // Overrun, xrun, or microphone route switch: resync immediately.
-                        anchorPtsUs += errorUs
-                    }
-                    absErrorUs >= DEADBAND_US -> {
-                        // Smoothly slew crystal clock drift without introducing audible jitter.
-                        val correctionUs = (errorUs / 4L).coerceIn(-MAX_SLEW_STEP_US, MAX_SLEW_STEP_US)
-                        anchorPtsUs += correctionUs
+                    // Forward jump (overrun or route switch): resync immediately.
+                    errorUs >= STEP_THRESHOLD_US -> anchorPtsUs += errorUs
+                    // Backward jump: never step backwards and collapse sample spacing.
+                    errorUs <= -STEP_THRESHOLD_US -> Unit
+                    abs(errorUs) >= DEADBAND_US -> {
+                        anchorPtsUs += (errorUs / 4L).coerceIn(-maxSlewUs, maxSlewUs)
                     }
                 }
             } else if (!halAnchored) {
-                // Fallback when HAL getTimestamp is unavailable: bound severe drift or overruns
-                // against CLOCK_BOOTTIME without reacting to normal thread-scheduling jitter.
                 val fallbackErrorUs = fallbackPtsUs - nominalPtsUs
-                if (abs(fallbackErrorUs) >= FALLBACK_DRIFT_THRESHOLD_US) {
-                    val correctionUs = if (abs(fallbackErrorUs) >= FALLBACK_STEP_THRESHOLD_US) {
-                        fallbackErrorUs
-                    } else {
-                        (fallbackErrorUs / 4L).coerceIn(-MAX_SLEW_STEP_US, MAX_SLEW_STEP_US)
+                when {
+                    fallbackErrorUs >= FALLBACK_STEP_THRESHOLD_US -> anchorPtsUs += fallbackErrorUs
+                    fallbackErrorUs <= -FALLBACK_STEP_THRESHOLD_US -> Unit
+                    abs(fallbackErrorUs) >= FALLBACK_DRIFT_THRESHOLD_US -> {
+                        anchorPtsUs += (fallbackErrorUs / 4L).coerceIn(-maxSlewUs, maxSlewUs)
                     }
-                    anchorPtsUs += correctionUs
                 }
             }
         }
 
-        val rawPtsUs = anchorPtsUs + sampleOffsetUs
-        val monotonicPtsUs = if (lastEmittedPtsUs == Long.MIN_VALUE) {
-            rawPtsUs
-        } else {
-            max(rawPtsUs, lastEmittedPtsUs + MIN_PTS_STEP_US)
-        }
-        lastEmittedPtsUs = monotonicPtsUs
-        return monotonicPtsUs
+        return anchorPtsUs + sampleOffsetUs
     }
 
     val isHalAnchored: Boolean get() = halAnchored
@@ -134,7 +119,6 @@ internal class AudioTimestampTracker(private val sampleRate: Int) {
         private const val STEP_THRESHOLD_US = 120_000L
         private const val FALLBACK_DRIFT_THRESHOLD_US = 150_000L
         private const val FALLBACK_STEP_THRESHOLD_US = 300_000L
-        private const val MIN_PTS_STEP_US = 1_000L
         private const val MAX_CONSECUTIVE_HAL_FAILURES = 3
     }
 }
@@ -158,7 +142,6 @@ class MediaCodecAudioEncoder(
     @Volatile internal var meter: PcmProcessor? = null
         private set
     private var captureThread: Thread? = null
-    private val outputInfo = MediaCodec.BufferInfo()
     @Volatile private var captureGeneration = 0L
     private val lifecycleLock = Any()
     private val deliveryLock = Any()
@@ -225,6 +208,7 @@ class MediaCodecAudioEncoder(
                 // Align PCM reads to exactly 1024 samples (21.33 ms @ 48 kHz = 1 AAC-LC frame)
                 // to avoid partial-frame buffering jitter inside MediaCodec.
                 val pcmBuffer = ByteArray(AAC_LC_FRAME_SAMPLES * bytesPerSampleFrame())
+                val outputInfo = MediaCodec.BufferInfo()
                 val audioTimestamp = AudioTimestamp()
                 val timestampTracker = AudioTimestampTracker(sampleRate)
                 var capturedSamples = 0L
@@ -299,14 +283,14 @@ class MediaCodecAudioEncoder(
                                 Log.w(TAG, "Dropping audio input frame: no codec input buffer available (total dropped=$droppedInputFrames)")
                             }
                             capturedSamples += samplesRead
-                            drainEncoder(encoder, generation)
+                            drainEncoder(encoder, generation, outputInfo)
                         } else if (bytesRead < 0) {
                             // AudioRecord reports terminal capture failures as negative error codes.
                             // In particular ERROR_DEAD_OBJECT requires the recorder to be recreated;
                             // continuing here would spin the urgent-audio thread and never recover audio.
                             throw IllegalStateException("AudioRecord read failed: $bytesRead")
                         } else {
-                            drainEncoder(encoder, generation)
+                            drainEncoder(encoder, generation, outputInfo)
                         }
                     }
                 } catch (error: Exception) {
@@ -371,8 +355,7 @@ class MediaCodecAudioEncoder(
         runCatching { encoder?.release() }
     }
 
-    private fun drainEncoder(encoder: MediaCodec, generation: Long) {
-        val info = outputInfo
+    private fun drainEncoder(encoder: MediaCodec, generation: Long, info: MediaCodec.BufferInfo) {
         while (captureGeneration == generation) {
             val outputIndex = encoder.dequeueOutputBuffer(info, 0)
             if (captureGeneration != generation) break

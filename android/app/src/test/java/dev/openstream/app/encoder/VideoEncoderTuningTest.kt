@@ -100,22 +100,44 @@ class VideoEncoderTuningTest {
     }
 
     @Test
-    fun levelUsesHighestReachableBitrateNotReducedStartingBitrate() {
-        // Example: 1080p30 HEVC configured for 20 Mbps ceiling starting at 6 Mbps under
-        // thermal/ABR cap must still pick Level 4.1 (20 Mbps) instead of Level 4.0 (12 Mbps).
-        val ceilingBitrate = maxOf(20_000_000, 6_000_000)
-        assertEquals(
-            CodecProfileLevel.HEVCMainTierLevel41,
-            selectRecommendedCodecLevel(
-                MediaFormat.MIMETYPE_VIDEO_HEVC, 1920, 1080, 30, ceilingBitrate, allHevcLevels,
-            ),
-        )
-        // Example: 1080p30 AVC configured for 25 Mbps ceiling starting at 8 Mbps must pick
-        // Level 4.1 (50 Mbps) instead of Level 4.0 (20 Mbps).
+    fun profileCeilingCoversRuntimeBitrateIncreasesWithoutReconfigure() {
+        // 1080p30 AVC configured at 12 Mbps can be raised to 25 Mbps at runtime -> Level 4.1 (50 Mbps).
+        val avc1080Ceiling = profileLevelBitrateCeiling(CodecPreference.ForceAvc, 1920, 30, 12_000_000)
+        assertEquals(25_000_000, avc1080Ceiling)
         assertEquals(
             CodecProfileLevel.AVCLevel41,
             selectRecommendedCodecLevel(
-                MediaFormat.MIMETYPE_VIDEO_AVC, 1920, 1080, 30, maxOf(25_000_000, 8_000_000), allAvcLevels,
+                MediaFormat.MIMETYPE_VIDEO_AVC, 1920, 1080, 30, avc1080Ceiling, allAvcLevels,
+            ),
+        )
+
+        // 1080p60 AVC starting at 12 Mbps can reach 25 Mbps -> Level 4.2 (50 Mbps).
+        val avc1080p60Ceiling = profileLevelBitrateCeiling(CodecPreference.ForceAvc, 1920, 60, 12_000_000)
+        assertEquals(25_000_000, avc1080p60Ceiling)
+        assertEquals(
+            CodecProfileLevel.AVCLevel42,
+            selectRecommendedCodecLevel(
+                MediaFormat.MIMETYPE_VIDEO_AVC, 1920, 1080, 60, avc1080p60Ceiling, allAvcLevels,
+            ),
+        )
+
+        // 1080p30 HLG10 starting at 8 Mbps under a thermal cap can reach 20 Mbps -> Main Tier Level 4.1.
+        val hlg1080Ceiling = profileLevelBitrateCeiling(CodecPreference.HevcMain10, 1920, 30, 8_000_000)
+        assertEquals(20_000_000, hlg1080Ceiling)
+        assertEquals(
+            CodecProfileLevel.HEVCMainTierLevel41,
+            selectRecommendedCodecLevel(
+                MediaFormat.MIMETYPE_VIDEO_HEVC, 1920, 1080, 30, hlg1080Ceiling, allHevcLevels,
+            ),
+        )
+
+        // 4K30 HLG10 starting at 15 Mbps under a thermal cap can reach 40 Mbps -> Main Tier Level 5.1.
+        val hlg4kCeiling = profileLevelBitrateCeiling(CodecPreference.HevcMain10, 3840, 30, 15_000_000)
+        assertEquals(40_000_000, hlg4kCeiling)
+        assertEquals(
+            CodecProfileLevel.HEVCMainTierLevel51,
+            selectRecommendedCodecLevel(
+                MediaFormat.MIMETYPE_VIDEO_HEVC, 3840, 2160, 30, hlg4kCeiling, allHevcLevels,
             ),
         )
     }

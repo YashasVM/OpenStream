@@ -662,8 +662,6 @@ class Camera2Controller(
             exclusiveStreamingOutput = hdr || exclusiveOutput
             triedExclusiveFallback = false
             streamingSurface = encodedSurface
-            lastDispatchedFace = null
-            lastFaceDispatchNs = 0L
             if (camera == null) {
                 startPreview()
             } else {
@@ -685,8 +683,6 @@ class Camera2Controller(
             streamingSurface = null
             streamingHdr = false
             exclusiveStreamingOutput = false
-            lastDispatchedFace = null
-            lastFaceDispatchNs = 0L
             // Always restore targetFps so reconnects never inherit a reduced dynamic FPS.
             dynamicFps = targetFps
             selectFpsRange(availableFpsRanges, targetFps)?.let { captureFpsRange = it }
@@ -1156,8 +1152,11 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoomRatio)
         } else {
             val sensor = sensorRect ?: return
-            val crop = centeredCropRegion(sensor.left, sensor.top, sensor.right, sensor.bottom, currentZoomRatio)
-            builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(crop.left, crop.top, crop.right, crop.bottom))
+            val cropWidth = (sensor.width() / currentZoomRatio).toInt()
+            val cropHeight = (sensor.height() / currentZoomRatio).toInt()
+            val left = (sensor.width() - cropWidth) / 2
+            val top = (sensor.height() - cropHeight) / 2
+            builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropWidth, top + cropHeight))
         }
     }
 

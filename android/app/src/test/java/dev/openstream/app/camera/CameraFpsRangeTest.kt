@@ -37,16 +37,4 @@ class CameraFpsRangeTest {
         assertNull(selectCameraFpsRange(emptyList(), desiredFps = 30, targetFps = 30))
         assertNull(selectCameraFpsRange(listOf(60 to 60), desiredFps = 30, targetFps = 30))
     }
-
-    @Test
-    fun centeredCropRegionHonorsNonZeroSensorOrigin() {
-        val crop = centeredCropRegion(
-            sensorLeft = 100,
-            sensorTop = 200,
-            sensorRight = 4100,
-            sensorBottom = 3200,
-            zoomRatio = 2.0f,
-        )
-        assertEquals(CameraCropRegion(1100, 950, 3100, 2450), crop)
-    }
 }

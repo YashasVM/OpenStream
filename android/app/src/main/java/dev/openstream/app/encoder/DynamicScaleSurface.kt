@@ -14,7 +14,6 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
@@ -25,6 +24,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+
+internal fun isDuplicateSensorTimestamp(rawTimestampNs: Long, lastRawTimestampNs: Long): Boolean =
+    rawTimestampNs > 0L && rawTimestampNs == lastRawTimestampNs
 
 internal data class DownscaleFilterParams(
     val useMultiTap: Boolean,
@@ -70,64 +72,7 @@ internal fun computeDownscaleFilterParams(
     return DownscaleFilterParams(useMultiTap, stepU, stepV, minU, minV, maxU, maxV)
 }
 
-internal data class FrameDrainPlan(
-    val skipCount: Int,
-    val consumeCount: Int,
-)
-
-/**
- * Decides how many queued camera frames to skip before rendering one frame.
- *
- * A 2-frame burst is a normal single-frame scheduling hiccup: both frames are
- * preserved in order with their original sensor timestamps so downstream video
- * pacing stays smooth (no dropped-frame stutter). Only a real backlog (> 2
- * queued frames) drops stale intermediate frames to jump back to live.
- */
-internal fun computeFrameDrainPlan(
-    queuedFrames: Int,
-    maxBufferedFrames: Int = MAX_BUFFERED_FRAMES,
-): FrameDrainPlan {
-    if (queuedFrames <= 0) return FrameDrainPlan(skipCount = 0, consumeCount = 0)
-    return if (queuedFrames <= maxBufferedFrames) {
-        FrameDrainPlan(skipCount = 0, consumeCount = 1)
-    } else {
-        FrameDrainPlan(skipCount = queuedFrames - 1, consumeCount = queuedFrames)
-    }
-}
-
-private const val MAX_BUFFERED_FRAMES = 2
 private const val DOWNSCALE_MULTITAP_THRESHOLD = 1.25f
-private const val MONOTONIC_TRANSLATION_WINDOW_NS = 2_000_000_000L
-private const val MIN_VIDEO_PTS_STEP_NS = 1_000L
-
-/**
- * Normalizes a SurfaceTexture frame timestamp into the CLOCK_BOOTTIME domain.
- *
- * When the camera sensor reports REALTIME timestamps, rawTimestampNs is already
- * in CLOCK_BOOTTIME. When the sensor uses UNKNOWN (typically CLOCK_MONOTONIC),
- * translating by (boottimeNs - monotonicNs) preserves exact hardware frame
- * intervals instead of adding GL thread wakeup jitter.
- */
-internal fun normalizeFrameTimestampNs(
-    rawTimestampNs: Long,
-    sensorUsesRealtimeClock: Boolean,
-    monotonicNs: Long,
-    boottimeNs: Long,
-    lastSubmittedNs: Long,
-): Long {
-    val candidateNs = when {
-        sensorUsesRealtimeClock && rawTimestampNs > 0L -> rawTimestampNs
-        !sensorUsesRealtimeClock && rawTimestampNs > 0L &&
-            abs(monotonicNs - rawTimestampNs) <= MONOTONIC_TRANSLATION_WINDOW_NS ->
-            rawTimestampNs + (boottimeNs - monotonicNs)
-        else -> boottimeNs
-    }
-    return if (lastSubmittedNs > 0L && candidateNs <= lastSubmittedNs) {
-        lastSubmittedNs + MIN_VIDEO_PTS_STEP_NS
-    } else {
-        candidateNs
-    }
-}
 
 /**
  * Feature #3: Thin EGL/GLES 2.0 surface bridge sitting between Camera2 and
@@ -149,11 +94,9 @@ class DynamicScaleSurface(
     private val released = AtomicBoolean(false)
     private val outputPaused = AtomicBoolean(false)
     private val flashFramesRemaining = AtomicInteger(0)
-    private val pendingFrames = AtomicInteger(0)
     private val frameRateLimiter = FrameRateLimiter()
-    private val drainFramesRunnable = Runnable { drawLatestFrameOnGlThread() }
     private var consecutiveSwapErrors = 0
-    private var lastSubmittedPtsNs = 0L
+    private var lastRawSensorTimestampNs = 0L
     @Volatile var maxOutputFps = 0
     @Volatile var onFatalOutputError: ((String) -> Unit)? = null
     private var glThread: HandlerThread? = null
@@ -194,7 +137,7 @@ class DynamicScaleSurface(
 
     fun start(initialEncoderSurface: Surface, initialWidth: Int, initialHeight: Int) {
         if (released.get()) error("DynamicScaleSurface already released")
-        val thread = HandlerThread("OpenStreamGlScaler", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+        val thread = HandlerThread("OpenStreamGlScaler").apply { start() }
         glThread = thread
         val handler = Handler(thread.looper)
         glHandler = handler
@@ -207,13 +150,7 @@ class DynamicScaleSurface(
                 bindOutputSurfaceOnGlThread(initialEncoderSurface, initialWidth, initialHeight)
                 val st = SurfaceTexture(oesTextureId).apply {
                     setDefaultBufferSize(captureWidth, captureHeight)
-                    setOnFrameAvailableListener({
-                        // Coalesce burst arrivals so stale camera buffers are dropped before
-                        // spending GPU draw or MediaCodec encode work on them.
-                        if (pendingFrames.getAndIncrement() == 0 && !released.get()) {
-                            handler.post(drainFramesRunnable)
-                        }
-                    }, handler)
+                    setOnFrameAvailableListener({ drawLatestFrameOnGlThread() }, handler)
                 }
                 surfaceTexture = st
                 cameraInputSurface = Surface(st)
@@ -372,12 +309,20 @@ class DynamicScaleSurface(
         aTexCoordLoc = GLES20.glGetAttribLocation(programId, "aTexCoord")
         uTexMatrixLoc = GLES20.glGetUniformLocation(programId, "uTexMatrix")
 
-        downscaleProgramId = linkProgram(VERTEX_SHADER, DOWNSCALE_FRAGMENT_SHADER)
-        dsPositionLoc = GLES20.glGetAttribLocation(downscaleProgramId, "aPosition")
-        dsTexCoordLoc = GLES20.glGetAttribLocation(downscaleProgramId, "aTexCoord")
-        dsTexMatrixLoc = GLES20.glGetUniformLocation(downscaleProgramId, "uTexMatrix")
-        dsTexStepLoc = GLES20.glGetUniformLocation(downscaleProgramId, "uTexStep")
-        dsTexBoundsLoc = GLES20.glGetUniformLocation(downscaleProgramId, "uTexBounds")
+        // The 4-tap downscale shader is optional: fall back to the 1-tap shader if
+        // a driver refuses to compile or link it.
+        runCatching {
+            val dsProgram = linkProgram(VERTEX_SHADER, DOWNSCALE_FRAGMENT_SHADER)
+            downscaleProgramId = dsProgram
+            dsPositionLoc = GLES20.glGetAttribLocation(dsProgram, "aPosition")
+            dsTexCoordLoc = GLES20.glGetAttribLocation(dsProgram, "aTexCoord")
+            dsTexMatrixLoc = GLES20.glGetUniformLocation(dsProgram, "uTexMatrix")
+            dsTexStepLoc = GLES20.glGetUniformLocation(dsProgram, "uTexStep")
+            dsTexBoundsLoc = GLES20.glGetUniformLocation(dsProgram, "uTexBounds")
+        }.onFailure { err ->
+            Log.w(TAG, "4-tap downscale shader unavailable; using 1-tap shader", err)
+            downscaleProgramId = 0
+        }
         activeProgramId = 0
     }
 
@@ -418,55 +363,19 @@ class DynamicScaleSurface(
     private fun drawLatestFrameOnGlThread() {
         val st = surfaceTexture ?: return
         if (released.get()) return
-        if (outputPaused.get() || encoderEglSurface == EGL14.EGL_NO_SURFACE) {
-            // While output is paused (e.g. mid-stream resolution switch), drain all
-            // queued buffers immediately so Camera2 never stalls.
-            val queued = pendingFrames.getAndSet(0)
-            try {
-                for (i in 0 until queued) {
-                    st.updateTexImage()
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "GL scaler paused drain skipped: ${t.message}")
-            }
-            return
-        }
-
-        var plan: FrameDrainPlan
-        var remainingAfterClaim: Int
-        while (true) {
-            val current = pendingFrames.get()
-            if (current <= 0) return
-            plan = computeFrameDrainPlan(current)
-            val next = current - plan.consumeCount
-            if (pendingFrames.compareAndSet(current, next)) {
-                remainingAfterClaim = next
-                break
-            }
-        }
-
         try {
-            // Drop stale frames only when a real backlog (> 2 queued) exists; a
-            // 2-frame scheduling hiccup renders both frames with their own sensor PTS.
-            for (i in 0 until plan.skipCount) {
-                st.updateTexImage()
-            }
+            // Always consume incoming camera buffer so Camera2 never stalls even while paused.
             st.updateTexImage()
             if (outputPaused.get() || encoderEglSurface == EGL14.EGL_NO_SURFACE) return
             val rawTimestampNs = st.timestamp
+            if (isDuplicateSensorTimestamp(rawTimestampNs, lastRawSensorTimestampNs)) return
+            if (rawTimestampNs > 0L) lastRawSensorTimestampNs = rawTimestampNs
             val ptsNs = if (sensorUsesRealtimeClock && rawTimestampNs > 0L) {
-                normalizeFrameTimestampNs(rawTimestampNs, true, 0L, 0L, lastSubmittedPtsNs)
+                rawTimestampNs
             } else {
-                normalizeFrameTimestampNs(
-                    rawTimestampNs = rawTimestampNs,
-                    sensorUsesRealtimeClock = sensorUsesRealtimeClock,
-                    monotonicNs = System.nanoTime(),
-                    boottimeNs = SystemClock.elapsedRealtimeNanos(),
-                    lastSubmittedNs = lastSubmittedPtsNs,
-                )
+                SystemClock.elapsedRealtimeNanos()
             }
             if (!frameRateLimiter.shouldRender(ptsNs, maxOutputFps)) return
-            lastSubmittedPtsNs = ptsNs
             st.getTransformMatrix(texMatrix)
             // Preserve the producer crop and remove any HAL rotation, reflection and GL Y flip.
             // The quad already samples in raw top-left sensor coordinates.
@@ -507,14 +416,15 @@ class DynamicScaleSurface(
                     texOffsetU = texMatrix[12],
                     texOffsetV = texMatrix[13],
                 )
-                val targetProgram = if (filter.useMultiTap) downscaleProgramId else programId
+                val useMultiTap = filter.useMultiTap && downscaleProgramId != 0
+                val targetProgram = if (useMultiTap) downscaleProgramId else programId
                 if (activeProgramId != targetProgram) {
                     GLES20.glUseProgram(targetProgram)
                     activeProgramId = targetProgram
                 }
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
                 GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-                if (filter.useMultiTap) {
+                if (useMultiTap) {
                     GLES20.glUniformMatrix4fv(dsTexMatrixLoc, 1, false, texMatrix, 0)
                     GLES20.glUniform2f(dsTexStepLoc, filter.stepU, filter.stepV)
                     GLES20.glUniform4f(dsTexBoundsLoc, filter.minU, filter.minV, filter.maxU, filter.maxV)
@@ -545,15 +455,11 @@ class DynamicScaleSurface(
             }
         } catch (t: Throwable) {
             Log.w(TAG, "GL scaler frame blit skipped: ${t.message}")
-        } finally {
-            if (remainingAfterClaim > 0 && !released.get()) {
-                glHandler?.post(drainFramesRunnable)
-            }
         }
     }
 
     private fun cleanupOnGlThread() {
-        pendingFrames.set(0)
+        lastRawSensorTimestampNs = 0L
         runCatching { surfaceTexture?.setOnFrameAvailableListener(null) }
         runCatching { cameraInputSurface?.release() }
         cameraInputSurface = null
@@ -621,7 +527,11 @@ class DynamicScaleSurface(
         GLES20.glCompileShader(shader)
         val status = IntArray(1)
         GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
-        check(status[0] != 0) { "Shader compile failed: ${GLES20.glGetShaderInfoLog(shader)}" }
+        if (status[0] == 0) {
+            val log = GLES20.glGetShaderInfoLog(shader)
+            GLES20.glDeleteShader(shader)
+            error("Shader compile failed: $log")
+        }
         return shader
     }
 

@@ -156,26 +156,39 @@ class AudioTimestampTrackerTest {
     }
 
     @Test
-    fun neverEmitsBackwardsTimestampOnNegativeHalJump() {
+    fun backwardHalJumpPreservesNormalSampleCadenceAcrossFollowingFrames() {
         val tracker = AudioTimestampTracker(SAMPLE_RATE)
         val startUs = 40_000_000L
         val frameUs = SAMPLES_PER_FRAME * 1_000_000L / SAMPLE_RATE
 
-        val pts0 = tracker.nextPresentationTimeUs(
+        var prevPts = tracker.nextPresentationTimeUs(
             capturedSamplesBeforeRead = 0L,
             samplesRead = SAMPLES_PER_FRAME,
             nowBoottimeNs = (startUs + frameUs) * 1_000L,
             halFramePosition = SAMPLES_PER_FRAME.toLong(),
             halTimestampNs = (startUs + frameUs) * 1_000L,
         )
-        val pts1 = tracker.nextPresentationTimeUs(
-            capturedSamplesBeforeRead = SAMPLES_PER_FRAME.toLong(),
-            samplesRead = SAMPLES_PER_FRAME,
-            nowBoottimeNs = (startUs + 2 * frameUs) * 1_000L,
-            halFramePosition = (2 * SAMPLES_PER_FRAME).toLong(),
-            halTimestampNs = (startUs + 2 * frameUs - 200_000L) * 1_000L,
-        )
-        assertTrue("PTS must strictly increase even on backward HAL jump", pts1 > pts0)
+
+        // Inject a sudden -200 ms backward HAL jump, then 15 normal frames.
+        // Every frame must keep ~21.33 ms spacing (never collapsing to 1 ms).
+        for (i in 1..15) {
+            val captured = i.toLong() * SAMPLES_PER_FRAME
+            val nowUs = startUs + (i + 1) * frameUs
+            val halUs = if (i == 1) nowUs - 200_000L else null
+            val pts = tracker.nextPresentationTimeUs(
+                capturedSamplesBeforeRead = captured,
+                samplesRead = SAMPLES_PER_FRAME,
+                nowBoottimeNs = nowUs * 1_000L,
+                halFramePosition = if (halUs != null) captured + SAMPLES_PER_FRAME else null,
+                halTimestampNs = halUs?.times(1_000L),
+            )
+            val step = pts - prevPts
+            assertTrue(
+                "Frame $i spacing collapsed after backward jump (step=$step us, expected ~$frameUs us)",
+                step in (frameUs - 3_000L)..(frameUs + 3_000L),
+            )
+            prevPts = pts
+        }
     }
 
     private companion object {

@@ -7,18 +7,18 @@ import android.media.MediaFormat
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.Process
 import android.util.Log
 import android.view.Surface
 import dev.openstream.app.stream.SafetyBitrate
+import dev.openstream.app.stream.StreamConfig
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 
 /**
  * Tiered optional-tuning fallback order for MediaCodec.configure().
  * Avoids throwing away zero-B-frame, low-latency, priority, and BT.709 color
- * signaling when an encoder only rejects QP bounds, ROI, low-latency flag, or
- * an explicit profile/level pair.
+ * signaling when an encoder only rejects QP bounds, ROI, or an explicit
+ * profile/level pair.
  */
 internal enum class EncoderTuningTier {
     FULL,
@@ -35,6 +35,30 @@ internal fun encoderTuningTiers(
     if (hasProfileOrLevel) add(EncoderTuningTier.STANDARD)
     add(EncoderTuningTier.LOW_LATENCY_AND_COLOR)
     add(EncoderTuningTier.CORE)
+}
+
+/**
+ * Returns the maximum bitrate that the configured quality profile can reach via
+ * runtime setBitrate() (e.g. OBS raising bitrate without reconfiguring the encoder),
+ * so the chosen codec level stays valid across the full session.
+ */
+internal fun profileLevelBitrateCeiling(
+    preference: CodecPreference,
+    width: Int,
+    fps: Int,
+    configuredBitrate: Int,
+): Int {
+    val profileCeiling = when {
+        width >= 3840 -> if (preference == CodecPreference.HevcMain10) 40_000_000 else 35_000_000
+        preference == CodecPreference.HevcMain10 -> 20_000_000
+        width >= 1920 -> 25_000_000
+        width >= 1280 -> if (preference == CodecPreference.HevcSdr) 2_500_000 else 5_000_000
+        else -> 1_000_000
+    }
+    // High-FPS (>30) profiles can reach at least 25 Mbps even if initially reserved lower.
+    val fpsFloor = if (fps > 30) 25_000_000 else 0
+    return maxOf(configuredBitrate, profileCeiling, fpsFloor)
+        .coerceAtMost(StreamConfig.MAX_BITRATE_MBPS * 1_000_000)
 }
 
 /**
@@ -192,7 +216,6 @@ class MediaCodecVideoEncoder(
         val bitrateMode: Int,
         val qpBounds: Boolean,
         val roiSupported: Boolean,
-        val lowLatencyFeature: Boolean,
         val optionalProfile: Int?,
         val optionalLevel: Int?,
         val hardware: Boolean,
@@ -206,13 +229,11 @@ class MediaCodecVideoEncoder(
     private var surface: Surface? = null
     private var supportsQpBounds = false
     private var supportsRoi = false
-    private var supportsLowLatencyFeature = false
     private var resolvedOptionalProfile: Int? = null
     private var resolvedOptionalLevel: Int? = null
     private var activeWidth: Int = width
     private var activeHeight: Int = height
     private var activeBitrate: Int = bitrate
-    private var maxPossibleBitrate: Int = bitrate
     private val safetyRate = SafetyBitrate(bitrate)
     @Volatile private var lastHeroFace: NormalizedFaceRect? = null
     @Volatile private var sessionPinnedMime: String? = null
@@ -248,7 +269,6 @@ class MediaCodecVideoEncoder(
     /** Changes rate without replacing the input surface or media timestamps. */
     fun setBitrate(bitsPerSecond: Int): Boolean = synchronized(lifecycleLock) {
         require(bitsPerSecond > 0)
-        maxPossibleBitrate = maxOf(maxPossibleBitrate, bitsPerSecond)
         safetyRate.request(bitsPerSecond, ::applyRate)
     }
 
@@ -328,7 +348,6 @@ class MediaCodecVideoEncoder(
         repeatPreviousFrameAfterUs: Long? = null,
     ): Surface = synchronized(lifecycleLock) {
         val pinned = mimeType
-        maxPossibleBitrate = maxOf(maxPossibleBitrate, newBitrate)
         // Preflight before destroying the working encoder.
         chooseEncoder(newWidth, newHeight, fps, safetyRate.effective(newBitrate), pinnedMime = pinned)
         activeWidth = newWidth
@@ -383,7 +402,6 @@ class MediaCodecVideoEncoder(
             mimeType = candidate.mime
             supportsQpBounds = candidate.qpBounds
             supportsRoi = candidate.roiSupported
-            supportsLowLatencyFeature = candidate.lowLatencyFeature
             resolvedOptionalProfile = candidate.optionalProfile
             resolvedOptionalLevel = candidate.optionalLevel
             val modeLabel = when {
@@ -410,7 +428,6 @@ class MediaCodecVideoEncoder(
             val thread = HandlerThread("OpenStreamEncoder").apply { start() }
             callbackThread = thread
             val handler = Handler(thread.looper)
-            handler.post { runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) } }
             val generation = synchronized(deliveryLock) {
                 val nextGeneration = streamGeneration + 1
                 streamGeneration = nextGeneration
@@ -545,7 +562,7 @@ class MediaCodecVideoEncoder(
         bitrateMode: Int,
         repeatPreviousFrameAfterUs: Long?,
     ): MediaCodec {
-        val hasAdvancedHints = supportsQpBounds || supportsRoi || supportsLowLatencyFeature
+        val hasAdvancedHints = supportsQpBounds || supportsRoi
         val hasProfileOrLevel = (preference != CodecPreference.HevcMain10 &&
             resolvedOptionalProfile != null && resolvedOptionalLevel != null) ||
             (preference == CodecPreference.HevcMain10 && resolvedOptionalLevel != null)
@@ -570,10 +587,9 @@ class MediaCodecVideoEncoder(
                     )
                     surface = encoder.createInputSurface()
                     if (tier != EncoderTuningTier.FULL) {
-                        // Tiers below FULL omit QP bounds / ROI / KEY_LOW_LATENCY; reflect configured state.
+                        // Tiers below FULL omit QP bounds / ROI; reflect configured state.
                         supportsQpBounds = false
                         supportsRoi = false
-                        supportsLowLatencyFeature = false
                         if (firstError != null) {
                             Log.w(
                                 "OpenStreamEncoder",
@@ -634,12 +650,6 @@ class MediaCodecVideoEncoder(
             }
             if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            }
-            if (applyAdvancedHints &&
-                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
-                supportsLowLatencyFeature
-            ) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
             // Explicit SDR BT.709 color signaling so 480p/720p/1080p SDR streams
             // never suffer washed-out BT.601 color matrix mismatches in OBS.
@@ -715,11 +725,16 @@ class MediaCodecVideoEncoder(
         fps: Int,
         bitrate: Int,
         pinnedMime: String? = null,
-        levelBitrate: Int = maxOf(this.bitrate, maxPossibleBitrate, bitrate),
     ): List<CandidateHints> {
         val mime = preference.advertisedMimeType()
         val effectiveMime = pinnedMime ?: mime
-        val infos = regularCodecInfos
+        val levelBitrate = profileLevelBitrateCeiling(
+            preference = preference,
+            width = maxOf(this.width, width),
+            fps = fps,
+            configuredBitrate = maxOf(this.bitrate, bitrate),
+        )
+        val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
         fun findForMime(targetMime: String): List<CandidateHints> {
             val candidates = infos.mapNotNull { candidate ->
                 if (!candidate.isEncoder ||
@@ -789,10 +804,6 @@ class MediaCodecVideoEncoder(
                     runCatching {
                         capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_Roi)
                     }.getOrDefault(false)
-                val lowLatencyFeature = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
-                    runCatching {
-                        capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
-                    }.getOrDefault(false)
                 val optionalProfile = when (targetMime) {
                     MediaFormat.MIMETYPE_VIDEO_AVC -> listOfNotNull(
                         avcProfile,
@@ -809,9 +820,8 @@ class MediaCodecVideoEncoder(
                     else -> null
                 }
                 // Pair KEY_PROFILE with the lowest supported KEY_LEVEL that meets the
-                // target resolution/fps and the highest bitrate the stream may reach
-                // (e.g. after ABR recovery or lifting a thermal cap), so neither
-                // encoders nor weak PC decoders choke on over-advertised levels.
+                // target resolution/fps and the quality profile's bitrate ceiling, so
+                // neither encoders nor weak PC decoders choke on over-advertised levels.
                 val optionalLevel = optionalProfile?.let { prof ->
                     val levelsForProfile = capabilities.profileLevels
                         .filter { it.profile == prof }
@@ -825,7 +835,6 @@ class MediaCodecVideoEncoder(
                     bitrateMode,
                     qpSupported,
                     roiSupported,
-                    lowLatencyFeature,
                     optionalProfile,
                     optionalLevel,
                     hardware,
@@ -872,10 +881,6 @@ class MediaCodecVideoEncoder(
 
     companion object {
         private const val CALLBACK_THREAD_JOIN_TIMEOUT_MS = 500L
-
-        private val regularCodecInfos: Array<MediaCodecInfo> by lazy {
-            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-        }
     }
 }
 
