@@ -407,9 +407,10 @@ class MediaCodecVideoEncoder(
             }
             codec = encoder
 
-            val thread = HandlerThread("OpenStreamEncoder", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+            val thread = HandlerThread("OpenStreamEncoder").apply { start() }
             callbackThread = thread
             val handler = Handler(thread.looper)
+            handler.post { runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) } }
             val generation = synchronized(deliveryLock) {
                 val nextGeneration = streamGeneration + 1
                 streamGeneration = nextGeneration
@@ -548,54 +549,64 @@ class MediaCodecVideoEncoder(
         val hasProfileOrLevel = (preference != CodecPreference.HevcMain10 &&
             resolvedOptionalProfile != null && resolvedOptionalLevel != null) ||
             (preference == CodecPreference.HevcMain10 && resolvedOptionalLevel != null)
-        val tiers = encoderTuningTiers(hasAdvancedHints, hasProfileOrLevel)
+        val optionalTiers = encoderTuningTiers(hasAdvancedHints, hasProfileOrLevel)
+            .filter { it != EncoderTuningTier.CORE }
         var firstError: Throwable? = null
-        for ((index, tier) in tiers.withIndex()) {
-            val encoder = MediaCodec.createByCodecName(codecName)
-            try {
-                encoder.configure(
-                    createVideoFormat(tier, bitrateMode, repeatPreviousFrameAfterUs),
-                    null,
-                    null,
-                    MediaCodec.CONFIGURE_FLAG_ENCODE,
-                )
-                surface = encoder.createInputSurface()
-                if (tier != EncoderTuningTier.FULL) {
-                    // Tiers below FULL omit QP bounds / ROI / KEY_LOW_LATENCY; reflect configured state.
-                    supportsQpBounds = false
-                    supportsRoi = false
-                    supportsLowLatencyFeature = false
-                    if (firstError != null) {
-                        Log.w(
-                            "OpenStreamEncoder",
-                            "Encoder rejected higher tuning tier; configured at $tier",
-                            firstError,
-                        )
+        for (applyOptionalTuning in listOf(true, false)) {
+            val tiersToTry = if (applyOptionalTuning) optionalTiers else listOf(EncoderTuningTier.CORE)
+            for (tier in tiersToTry) {
+                val encoder = MediaCodec.createByCodecName(codecName)
+                try {
+                    val format = if (!applyOptionalTuning || tier == EncoderTuningTier.FULL) {
+                        createVideoFormat(applyOptionalTuning, bitrateMode, repeatPreviousFrameAfterUs)
+                    } else {
+                        createVideoFormat(applyOptionalTuning, bitrateMode, repeatPreviousFrameAfterUs, tier)
                     }
+                    encoder.configure(
+                        format,
+                        null,
+                        null,
+                        MediaCodec.CONFIGURE_FLAG_ENCODE,
+                    )
+                    surface = encoder.createInputSurface()
+                    if (tier != EncoderTuningTier.FULL) {
+                        // Tiers below FULL omit QP bounds / ROI / KEY_LOW_LATENCY; reflect configured state.
+                        supportsQpBounds = false
+                        supportsRoi = false
+                        supportsLowLatencyFeature = false
+                        if (firstError != null) {
+                            Log.w(
+                                "OpenStreamEncoder",
+                                "Encoder rejected higher tuning tier; configured at $tier",
+                                firstError,
+                            )
+                        }
+                    }
+                    return encoder
+                } catch (error: Throwable) {
+                    runCatching { surface?.release() }
+                    surface = null
+                    runCatching { encoder.release() }
+                    if (!applyOptionalTuning) {
+                        firstError?.let { error.addSuppressed(it) }
+                        throw error
+                    }
+                    if (firstError == null) firstError = error
                 }
-                return encoder
-            } catch (error: Throwable) {
-                runCatching { surface?.release() }
-                surface = null
-                runCatching { encoder.release() }
-                if (index == tiers.lastIndex) {
-                    firstError?.let { error.addSuppressed(it) }
-                    throw error
-                }
-                if (firstError == null) firstError = error
             }
         }
         error("Encoder configuration retry exhausted")
     }
 
     private fun createVideoFormat(
-        tier: EncoderTuningTier,
+        applyOptionalTuning: Boolean,
         bitrateMode: Int,
         repeatPreviousFrameAfterUs: Long?,
+        tier: EncoderTuningTier = if (applyOptionalTuning) EncoderTuningTier.FULL else EncoderTuningTier.CORE,
     ): MediaFormat {
-        val applyLowLatencyAndColor = tier != EncoderTuningTier.CORE
-        val applyProfileAndLevel = tier == EncoderTuningTier.FULL || tier == EncoderTuningTier.STANDARD
-        val applyAdvancedHints = tier == EncoderTuningTier.FULL
+        val applyProfileAndLevel = applyOptionalTuning &&
+            (tier == EncoderTuningTier.FULL || tier == EncoderTuningTier.STANDARD)
+        val applyAdvancedHints = applyOptionalTuning && tier == EncoderTuningTier.FULL
         return MediaFormat.createVideoFormat(mimeType, activeWidth, activeHeight).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             if (preference == CodecPreference.HevcMain10) {
@@ -611,17 +622,17 @@ class MediaCodecVideoEncoder(
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, keyframeIntervalSeconds)
             setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
-            if (applyLowLatencyAndColor && repeatPreviousFrameAfterUs != null && repeatPreviousFrameAfterUs > 0L) {
+            if (applyOptionalTuning && repeatPreviousFrameAfterUs != null && repeatPreviousFrameAfterUs > 0L) {
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, repeatPreviousFrameAfterUs)
             }
-            if (applyLowLatencyAndColor && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setFloat(MediaFormat.KEY_OPERATING_RATE, fps.toFloat())
             }
-            if (applyLowLatencyAndColor && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 setInteger(MediaFormat.KEY_LATENCY, 0)
             }
-            if (applyLowLatencyAndColor && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             }
             if (applyAdvancedHints &&
@@ -632,7 +643,7 @@ class MediaCodecVideoEncoder(
             }
             // Explicit SDR BT.709 color signaling so 480p/720p/1080p SDR streams
             // never suffer washed-out BT.601 color matrix mismatches in OBS.
-            if (applyLowLatencyAndColor && preference != CodecPreference.HevcMain10 &&
+            if (applyOptionalTuning && preference != CodecPreference.HevcMain10 &&
                 android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N
             ) {
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)

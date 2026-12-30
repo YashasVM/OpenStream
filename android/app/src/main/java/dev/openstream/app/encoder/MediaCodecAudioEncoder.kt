@@ -158,6 +158,7 @@ class MediaCodecAudioEncoder(
     @Volatile internal var meter: PcmProcessor? = null
         private set
     private var captureThread: Thread? = null
+    private val outputInfo = MediaCodec.BufferInfo()
     @Volatile private var captureGeneration = 0L
     private val lifecycleLock = Any()
     private val deliveryLock = Any()
@@ -224,7 +225,6 @@ class MediaCodecAudioEncoder(
                 // Align PCM reads to exactly 1024 samples (21.33 ms @ 48 kHz = 1 AAC-LC frame)
                 // to avoid partial-frame buffering jitter inside MediaCodec.
                 val pcmBuffer = ByteArray(AAC_LC_FRAME_SAMPLES * bytesPerSampleFrame())
-                val outputInfo = MediaCodec.BufferInfo()
                 val audioTimestamp = AudioTimestamp()
                 val timestampTracker = AudioTimestampTracker(sampleRate)
                 var capturedSamples = 0L
@@ -299,14 +299,14 @@ class MediaCodecAudioEncoder(
                                 Log.w(TAG, "Dropping audio input frame: no codec input buffer available (total dropped=$droppedInputFrames)")
                             }
                             capturedSamples += samplesRead
-                            drainEncoder(encoder, generation, outputInfo)
+                            drainEncoder(encoder, generation)
                         } else if (bytesRead < 0) {
                             // AudioRecord reports terminal capture failures as negative error codes.
                             // In particular ERROR_DEAD_OBJECT requires the recorder to be recreated;
                             // continuing here would spin the urgent-audio thread and never recover audio.
                             throw IllegalStateException("AudioRecord read failed: $bytesRead")
                         } else {
-                            drainEncoder(encoder, generation, outputInfo)
+                            drainEncoder(encoder, generation)
                         }
                     }
                 } catch (error: Exception) {
@@ -371,7 +371,8 @@ class MediaCodecAudioEncoder(
         runCatching { encoder?.release() }
     }
 
-    private fun drainEncoder(encoder: MediaCodec, generation: Long, info: MediaCodec.BufferInfo) {
+    private fun drainEncoder(encoder: MediaCodec, generation: Long) {
+        val info = outputInfo
         while (captureGeneration == generation) {
             val outputIndex = encoder.dequeueOutputBuffer(info, 0)
             if (captureGeneration != generation) break

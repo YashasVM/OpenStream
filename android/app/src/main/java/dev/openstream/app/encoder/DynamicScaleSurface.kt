@@ -477,8 +477,8 @@ class DynamicScaleSurface(
                 texMatrix[axis] = if (axis == 0) abs(dx) + abs(dy) else 0f
                 texMatrix[axis + 4] = if (axis == 1) abs(dx) + abs(dy) else 0f
             }
-            val transform = frameTransform()
-            updateGeometry(transform)
+            updateGeometry(frameTransform())
+            val swapsAxes = appliedTransform?.swapsAxes == true
             val isFlashFrame = flashFramesRemaining.get() > 0 &&
                 flashFramesRemaining.getAndUpdate { if (it > 0) it - 1 else 0 } > 0
             if (isFlashFrame) {
@@ -501,7 +501,7 @@ class DynamicScaleSurface(
                     captureHeight = captureHeight,
                     viewportWidth = viewportWidth,
                     viewportHeight = viewportHeight,
-                    swapsAxes = transform.swapsAxes,
+                    swapsAxes = swapsAxes,
                     texScaleU = texMatrix[0],
                     texScaleV = texMatrix[5],
                     texOffsetU = texMatrix[12],
