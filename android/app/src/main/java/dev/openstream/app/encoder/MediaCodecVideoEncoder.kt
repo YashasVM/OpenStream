@@ -7,11 +7,136 @@ import android.media.MediaFormat
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.util.Log
 import android.view.Surface
 import dev.openstream.app.stream.SafetyBitrate
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+
+/**
+ * Tiered optional-tuning fallback order for MediaCodec.configure().
+ * Avoids throwing away zero-B-frame, low-latency, priority, and BT.709 color
+ * signaling when an encoder only rejects QP bounds, ROI, low-latency flag, or
+ * an explicit profile/level pair.
+ */
+internal enum class EncoderTuningTier {
+    FULL,
+    STANDARD,
+    LOW_LATENCY_AND_COLOR,
+    CORE,
+}
+
+internal fun encoderTuningTiers(
+    hasAdvancedHints: Boolean,
+    hasProfileOrLevel: Boolean,
+): List<EncoderTuningTier> = buildList {
+    if (hasAdvancedHints) add(EncoderTuningTier.FULL)
+    if (hasProfileOrLevel) add(EncoderTuningTier.STANDARD)
+    add(EncoderTuningTier.LOW_LATENCY_AND_COLOR)
+    add(EncoderTuningTier.CORE)
+}
+
+/**
+ * Picks the lowest supported codec level that satisfies [width]x[height]@[fps]
+ * and [bitrate], preferring Main tier over High tier for HEVC. Avoids tagging
+ * 1080p30 streams as Level 5.2/6.2 or HEVC High Tier 6.2, which can push weak
+ * PC decoders off hardware acceleration or cause encoder configure rejections.
+ */
+internal fun selectRecommendedCodecLevel(
+    mime: String,
+    width: Int,
+    height: Int,
+    fps: Int,
+    bitrate: Int,
+    supportedLevels: Collection<Int>,
+): Int? {
+    if (supportedLevels.isEmpty()) return null
+    val supportedSet = supportedLevels.toSet()
+    val safeW = width.coerceAtLeast(16)
+    val safeH = height.coerceAtLeast(16)
+    val safeFps = fps.coerceAtLeast(1)
+    val safeBitrate = bitrate.coerceAtLeast(1)
+    return when (mime) {
+        MediaFormat.MIMETYPE_VIDEO_AVC -> {
+            val mbW = (safeW + 15) / 16
+            val mbH = (safeH + 15) / 16
+            val mbPerFrame = mbW.toLong() * mbH
+            val mbPerSecond = mbPerFrame * safeFps
+            AVC_LEVEL_LIMITS.firstOrNull { spec ->
+                spec.level in supportedSet &&
+                    mbPerFrame <= spec.maxFrameUnits &&
+                    mbPerSecond <= spec.maxUnitsPerSec &&
+                    safeBitrate <= spec.maxBitrate
+            }?.level ?: supportedLevels.maxOrNull()
+        }
+        MediaFormat.MIMETYPE_VIDEO_HEVC -> {
+            val samplesPerFrame = safeW.toLong() * safeH
+            val samplesPerSecond = samplesPerFrame * safeFps
+            HEVC_MAIN_TIER_LEVEL_LIMITS.firstOrNull { spec ->
+                spec.level in supportedSet &&
+                    samplesPerFrame <= spec.maxFrameUnits &&
+                    samplesPerSecond <= spec.maxUnitsPerSec &&
+                    safeBitrate <= spec.maxBitrate
+            }?.level ?: HEVC_HIGH_TIER_LEVEL_LIMITS.firstOrNull { spec ->
+                spec.level in supportedSet &&
+                    samplesPerFrame <= spec.maxFrameUnits &&
+                    samplesPerSecond <= spec.maxUnitsPerSec &&
+                    safeBitrate <= spec.maxBitrate
+            }?.level ?: supportedLevels.maxOrNull()
+        }
+        else -> supportedLevels.maxOrNull()
+    }
+}
+
+private data class CodecLevelLimit(
+    val level: Int,
+    val maxFrameUnits: Long,
+    val maxUnitsPerSec: Long,
+    val maxBitrate: Int,
+)
+
+// ITU-T H.264 Table A-1 (Main/High profile ceilings; High allows 1.25x Main bitrate,
+// using Main ceilings here keeps a safe margin for decoders with strict level checks).
+private val AVC_LEVEL_LIMITS = listOf(
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel3, 1_620L, 40_500L, 10_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel31, 3_600L, 108_000L, 14_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel32, 5_120L, 216_000L, 20_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel4, 8_192L, 245_760L, 20_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel41, 8_192L, 245_760L, 50_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel42, 8_704L, 522_240L, 50_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel5, 22_080L, 589_824L, 135_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel51, 36_864L, 983_040L, 240_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel52, 36_864L, 2_073_600L, 240_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel6, 139_264L, 4_177_920L, 240_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel61, 139_264L, 8_355_840L, 480_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.AVCLevel62, 139_264L, 16_711_680L, 800_000_000),
+)
+
+// ITU-T H.265 Table A.8 / A.9 (Main tier first so SDR/HLG streams don't advertise High Tier unnecessarily).
+private val HEVC_MAIN_TIER_LEVEL_LIMITS = listOf(
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel3, 552_960L, 16_588_800L, 6_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel31, 983_040L, 33_177_600L, 10_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4, 2_228_224L, 66_846_720L, 12_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41, 2_228_224L, 133_693_440L, 20_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5, 8_912_896L, 267_386_880L, 25_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51, 8_912_896L, 534_773_760L, 40_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel52, 8_912_896L, 1_069_547_520L, 60_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel6, 35_651_584L, 1_069_547_520L, 60_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel61, 35_651_584L, 2_139_095_040L, 120_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel62, 35_651_584L, 4_278_190_080L, 240_000_000),
+)
+
+private val HEVC_HIGH_TIER_LEVEL_LIMITS = listOf(
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel4, 2_228_224L, 66_846_720L, 30_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel41, 2_228_224L, 133_693_440L, 50_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel5, 8_912_896L, 267_386_880L, 100_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel51, 8_912_896L, 534_773_760L, 160_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel52, 8_912_896L, 1_069_547_520L, 240_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel6, 35_651_584L, 1_069_547_520L, 240_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel61, 35_651_584L, 2_139_095_040L, 480_000_000),
+    CodecLevelLimit(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel62, 35_651_584L, 4_278_190_080L, 800_000_000),
+)
 
 enum class CodecPreference {
     ForceAvc,
@@ -67,6 +192,7 @@ class MediaCodecVideoEncoder(
         val bitrateMode: Int,
         val qpBounds: Boolean,
         val roiSupported: Boolean,
+        val lowLatencyFeature: Boolean,
         val optionalProfile: Int?,
         val optionalLevel: Int?,
         val hardware: Boolean,
@@ -80,6 +206,7 @@ class MediaCodecVideoEncoder(
     private var surface: Surface? = null
     private var supportsQpBounds = false
     private var supportsRoi = false
+    private var supportsLowLatencyFeature = false
     private var resolvedOptionalProfile: Int? = null
     private var resolvedOptionalLevel: Int? = null
     private var activeWidth: Int = width
@@ -253,6 +380,7 @@ class MediaCodecVideoEncoder(
             mimeType = candidate.mime
             supportsQpBounds = candidate.qpBounds
             supportsRoi = candidate.roiSupported
+            supportsLowLatencyFeature = candidate.lowLatencyFeature
             resolvedOptionalProfile = candidate.optionalProfile
             resolvedOptionalLevel = candidate.optionalLevel
             val modeLabel = when {
@@ -276,7 +404,7 @@ class MediaCodecVideoEncoder(
             }
             codec = encoder
 
-            val thread = HandlerThread("OpenStreamEncoder").apply { start() }
+            val thread = HandlerThread("OpenStreamEncoder", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
             callbackThread = thread
             val handler = Handler(thread.looper)
             val generation = synchronized(deliveryLock) {
@@ -413,25 +541,31 @@ class MediaCodecVideoEncoder(
         bitrateMode: Int,
         repeatPreviousFrameAfterUs: Long?,
     ): MediaCodec {
+        val hasAdvancedHints = supportsQpBounds || supportsRoi || supportsLowLatencyFeature
+        val hasProfileOrLevel = (preference != CodecPreference.HevcMain10 &&
+            resolvedOptionalProfile != null && resolvedOptionalLevel != null) ||
+            (preference == CodecPreference.HevcMain10 && resolvedOptionalLevel != null)
+        val tiers = encoderTuningTiers(hasAdvancedHints, hasProfileOrLevel)
         var firstError: Throwable? = null
-        for (applyOptionalTuning in listOf(true, false)) {
+        for ((index, tier) in tiers.withIndex()) {
             val encoder = MediaCodec.createByCodecName(codecName)
             try {
                 encoder.configure(
-                    createVideoFormat(applyOptionalTuning, bitrateMode, repeatPreviousFrameAfterUs),
+                    createVideoFormat(tier, bitrateMode, repeatPreviousFrameAfterUs),
                     null,
                     null,
                     MediaCodec.CONFIGURE_FLAG_ENCODE,
                 )
                 surface = encoder.createInputSurface()
-                if (!applyOptionalTuning) {
-                    // Core fallback omitted optional tuning (QP bounds / ROI); reflect actual configured state!
+                if (tier != EncoderTuningTier.FULL) {
+                    // Tiers below FULL omit QP bounds / ROI / KEY_LOW_LATENCY; reflect configured state.
                     supportsQpBounds = false
                     supportsRoi = false
+                    supportsLowLatencyFeature = false
                     if (firstError != null) {
                         Log.w(
                             "OpenStreamEncoder",
-                            "Encoder rejected optional low-latency hints; using core profile",
+                            "Encoder rejected higher tuning tier; configured at $tier",
                             firstError,
                         )
                     }
@@ -441,25 +575,31 @@ class MediaCodecVideoEncoder(
                 runCatching { surface?.release() }
                 surface = null
                 runCatching { encoder.release() }
-                if (!applyOptionalTuning) {
+                if (index == tiers.lastIndex) {
                     firstError?.let { error.addSuppressed(it) }
                     throw error
                 }
-                firstError = error
+                if (firstError == null) firstError = error
             }
         }
         error("Encoder configuration retry exhausted")
     }
 
     private fun createVideoFormat(
-        applyOptionalTuning: Boolean,
+        tier: EncoderTuningTier,
         bitrateMode: Int,
         repeatPreviousFrameAfterUs: Long?,
     ): MediaFormat {
+        val applyLowLatencyAndColor = tier != EncoderTuningTier.CORE
+        val applyProfileAndLevel = tier == EncoderTuningTier.FULL || tier == EncoderTuningTier.STANDARD
+        val applyAdvancedHints = tier == EncoderTuningTier.FULL
         return MediaFormat.createVideoFormat(mimeType, activeWidth, activeHeight).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             if (preference == CodecPreference.HevcMain10) {
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+                if (applyProfileAndLevel) {
+                    resolvedOptionalLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
+                }
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
@@ -468,29 +608,35 @@ class MediaCodecVideoEncoder(
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, keyframeIntervalSeconds)
             setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
-            if (applyOptionalTuning && repeatPreviousFrameAfterUs != null && repeatPreviousFrameAfterUs > 0L) {
+            if (applyLowLatencyAndColor && repeatPreviousFrameAfterUs != null && repeatPreviousFrameAfterUs > 0L) {
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, repeatPreviousFrameAfterUs)
             }
-            if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            if (applyLowLatencyAndColor && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setFloat(MediaFormat.KEY_OPERATING_RATE, fps.toFloat())
             }
-            if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            if (applyLowLatencyAndColor && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 setInteger(MediaFormat.KEY_LATENCY, 0)
             }
-            if (applyOptionalTuning && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            if (applyLowLatencyAndColor && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
+            if (applyAdvancedHints &&
+                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
+                supportsLowLatencyFeature
+            ) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
             // Explicit SDR BT.709 color signaling so 480p/720p/1080p SDR streams
             // never suffer washed-out BT.601 color matrix mismatches in OBS.
-            if (applyOptionalTuning && preference != CodecPreference.HevcMain10 &&
+            if (applyLowLatencyAndColor && preference != CodecPreference.HevcMain10 &&
                 android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N
             ) {
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             }
-            if (applyOptionalTuning && preference != CodecPreference.HevcMain10) {
+            if (applyProfileAndLevel && preference != CodecPreference.HevcMain10) {
                 val profile = resolvedOptionalProfile
                 val level = resolvedOptionalLevel
                 if (profile != null && level != null) {
@@ -501,7 +647,7 @@ class MediaCodecVideoEncoder(
             // Perceptual QP bounds (API 31+): prevent keyframe pumping and SRT queue
             // bursts from overly low I-frame QP while keeping generous QP maxima so
             // panning motion during ABR cuts never causes bitrate overshoot.
-            if (applyOptionalTuning &&
+            if (applyAdvancedHints &&
                 android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
                 supportsQpBounds
             ) {
@@ -517,7 +663,7 @@ class MediaCodecVideoEncoder(
                     setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, 48)
                 }
             }
-            if (applyOptionalTuning &&
+            if (applyAdvancedHints &&
                 android.os.Build.VERSION.SDK_INT >= 35 &&
                 supportsRoi
             ) {
@@ -558,7 +704,7 @@ class MediaCodecVideoEncoder(
     ): List<CandidateHints> {
         val mime = preference.advertisedMimeType()
         val effectiveMime = pinnedMime ?: mime
-        val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        val infos = regularCodecInfos
         fun findForMime(targetMime: String): List<CandidateHints> {
             val candidates = infos.mapNotNull { candidate ->
                 if (!candidate.isEncoder ||
@@ -628,27 +774,33 @@ class MediaCodecVideoEncoder(
                     runCatching {
                         capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_Roi)
                     }.getOrDefault(false)
+                val lowLatencyFeature = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
+                    runCatching {
+                        capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                    }.getOrDefault(false)
                 val optionalProfile = when (targetMime) {
                     MediaFormat.MIMETYPE_VIDEO_AVC -> listOfNotNull(
                         avcProfile,
                         MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
                         MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
                     ).firstOrNull { it in supportedProfiles }
-                    MediaFormat.MIMETYPE_VIDEO_HEVC -> if (preference == CodecPreference.HevcSdr &&
-                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain in supportedProfiles
-                    ) {
-                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
-                    } else {
-                        null
+                    MediaFormat.MIMETYPE_VIDEO_HEVC -> when (preference) {
+                        CodecPreference.HevcMain10 -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                            .takeIf { it in supportedProfiles }
+                        CodecPreference.HevcSdr -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                            .takeIf { it in supportedProfiles }
+                        else -> null
                     }
                     else -> null
                 }
-                // Always pair KEY_PROFILE with a supported KEY_LEVEL so vendor encoders
-                // never reject configure() and silently drop KEY_LATENCY/KEY_MAX_B_FRAMES.
+                // Pair KEY_PROFILE with the lowest supported KEY_LEVEL that meets the
+                // target resolution/fps/bitrate so neither encoders nor weak PC decoders
+                // choke on over-advertised levels (e.g. Level 6.2 for 1080p30).
                 val optionalLevel = optionalProfile?.let { prof ->
-                    capabilities.profileLevels
+                    val levelsForProfile = capabilities.profileLevels
                         .filter { it.profile == prof }
-                        .maxOfOrNull { it.level }
+                        .map { it.level }
+                    selectRecommendedCodecLevel(targetMime, width, height, fps, bitrate, levelsForProfile)
                 }
 
                 CandidateHints(
@@ -657,6 +809,7 @@ class MediaCodecVideoEncoder(
                     bitrateMode,
                     qpSupported,
                     roiSupported,
+                    lowLatencyFeature,
                     optionalProfile,
                     optionalLevel,
                     hardware,
@@ -703,6 +856,10 @@ class MediaCodecVideoEncoder(
 
     companion object {
         private const val CALLBACK_THREAD_JOIN_TIMEOUT_MS = 500L
+
+        private val regularCodecInfos: Array<MediaCodecInfo> by lazy {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        }
     }
 }
 

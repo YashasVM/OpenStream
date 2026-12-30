@@ -103,6 +103,42 @@ internal fun centeredCropRegion(
 }
 
 /**
+ * Picks an AE target FPS range for [desiredFps] given a stream's [targetFps].
+ *
+ * Always prefers fixed [desiredFps, desiredFps], then ranges capped at
+ * upper == desiredFps (so bright scenes never run above desiredFps, wasting
+ * power/heat or flooding downstream decoders), then narrowest span and highest floor.
+ */
+internal fun selectCameraFpsRange(
+    ranges: List<Pair<Int, Int>>,
+    desiredFps: Int,
+    targetFps: Int,
+): Pair<Int, Int>? {
+    // When stepping FPS down below targetFps, prefer ranges capped at <= desiredFps
+    // so bright daylight scenes cannot still run at 30 fps under a [15, 30] range.
+    if (desiredFps < targetFps) {
+        val capped = ranges
+            .filter { (_, upper) -> upper <= desiredFps }
+            .maxWithOrNull(compareBy<Pair<Int, Int>> { it.second }.thenBy { it.first })
+        if (capped != null) return capped
+    }
+    return ranges
+        .filter { (lower, upper) -> desiredFps in lower..upper }
+        .minWithOrNull(
+            compareBy<Pair<Int, Int>>(
+                { if (it.first == desiredFps && it.second == desiredFps) 0 else 1 },
+                { if (it.second == desiredFps) 0 else 1 },
+                { it.second - it.first },
+                { -it.first },
+                { it.second },
+            ),
+        )
+        ?: ranges
+            .filter { (_, upper) -> upper <= desiredFps }
+            .maxWithOrNull(compareBy<Pair<Int, Int>> { it.second }.thenBy { it.first })
+}
+
+/**
  * Camera2Controller manages the lifecycle of a Camera2 device and its
  * capture sessions. It handles:
  *
@@ -626,6 +662,8 @@ class Camera2Controller(
             exclusiveStreamingOutput = hdr || exclusiveOutput
             triedExclusiveFallback = false
             streamingSurface = encodedSurface
+            lastDispatchedFace = null
+            lastFaceDispatchNs = 0L
             if (camera == null) {
                 startPreview()
             } else {
@@ -647,6 +685,8 @@ class Camera2Controller(
             streamingSurface = null
             streamingHdr = false
             exclusiveStreamingOutput = false
+            lastDispatchedFace = null
+            lastFaceDispatchNs = 0L
             // Always restore targetFps so reconnects never inherit a reduced dynamic FPS.
             dynamicFps = targetFps
             selectFpsRange(availableFpsRanges, targetFps)?.let { captureFpsRange = it }
@@ -713,26 +753,10 @@ class Camera2Controller(
     }
 
     private fun selectFpsRange(ranges: List<Range<Int>>, desiredFps: Int): Range<Int>? {
-        // When stepping FPS down below targetFps, prefer ranges capped at <= desiredFps
-        // so bright daylight scenes cannot still run at 30 fps under a [15, 30] range.
-        if (desiredFps < targetFps) {
-            val capped = ranges
-                .filter { range -> range.upper <= desiredFps }
-                .maxWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
-            if (capped != null) return capped
-        }
-        return ranges
-            .filter { range -> desiredFps in range.lower..range.upper }
-            .minWithOrNull(
-                compareBy<Range<Int>>(
-                    { if (it.lower == desiredFps && it.upper == desiredFps) 0 else 1 },
-                    { it.upper - it.lower },
-                    { -it.lower },
-                ),
-            )
-            ?: ranges
-                .filter { range -> range.upper <= desiredFps }
-                .maxWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
+        val chosen = selectCameraFpsRange(ranges.map { it.lower to it.upper }, desiredFps, targetFps)
+            ?: return null
+        return ranges.firstOrNull { it.lower == chosen.first && it.upper == chosen.second }
+            ?: Range(chosen.first, chosen.second)
     }
 
     private fun ensureThread() {
@@ -1132,11 +1156,8 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoomRatio)
         } else {
             val sensor = sensorRect ?: return
-            val cropWidth = (sensor.width() / currentZoomRatio).toInt()
-            val cropHeight = (sensor.height() / currentZoomRatio).toInt()
-            val left = (sensor.width() - cropWidth) / 2
-            val top = (sensor.height() - cropHeight) / 2
-            builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropWidth, top + cropHeight))
+            val crop = centeredCropRegion(sensor.left, sensor.top, sensor.right, sensor.bottom, currentZoomRatio)
+            builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(crop.left, crop.top, crop.right, crop.bottom))
         }
     }
 
