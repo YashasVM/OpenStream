@@ -52,6 +52,25 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     reconnect_hold_exhausted = false;
   };
 
+  // After End stream on the phone there is nothing to reconnect to. Wait
+  // without asking the phone for anything until it announces itself again.
+  const auto let_go_of_closed_phone = [&]() {
+    std::string name;
+    {
+      std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+      if (!ctx->active_phone || !PhoneDiscoveryReceiver::closed_by_phone(ctx->active_phone->instance_id)) {
+        return;
+      }
+      name = ctx->active_phone->name;
+      ctx->reservation_token_expires_at = std::chrono::steady_clock::now();
+    }
+    blog(LOG_INFO, "[OpenStream] %s ended the stream; waiting until it connects again", name.c_str());
+    reset_reconnect_episode();
+    set_active_phone(ctx, std::nullopt);
+    obs_source_output_video(ctx->source, nullptr);
+    set_slot_status(ctx, "Phone disconnected");
+  };
+
   while (!ctx->stop_requested.load()) {
     std::string srt_url = base_srt_url;
     int buffer_ms = kDefaultLatencyMs;
@@ -66,6 +85,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       std::string_view last_wait_message;
       while (!ctx->stop_requested.load()) {
         const auto selection_generation = ctx->phone_discovery.selection_generation();
+        let_go_of_closed_phone();
         std::string effective_phone_id = selected_phone_id;
         if (auto_phone_selection && !reconnect_phone_id.empty()) {
           if (std::chrono::steady_clock::now() < reconnect_deadline) {

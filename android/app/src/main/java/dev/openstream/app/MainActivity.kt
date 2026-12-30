@@ -261,6 +261,12 @@ class MainActivity : Activity() {
     @Volatile private var callerConnectThread: Thread? = null
     @Volatile private var callerGeneration = 0L
     @Volatile private var pendingListenerStart = false
+    private val obsPort by lazy {
+        val prefs = applicationContext.getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
+        ObsPort(prefs.getBoolean(ObsPort.KEY, true)) { prefs.edit().putBoolean(ObsPort.KEY, it).apply() }
+    }
+    /** Opens and closes the port in the order it was asked for, off the UI thread. */
+    private val obsPortWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
     @Volatile private var listenerGeneration = 0L
     @Volatile private var activityStarted = false
     /** Live while the app is hidden. The camera then draws to [hiddenPreview] instead of the screen. */
@@ -480,7 +486,9 @@ class MainActivity : Activity() {
         setupButtons()
         setupWindowInsets()
         setSystemBarsVisible(true)
-        handlePairingIntent(intent)
+        // Android repeats the last pairing link when it restarts the app. That is not a new request.
+        val newLink = savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+        if (newLink || obsPort.isOpen) handlePairingIntent(intent)
         val prefs = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
         if (!prefs.getBoolean(OnboardingActivity.KEY_ONBOARDING_COMPLETED, false)) {
             window.decorView.postDelayed({ startInteractiveTour() }, 360L)
@@ -664,9 +672,14 @@ class MainActivity : Activity() {
         if (screenCaptureActive || screenConsentPending) return
         if (!activityStarted || !lifecycleStartGate.canStart()) return
         if (blockedByIrlLive()) return
-        phoneAdvertiser.start()
         obsDiscoveryClient.start()
-        controlServer.start()
+        if (obsPort.isOpen) {
+            phoneAdvertiser.start()
+            controlServer.start()
+        } else {
+            statusText.text = getString(R.string.status_stopped)
+            statusDetail.text = getString(R.string.status_closed)
+        }
         multiPathMonitor?.start()
         if (micOnlyMode && !MicOnlyService.isRunning) {
             val result = MicOnlyService.startAndConfirm(this, activeTargetName)
@@ -876,11 +889,10 @@ class MainActivity : Activity() {
     private fun stopFromLiveNotification() {
         CameraLiveService.stop(this)
         val visible = activityStarted
-        stopPhoneServer(clearReservation = true)
+        closeObsPort()
         stopStream(updateStatus = false)
         if (visible) {
             startPreviewIfAllowed()
-            pendingListenerStart = true
         }
     }
 
@@ -922,6 +934,7 @@ class MainActivity : Activity() {
         runCatching { multiPathMonitor?.stop() }
         releaseStreamLocks()
         adaptationWorker.shutdownNow()
+        obsPortWorker.shutdown()
         identifyHideRunnable?.let(mainHandler::removeCallbacks)
         identifyHideRunnable = null
         mainHandler.removeCallbacksAndMessages(null)
@@ -956,7 +969,7 @@ class MainActivity : Activity() {
                 teardownSession = {
                     runCatching { capturedClient.disconnect() }
                     runCatching { capturedAudio.stop() }
-                    runCatching { capturedAdvertiser.stop() }
+                    runCatching { capturedAdvertiser.stop(goodbye = true) }
                     runCatching { capturedControl.stop() }
                     capturedReservation.clear()
                 },
@@ -1223,7 +1236,7 @@ class MainActivity : Activity() {
         override fun onMain(action: DeckMain) {
             when (action) {
                 DeckMain.Setup -> showObsSetupHelp()
-                DeckMain.Connect -> currentDevices.firstOrNull { it.sourceInstanceId == selectedComputerId }?.let(::reserveForSlot)
+                DeckMain.Connect -> connectToObs()
                 DeckMain.Cancel, DeckMain.End -> endSession()
             }
         }
@@ -1282,13 +1295,40 @@ class MainActivity : Activity() {
 
     private fun endSession() {
         shareWhenLive = false
+        closeObsPort()
         if (micOnlyMode) {
             setMicOnlyMode(false, fromObs = false)
         }
         renegotiatingUntilMs = 0L
-        stopPhoneServer(clearReservation = true)
         startPreviewIfAllowed()
-        pendingListenerStart = true
+    }
+
+    /** Ends any stream and stops answering OBS until [connectToObs]. */
+    private fun closeObsPort() {
+        val advertiser = phoneAdvertiser
+        val control = controlServer
+        val wasOpen = obsPort.close()
+        obsStartupError = null
+        stopPhoneServer(clearReservation = true)
+        obsPortWorker.execute {
+            advertiser.stop(goodbye = wasOpen)
+            control.stop()
+        }
+    }
+
+    /** Lets OBS reach this phone again, and asks the chosen computer for a connection. */
+    private fun connectToObs() {
+        openObsPort()
+        currentDevices.firstOrNull { it.sourceInstanceId == selectedComputerId }?.let(::reserveForSlot)
+    }
+
+    private fun openObsPort() {
+        if (!obsPort.open()) return
+        statusText.text = getString(R.string.status_ready)
+        statusDetail.text = getString(R.string.status_waiting)
+        // Waits for an earlier close to finish, so it cannot stop what starts here.
+        obsPortWorker.execute { mainHandler.post { startActivityServices() } }
+        refreshDeck()
     }
 
     private fun openSheet(next: DeckSheet) {
@@ -1477,13 +1517,8 @@ class MainActivity : Activity() {
         deck.render(
             DeckState(
                 page = page,
-                main = when {
-                    connected -> DeckMain.End
-                    connecting -> DeckMain.Cancel
-                    currentDevices.isEmpty() -> DeckMain.Setup
-                    else -> DeckMain.Connect
-                },
-                mainEnabled = connected || connecting || currentDevices.isEmpty() || picked != null && !picked.busy,
+                main = mainAction(obsPort.isOpen, connected, connecting, currentDevices.isNotEmpty()),
+                mainEnabled = !obsPort.isOpen || connected || connecting || currentDevices.isEmpty() || picked != null && !picked.busy,
                 source = if (micOnlyMode) 2 else if (screenCaptureActive || screenConsentPending || shareWhenLive) 1 else 0,
                 computers = devices.map { DeckComputer(it.sourceInstanceId, it.displayLabel, computerNote(it), !it.busy) },
                 computer = if (connecting) 0 else chosen.coerceAtLeast(0),
@@ -1541,6 +1576,7 @@ class MainActivity : Activity() {
             ready, looking, getString(R.string.status_stopped), getString(R.string.status_reconnecting) ->
                 statusText.show(when {
                     page == DeckPage.Lost -> getString(R.string.status_reconnecting)
+                    !obsPort.isOpen && !live -> getString(R.string.status_stopped)
                     connecting || currentDevices.isNotEmpty() -> ready
                     else -> looking
                 })
@@ -1564,6 +1600,7 @@ class MainActivity : Activity() {
             page == DeckPage.Lost -> false
             live -> audioSilencedBySystem || warning
             connecting -> obsStartupError != null
+            !obsPort.isOpen && !live -> true
             else -> !routine
         }
         statusDetail.visibility = if (worthSaying) View.VISIBLE else View.GONE
@@ -1905,11 +1942,8 @@ class MainActivity : Activity() {
             renderQualityChip()
         }
         MicOnlyService.stop(this)
-        stopPhoneServer(clearReservation = true)
-        if (activityStarted) {
-            startPreviewIfAllowed()
-            pendingListenerStart = true
-        }
+        closeObsPort()
+        if (activityStarted) startPreviewIfAllowed()
     }
 
     private fun updateMicOnlySubtitle() {
@@ -1978,6 +2012,7 @@ class MainActivity : Activity() {
                 "Allow camera access in Android Settings so OpenStream can start an OBS session."
             IrlStreamService.isLive ->
                 "Stop IRL Live before connecting to OBS."
+            !obsPort.isOpen -> getString(R.string.status_closed)
             !controlServer.isListening ->
                 "The OBS control server isn’t ready. Close any other OpenStream build running on this phone and try again."
             obsStartupError != null -> obsStartupError
@@ -2254,7 +2289,7 @@ class MainActivity : Activity() {
         camera = createCameraController()
         renderQualityChip()
         if (activityStarted && lifecycleStartGate.canStart() && !blockedByIrlLive()) {
-            phoneAdvertiser.start()
+            if (obsPort.isOpen) phoneAdvertiser.start()
             initializeLenses()
             startPreviewIfAllowed()
             startPhoneServerIfAllowed()
@@ -2821,6 +2856,7 @@ class MainActivity : Activity() {
         val uri: Uri = intent?.data ?: return
         val sourceInstanceId = uri.getQueryParameter("sourceInstanceId")?.trim().orEmpty()
         if (sourceInstanceId.isNotBlank()) {
+            openObsPort()
             val host = uri.getQueryParameter("host")?.trim()?.ifEmpty { null }
             val slotLabel = uri.getQueryParameter("slotLabel")?.trim().orEmpty()
             val bitrateMbps = uri.getQueryParameter("bitrateMbps")?.toIntOrNull()
@@ -3022,6 +3058,7 @@ class MainActivity : Activity() {
 
     private fun startPhoneServerIfAllowed() {
         if (!activityStarted || !lifecycleStartGate.canStart()) return
+        if (!obsPort.isOpen) return
         if (IrlStreamService.isLive) return
         if (phoneServerRunning) return
         if (listenerThread?.isAlive == true) {
@@ -3329,8 +3366,10 @@ class MainActivity : Activity() {
                 audioEncoder.stop()
                 if (needsStatus) {
                     mainHandler.post {
+                        // A new connection may have started in the meantime.
+                        if (phoneServerRunning) return@post
                         statusText.text = getString(R.string.status_stopped)
-                        statusDetail.text = "Camera preview remains active"
+                        statusDetail.text = if (obsPort.isOpen) "Camera preview remains active" else getString(R.string.status_closed)
                     }
                 }
             }
@@ -4069,7 +4108,7 @@ class MainActivity : Activity() {
         // Re-create the advertiser with new port
         phoneAdvertiser.stop()
         phoneAdvertiser = createPhoneAdvertiser()
-        phoneAdvertiser.start()
+        if (obsPort.isOpen) phoneAdvertiser.start()
         if (wasListenerMode) {
             startPhoneServerIfAllowed()
         }

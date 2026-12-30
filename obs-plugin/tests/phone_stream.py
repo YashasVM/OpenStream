@@ -1,7 +1,8 @@
 """Streams from a stand-in phone into the real OBS source, start to finish.
 
 The phone announces itself, accepts the reservation, sends H.264 and AAC over
-SRT with ffmpeg, drops off the network once, comes back, and is released.
+SRT with ffmpeg, drops off the network once, comes back, ends the stream itself,
+connects again, and is released.
 Usage: phone_stream.py <openstream-phone-stream-host>. Exits 77 to skip.
 """
 
@@ -33,6 +34,7 @@ class Phone:
         self.started = time.monotonic()
         self.sender = None
         self.running = True
+        self.open = True
         phone = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -84,6 +86,9 @@ class Phone:
     def announce(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
             while self.running:
+                if not self.open:
+                    time.sleep(0.05)
+                    continue
                 beacon = {"type": "dev.shin.phone", "version": 1, "name": "Synthetic phone",
                           "instanceId": "synthetic-phone", "listenerPort": self.media_port,
                           "controlPort": self.server.server_port, "latencyMs": 80,
@@ -118,6 +123,19 @@ class Phone:
         if self.sender:
             self.sender.kill()
             self.sender.wait()
+
+    def end_stream(self):
+        """What End stream does in the app: say goodbye and stop answering."""
+        self.open = False
+        self.owner = ""
+        self.stop_camera()
+        goodbye = {"type": "dev.shin.phone", "version": 1, "instanceId": "synthetic-phone", "closed": True}
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
+            out.sendto(b"SHIN_PHONE/1 " + json.dumps(goodbye).encode(), ("127.0.0.1", DISCOVERY_PORT))
+
+    def connect(self):
+        self.start_camera()
+        self.open = True
 
     def count(self, path):
         return sum(1 for called, _ in self.calls if called == path)
@@ -172,6 +190,16 @@ def main():
         host.wait("video after the drop", lambda s: s["video"] >= lost["video"] + 45)
         # A limit the phone already holds is not sent again.
         assert phone.count("/bitrate-limit") == 1, phone.calls
+
+        phone.end_stream()
+        host.wait("OBS to let go", lambda s: s["status"] == "Phone disconnected" and s["cleared"], seconds=3)
+        asked = len(phone.calls)
+        time.sleep(4)
+        assert len(phone.calls) == asked, f"OBS kept asking: {phone.calls[asked:]}"
+        ended = host.wait("OBS to stay disconnected", lambda s: not s["connected"])
+        phone.connect()
+        host.wait("video after Connect", lambda s: s["video"] >= ended["video"] + 45)
+        token = [body["reservationToken"] for path, body in phone.calls if path == "/reserve"][-1]
 
         host.process.stdin.close()
         assert host.process.wait(timeout=10) == 0

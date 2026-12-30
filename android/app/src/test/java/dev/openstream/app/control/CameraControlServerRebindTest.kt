@@ -46,6 +46,40 @@ class CameraControlServerRebindTest {
     }
 
     @Test
+    fun endingTheStreamClosesThePortAndConnectOpensItAgain() {
+        val port = ServerSocket(0).use { it.localPort }
+        val server = CameraControlServer(
+            port = port,
+            cameraProvider = { error("camera not needed for port test") },
+            lensListProvider = { emptyList() },
+            currentLensProvider = { CameraLens.Back },
+            onSwitchLens = {},
+            onToggleTorch = {},
+            reservationProvider = { null },
+            onReserve = { _, _, _ -> false },
+            onRelease = { false },
+            onIdentify = { _, _ -> },
+        )
+        fun answers() = runCatching { java.net.Socket("127.0.0.1", port).close() }.isSuccess
+        fun waitUntilListening() {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (!server.isListening && System.nanoTime() < deadline) Thread.sleep(25)
+        }
+        try {
+            server.start()
+            waitUntilListening()
+            assertTrue(answers())
+            server.stop()
+            assertFalse(answers())
+            server.start()
+            waitUntilListening()
+            assertTrue(answers())
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
     fun rebindsControllerPeerAcrossUsbToWifiSwitchOnlyWithDestinationBoundProof() {
         var currentReservation: String? = null
         val server = CameraControlServer(

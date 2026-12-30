@@ -12,12 +12,15 @@ namespace {
 std::atomic<int> video_frames{0};
 std::atomic<int> video_width{0};
 std::atomic<int> audio_frames{0};
+std::atomic<bool> cleared{false};
 }  // namespace
 
 void obs_source_output_video(obs_source_t *, const obs_source_frame *frame) {
+  cleared = !frame;
   if (frame) ++video_frames, video_width = static_cast<int>(frame->width);
 }
 void obs_source_output_video2(obs_source_t *, const obs_source_frame2 *frame) {
+  cleared = !frame;
   if (frame) ++video_frames, video_width = static_cast<int>(frame->width);
 }
 void obs_source_output_audio(obs_source_t *, const obs_source_audio *audio) {
@@ -38,9 +41,11 @@ int main() {
     if (source->phone_connected) queue_camera_status_request(owned);
     std::lock_guard<std::mutex> lock(source->settings_mutex);
     const auto &link = source->link_meter.link;
-    std::printf("{\"video\":%d,\"width\":%d,\"audio\":%d,\"connected\":%s,\"mbps\":%.2f,\"rtt\":%.1f}\n",
+    std::printf("{\"video\":%d,\"width\":%d,\"audio\":%d,\"connected\":%s,\"mbps\":%.2f,\"rtt\":%.1f,"
+                "\"cleared\":%s,\"status\":\"%s\"}\n",
                 video_frames.load(), video_width.load(), audio_frames.load(),
-                source->phone_connected ? "true" : "false", link.mbps.value_or(-1), link.rtt_ms.value_or(-1));
+                source->phone_connected ? "true" : "false", link.mbps.value_or(-1), link.rtt_ms.value_or(-1),
+                cleared ? "true" : "false", source->slot_status.c_str());
     std::fflush(stdout);
   }
   openstream_destroy(source);

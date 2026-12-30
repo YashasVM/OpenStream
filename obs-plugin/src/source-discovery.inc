@@ -326,6 +326,13 @@ class PhoneDiscoveryReceiver {
     return hosts;
   }
 
+  // The person ended the stream on this phone, and it has not come back since.
+  static bool closed_by_phone(const std::string &instance_id) {
+    Core &core = shared_core();
+    std::lock_guard<std::mutex> lock(core.mutex);
+    return core.closed_.contains(instance_id);
+  }
+
   static uint64_t selection_generation() {
     Core &core = shared_core();
     std::lock_guard<std::mutex> lock(core.mutex);
@@ -372,6 +379,7 @@ class PhoneDiscoveryReceiver {
     uint64_t selection_generation = 0;
     int refcount = 0;
     std::map<std::string, PhoneDevice> devices_;
+    std::set<std::string> closed_;
   };
 
   static Core &shared_core() {
@@ -489,6 +497,22 @@ class PhoneDiscoveryReceiver {
         continue;
       }
       device.host = packet_host;
+      if (json_bool_value(json, "closed").value_or(false)) {
+        {
+          std::lock_guard<std::mutex> lock(core->mutex);
+          const auto known = core->devices_.find(device.instance_id);
+          if (known == core->devices_.end() ||
+              (known->second.host != device.host && known->second.fallback_host != device.host)) {
+            continue;
+          }
+          core->devices_.erase(known);
+          if (core->closed_.size() >= kMaxDevices) core->closed_.clear();
+          core->closed_.insert(device.instance_id);
+          ++core->selection_generation;
+        }
+        core->changed.notify_all();
+        continue;
+      }
       const std::string advertised_transport = json_string_value(json, "transport").value_or("wifi");
       device.transport = advertised_transport == "usb" ? "usb" : "wifi";
       device.hotspot = !is_usb_phone(device) && json_string_value(json, "link").value_or("") == "hotspot";
@@ -518,6 +542,7 @@ class PhoneDiscoveryReceiver {
       {
         std::lock_guard<std::mutex> lock(core->mutex);
         pruneExpiredLocked(*core);
+        core->closed_.erase(device.instance_id);
         const auto existing = core->devices_.find(device.instance_id);
         PhoneDevice *existing_ptr =
             existing != core->devices_.end() ? &existing->second : nullptr;
