@@ -49,7 +49,8 @@ struct ReleaseProbe {
 
 void start_control_probe(ReleaseProbe &probe,
                          std::function<std::string(const std::string &)> response_builder,
-                         int expected_requests = 1) {
+                         int expected_requests = 1,
+                         bool keep_response_open = false) {
   probe.listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   require(probe.listener >= 0, "could not create release probe socket");
 
@@ -79,7 +80,8 @@ void start_control_probe(ReleaseProbe &probe,
   require(::listen(probe.listener, 4) == 0, "could not listen for release probe");
 
   const int listener = probe.listener;
-  probe.worker = std::thread([listener, expected_requests, &probe, builder = std::move(response_builder)] {
+  probe.worker = std::thread([listener, expected_requests, keep_response_open, &probe,
+                              builder = std::move(response_builder)] {
     auto &requests = probe.requests;
     for (int i = 0; i < expected_requests; ++i) {
       sockaddr_in peer = {};
@@ -116,15 +118,79 @@ void start_control_probe(ReleaseProbe &probe,
       const std::string response =
           "HTTP/1.1 " + status + "\r\n"
           "Content-Type: application/json\r\n"
-          "Content-Length: " + std::to_string(body.size()) + "\r\n"
-          "Connection: close\r\n"
-          "\r\n" + body;
-      ::send(client, response.data(), response.size(), 0);
+          "content-length: " + std::to_string(body.size()) + "\r\n"
+          "\r\n";
+      if (keep_response_open) {
+        ::send(client, response.data(), response.size(), 0);
+        ::send(client, body.data(), body.size() - 1, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        ::send(client, body.data() + body.size() - 1, 1, MSG_NOSIGNAL);
+        // The client should close first even though the server is waiting.
+        pollfd peer{client, POLLIN, 0};
+        poll(&peer, 1, 1500);
+      } else {
+        const auto message = response + body;
+        ::send(client, message.data(), message.size(), 0);
+      }
       ::close(client);
       requests.push_back(std::move(received));
     }
     probe.request.set_value(requests.front());
   });
+}
+
+void test_control_reply_completes_before_peer_closes() {
+  ReleaseProbe probe;
+  start_control_probe(probe, [](const std::string &) { return R"({"ok":true})"; }, 1, true);
+  const auto start = std::chrono::steady_clock::now();
+  const bool ok = send_control_command("127.0.0.1", probe.port, "/release", "{}");
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  probe.worker.join();
+  ::close(probe.listener);
+  require(ok, "fragmented control reply was not accepted");
+  require(elapsed < std::chrono::milliseconds(750),
+          "control client waited for the peer to close a complete reply");
+}
+
+void test_discovery_heartbeats_slow_during_media() {
+  const auto network = discovery_network();
+  if (network->local_addresses.empty()) return;
+  const auto &host = network->local_addresses.front();
+  const int socket = ::socket(AF_INET, SOCK_DGRAM, 0);
+  require(socket >= 0, "could not create discovery probe socket");
+  int reuse = 1;
+  require(::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0,
+          "could not share the discovery port");
+  sockaddr_in address = {};
+  address.sin_family = AF_INET;
+  require(inet_pton(AF_INET, host.c_str(), &address.sin_addr) == 1,
+          "discovery probe needs a local IPv4 address");
+  address.sin_port = htons(kDiscoveryPort);
+  require(::bind(socket, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0,
+          "could not bind discovery probe socket");
+
+  DiscoveryAdvertiser advertiser;
+  std::atomic<bool> busy{false};
+  advertiser.set_phone_address(host);
+  advertiser.start(9100, 120, 8, "Probe", "beacon-probe", "probe", "Probe", &busy);
+  const auto beacon_arrives = [&](int timeout_ms) {
+    pollfd input{socket, POLLIN, 0};
+    if (poll(&input, 1, timeout_ms) != 1) return false;
+    char buffer[1024];
+    const auto count = recv(socket, buffer, sizeof(buffer), 0);
+    return count > 0 && std::string_view(buffer, count).find("beacon-probe") != std::string_view::npos;
+  };
+
+  require(beacon_arrives(4000), "initial discovery beacon did not arrive");
+  advertiser.set_receiving(true);
+  require(beacon_arrives(1500), "connected state did not publish a beacon");
+  require(!beacon_arrives(1400), "connected advertiser continued at its idle cadence");
+  require(beacon_arrives(1700), "connected heartbeat did not keep the slot discoverable");
+  advertiser.set_receiving(false);
+  require(beacon_arrives(1500), "discovery did not resume promptly after media ended");
+  require(beacon_arrives(1500), "reconnecting advertiser did not restore the idle cadence");
+  advertiser.stop();
+  close_socket(socket);
 }
 
 void start_release_probe(ReleaseProbe &probe, int expected_requests = 1) {
@@ -608,6 +674,8 @@ void test_reservation_retry_survives_discovery_changes() {
 }
 
 int main() {
+  test_control_reply_completes_before_peer_closes();
+  test_discovery_heartbeats_slow_during_media();
   test_renegotiation_cancels_the_current_queue();
   test_reservation_retry_survives_discovery_changes();
   test_usb_route_preference_and_labeling();
