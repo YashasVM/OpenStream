@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
+#include <utility>
 
 // Maps the phone's shared media clock into OBS's monotonic clock. The mapping
 // preserves the audio/video offset carried by MPEG-TS instead of replacing it
@@ -27,6 +29,10 @@
 // - Slow steady clock drift beyond a click-free deadband (+/-25 ms relative to
 //   each stream's expected lead) is tracked by slewing the shared origin at
 //   <=0.5% (5 ms/s), preserving A/V sync and strict monotonicity without clicks.
+// - A new session, or one that had to re-anchor, starts from a guess, often
+//   while OBS is still busy. For kSettleNs after that, once the timing has been
+//   steady for half a second, a larger error is fixed in one step. OBS needs
+//   help to follow a step, see take_step().
 // - For A/V streams, frames that fall more than kMaxLateNs (100 ms) behind
 //   their expected position (and therefore behind obs_now_ns) are dropped
 //   instead of feeding old timestamps that permanently grow OBS audio buffering.
@@ -60,6 +66,12 @@ class MediaClock {
   static constexpr uint64_t kMaxLearnedVideoLagNs = 250'000'000ULL;
   static constexpr uint64_t kPictureTimeoutNs = 1'000'000'000ULL;
 
+  static constexpr uint64_t kSettleNs = 30'000'000'000ULL;
+  static constexpr uint64_t kSettleSteadyNs = 500'000'000ULL;
+  static constexpr int64_t kSettleSpreadNs = 30'000'000LL;
+  static constexpr int64_t kSettleErrorNs = 40'000'000LL;
+  static constexpr int64_t kSettleMarginNs = 10'000'000LL;
+
   enum class Stream : std::size_t { Generic = 0, Video = 1, Audio = 2 };
 
   // Call before the first map() when the session has video. display_ns is how
@@ -70,14 +82,24 @@ class MediaClock {
     video_lag_ns_ = kTypicalVideoLagNs;
   }
 
+  // The OBS frame rate changed, or became known.
+  void set_display_time(uint64_t display_ns) { video_display_ns_ = display_ns; }
+
+  // How far ahead of now audio is normally stamped to wait for the picture.
+  uint64_t audio_lead_ns() const {
+    if (!video_expected_) return 0;
+    const auto &late_ns = stream_late_ns_[static_cast<std::size_t>(Stream::Audio)];
+    return late_ns ? static_cast<uint64_t>(std::max<int64_t>(0, -*late_ns)) : video_lag_ns_;
+  }
+
   // Computes the OBS timestamp for an audio frame without a source PTS.
   // Snaps forward if a stall left audio_clock_ns stale (>kMaxLateNs behind
   // now_ns), and returns std::nullopt to drop excess backlog frames if
   // draining after a stall would push untimed audio >kMaxUntimedAudioAheadNs
-  // ahead of now_ns.
+  // further ahead of now_ns than lead_ns, its usual lead.
   static std::optional<uint64_t> next_untimed_audio_ns(
       uint64_t audio_clock_ns, uint64_t now_ns,
-      uint64_t arrival_plus_delay_ns) {
+      uint64_t arrival_plus_delay_ns, uint64_t lead_ns = 0) {
     uint64_t candidate =
         audio_clock_ns ? audio_clock_ns : std::max(arrival_plus_delay_ns, now_ns);
     if (now_ns > candidate &&
@@ -85,7 +107,7 @@ class MediaClock {
       candidate = now_ns;
     }
     if (candidate > now_ns &&
-        candidate - now_ns > kMaxUntimedAudioAheadNs) {
+        candidate - now_ns > kMaxUntimedAudioAheadNs + lead_ns) {
       return std::nullopt;
     }
     return candidate;
@@ -99,6 +121,7 @@ class MediaClock {
     const std::size_t stream_index = static_cast<std::size_t>(stream);
     if (!source_origin_ns_) {
       source_origin_ns_ = source_ns;
+      settle_until_ns_ = obs_now_ns + kSettleNs;
       obs_origin_ns_ = obs_now_ns + picture_wait_ns(stream);
       last_source_ns_[stream_index] = source_ns;
       if (stream != Stream::Generic) {
@@ -259,6 +282,7 @@ class MediaClock {
 
       source_origin_ns_ = source_ns;
       obs_origin_ns_ = anchor_obs;
+      settle_until_ns_ = obs_now_ns + kSettleNs;
       clear_pending_outlier();
       clear_all_offset_candidates();
       reset_drift(obs_now_ns);
@@ -332,6 +356,9 @@ class MediaClock {
   }
 
   uint64_t gap_count() const { return gap_count_; }
+
+  // True once per stream after both were moved in one step.
+  bool take_step(Stream stream) { return std::exchange(stepped_[static_cast<std::size_t>(stream)], false); }
 
  private:
   enum class OutlierKind { None, Late, Ahead, Rewind };
@@ -425,6 +452,7 @@ class MediaClock {
         }
         obs_origin_ns_ += remaining;
         stream_lead_ns_[other_index] += remaining;
+        stepped_.fill(true);
       }
     } else {
       if (stream_lead_ns_[stream_index] > kMaxStreamOffsetNs - delta_ns) {
@@ -460,7 +488,48 @@ class MediaClock {
   void reset_drift(uint64_t obs_now_ns) {
     drift_ewma_ns_ = 0;
     stream_late_ns_.fill(std::nullopt);
+    steady_since_ns_ = 0;
+    slewed_ns_ = 0;
     last_drift_obs_ns_ = obs_now_ns;
+  }
+
+  // Early in a session: fixes audio that is clearly ahead of or behind the picture.
+  void settle(uint64_t obs_now_ns) {
+    if (steady_since_ns_ != 0) {
+      steady_min_ns_ = std::min(steady_min_ns_, drift_ewma_ns_);
+      steady_max_ns_ = std::max(steady_max_ns_, drift_ewma_ns_);
+    }
+    if (steady_since_ns_ == 0 || steady_max_ns_ - steady_min_ns_ > kSettleSpreadNs) {
+      steady_since_ns_ = obs_now_ns;
+      steady_min_ns_ = steady_max_ns_ = drift_ewma_ns_;
+      return;
+    }
+    if (obs_now_ns - steady_since_ns_ < kSettleSteadyNs) return;
+    steady_since_ns_ = 0;
+    if (steady_min_ns_ >= kSettleErrorNs) {  // Audio plays ahead of the picture.
+      const uint64_t step = static_cast<uint64_t>(steady_min_ns_);
+      if (obs_origin_ns_ > (std::numeric_limits<uint64_t>::max)() - step) return;
+      obs_origin_ns_ += step;
+      note_slew(static_cast<int64_t>(step));
+      stream_lead_ns_[static_cast<std::size_t>(Stream::Audio)] += step;
+    } else if (steady_max_ns_ <= -kSettleErrorNs) {  // Audio waits too long.
+      const uint64_t step = static_cast<uint64_t>(-steady_max_ns_ - kSettleMarginNs);
+      if (obs_origin_ns_ < step) return;
+      obs_origin_ns_ -= step;
+      note_slew(-static_cast<int64_t>(step));
+      for (auto &lead_ns : stream_lead_ns_) lead_ns -= std::min(lead_ns, step);
+      // OBS shows video by the time between frames, so its timestamps may step back.
+      last_emitted_ns_[static_cast<std::size_t>(Stream::Video)].reset();
+    } else if (std::llabs(slewed_ns_) >= kSettleErrorNs) {
+      // The slew below fixed it, but OBS did not follow such small changes.
+      slewed_ns_ = 0;
+      stepped_[static_cast<std::size_t>(Stream::Audio)] = true;
+      return;
+    } else {
+      return;
+    }
+    slewed_ns_ = 0;
+    stepped_.fill(true);
   }
 
   static int64_t late_by(uint64_t mapped_ns, uint64_t due_ns) {
@@ -493,10 +562,15 @@ class MediaClock {
       }
       // With no picture, for example while the camera is hidden, audio keeps the
       // offset it had so sync is right when the picture returns.
-      if (!video) {
+      if (video) {
+        drift_ewma_ns_ = audio ? std::max(*video, *audio) : *video;
+      } else if (audio) {
         drift_ewma_ns_ = *audio + static_cast<int64_t>(video_lag_ns_);
       } else {
-        drift_ewma_ns_ = audio ? std::max(*video, *audio) : *video;
+        return;
+      }
+      if (video && obs_now_ns < settle_until_ns_) {
+        settle(obs_now_ns);
       }
     } else {
       drift_ewma_ns_ = (drift_ewma_ns_ * 15 + late_by(mapped_ns, expected_ns)) / 16;
@@ -534,6 +608,7 @@ class MediaClock {
 
   void note_slew(int64_t slew_ns) {
     drift_ewma_ns_ -= slew_ns;
+    slewed_ns_ += slew_ns;
     for (auto &late_ns : stream_late_ns_) {
       if (late_ns) *late_ns -= slew_ns;
     }
@@ -557,6 +632,12 @@ class MediaClock {
   uint64_t video_display_ns_ = 0;
   uint64_t video_lag_ns_ = 0;
   uint64_t last_drift_obs_ns_ = 0;
+  uint64_t settle_until_ns_ = 0;
+  uint64_t steady_since_ns_ = 0;
+  int64_t steady_min_ns_ = 0;
+  int64_t steady_max_ns_ = 0;
+  int64_t slewed_ns_ = 0;  // Since OBS last followed.
+  std::array<bool, 3> stepped_{};
   std::optional<uint64_t> last_gap_obs_ns_;
   uint64_t gap_count_ = 0;
 };

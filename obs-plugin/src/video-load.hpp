@@ -9,8 +9,9 @@ namespace openstream {
 // Every packet has to be decoded, because later frames refer to earlier ones,
 // but copying a decoded frame back from the GPU and handing it to OBS costs far
 // more than decoding it. Three limits keep a slow computer from falling behind:
-// - Frames that arrive faster than OBS renders are decoded but not copied. OBS
-//   could never show them.
+// - From a camera at least twice as fast as OBS, only every second (third, ...)
+//   frame is copied. OBS picks frames by their timing, so what is left has to
+//   be evenly spaced and at least as many as OBS shows.
 // - While decoding is late, only an occasional frame is copied, so the picture
 //   keeps moving while the backlog is worked off.
 // - If that is not enough, video skips ahead to a new keyframe. Without this the
@@ -64,21 +65,15 @@ class VideoLoad {
     if (!continuous) {
       samples_ = 0;
       interval_ns_ = 0;
-      next_due_ns_ = 0;
+      last_kept_ns_ = source_ns;
       return true;
     }
     interval_ns_ = samples_ == 0 ? gap : interval_ns_ + (gap - interval_ns_) / 8;
     if (samples_ < kCadenceSamples) ++samples_;
-    // Only a clearly faster camera is thinned out. A 30 fps camera with jitter,
-    // or one a little faster than the canvas, keeps every frame.
-    if (samples_ < kCadenceSamples || interval_ns_ * 4 >= period_ns * 3) {
-      next_due_ns_ = 0;
-      return true;
-    }
-    if (next_due_ns_ != 0 && source_ns + period_ns / 4 < next_due_ns_) return false;
-    next_due_ns_ = next_due_ns_ == 0 || source_ns > next_due_ns_ + period_ns
-                       ? source_ns + period_ns
-                       : next_due_ns_ + period_ns;
+    // The tenth allows for timestamp jitter: 60 fps into 30 is not always exactly 2.
+    const int64_t every = samples_ < kCadenceSamples ? 1 : (period_ns + interval_ns_ / 10) / interval_ns_;
+    if (every >= 2 && source_ns - last_kept_ns_ < every * interval_ns_ - interval_ns_ / 2) return false;
+    last_kept_ns_ = source_ns;
     return true;
   }
 
@@ -87,7 +82,7 @@ class VideoLoad {
   uint64_t late_frames_ = 0;
   int64_t last_source_ns_ = -1;
   int64_t interval_ns_ = 0;
-  int64_t next_due_ns_ = 0;
+  int64_t last_kept_ns_ = 0;
   int samples_ = 0;
 };
 

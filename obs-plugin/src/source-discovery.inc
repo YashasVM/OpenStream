@@ -565,18 +565,16 @@ class PhoneDiscoveryReceiver {
   }
 };
 
-// Time between two frames of the OBS canvas, or 0 when OBS has no video output.
-uint64_t canvas_frame_period_ns() {
-  obs_video_info video = {};
-  if (!obs_initialized() || !obs_get_video_info(&video) || !video.fps_num) return 0;
-  return 1'000'000'000ULL * video.fps_den / video.fps_num;
-}
+// Time between two frames of the OBS canvas, or 0 while unknown. libobs frees the
+// video settings during a reset without a lock, and stops the graphics thread
+// first. So only that thread reads them, in openstream_video_tick().
+std::atomic<uint64_t> canvas_frame_period_ns{0};
 
 // Capability version is independent of the legacy discovery envelope version.
 std::string receiver_capabilities_json() {
   const bool hevc = avcodec_find_decoder(AV_CODEC_ID_HEVC) != nullptr;
   // Lets the phone avoid sending frames this canvas can never show.
-  const uint64_t period_ns = canvas_frame_period_ns();
+  const uint64_t period_ns = canvas_frame_period_ns.load();
   const std::string canvas_fps =
       period_ns ? ",\"canvasFps\":" + std::to_string((1'000'000'000ULL + period_ns / 2) / period_ns) : "";
   return std::string("{\"version\":1,\"codecs\":[\"video/avc\"") +

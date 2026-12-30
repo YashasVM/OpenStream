@@ -5,6 +5,7 @@
 #include "../src/iso-video-params.hpp"
 #include "../src/media-clock.hpp"
 #include "../src/smooth-playout.hpp"
+#include "../src/audio-join.hpp"
 #include "../src/video-load.hpp"
 #include "../src/camera-sync.hpp"
 #include "../src/playback-queue.hpp"
@@ -12,12 +13,16 @@
 #include "contract_helpers.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <memory>
+#include <vector>
 
 int main() {
   {
@@ -963,71 +968,165 @@ int main() {
     check(backoff.can_attempt(0) && backoff.failures() == 0);
   }
 
-  // With video expected, audio waits for the picture instead of playing early.
+  // With video expected, a viewer hears sound with the picture it belongs to.
+  // This follows what OBS plays, not what the clock intends.
   {
     constexpr uint64_t ms = 1'000'000ULL;
     constexpr uint64_t display = 33 * ms;
-    // Video is ready video_lag after the audio that was captured with it.
-    const auto run = [&](uint64_t video_lag, uint64_t stall_at, uint64_t stall, bool expect) {
-      MediaClock clock;
-      if (expect) clock.expect_video(display);
-      uint64_t next_audio = 0, next_video = 0;
-      int64_t worst = 0;
-      for (uint64_t t = 0; t < 30'000; ++t) {  // 1 ms steps
-        const auto arrive = [&](uint64_t media, uint64_t lag) {
-          uint64_t at = media + lag;
-          if (stall && at >= stall_at && at < stall_at + stall) at = stall_at + stall;
-          return at;
-        };
-        while (arrive(next_audio, 0) <= t) {
-          clock.map(int64_t(next_audio * ms), (10'000 + t) * ms, nullptr, MediaClock::Stream::Audio);
-          next_audio += 21;
-        }
-        while (arrive(next_video, video_lag) <= t) {
-          const auto mapped = clock.map(int64_t(next_video * ms), (10'000 + t) * ms, nullptr,
-                                        MediaClock::Stream::Video);
-          const bool settled = t > 4'000 && (!stall || t < stall_at || t > stall_at + stall + 4'000);
-          // Audio with this capture time plays at `mapped`; the picture shows now + display.
-          if (settled) {
-            check(mapped.has_value());
-            const int64_t early = int64_t((10'000 + t) * ms + display) - int64_t(*mapped);
-            if (std::llabs(early) > std::llabs(worst)) worst = early;
-          }
-          next_video += 33;
-        }
+    // libobs, source_output_audio_data(): audio is played back to back, and
+    // timestamps are only followed when they are at least 70 ms off.
+    struct ObsAudio {
+      uint64_t next = 0;
+      uint64_t play(uint64_t timestamp, uint64_t duration) {
+        const uint64_t off = next > timestamp ? next - timestamp : timestamp - next;
+        const uint64_t at = next == 0 || off >= 70 * ms ? timestamp : next;
+        next = at + duration;
+        return at;
       }
-      return worst / int64_t(ms);
     };
-    for (const uint64_t lag : {30, 60, 100}) {
-      check(std::llabs(run(lag, 0, 0, true)) <= 30);
-      check(std::llabs(run(lag, 12'000, 300, true)) <= 30);
-      check(std::llabs(run(lag, 12'000, 1'200, true)) <= 30);
-    }
-    check(run(60, 0, 0, false) > 60);  // What it did before.
-
-    // OBS starts slowly, so video is late at first and then catches up. Audio
-    // moves back with it, without dropping any of it.
-    for (const bool video_first : {false, true}) {
-      MediaClock starting;
-      starting.expect_video(display);
-      uint64_t next_audio = video_first ? 400 : 0, next_video = 0, jitter = 1;
-      unsigned lost = 0;
-      for (uint64_t t = 0; t < 60'000; ++t) {
-        const uint64_t lag = t < 5'000 ? 350 : t < 8'000 ? 350 - (t - 5'000) / 10 : 50;
-        const auto wobble = [&] { return (jitter = jitter * 48'271 % 2'147'483'647) % 40; };
-        while (next_audio <= t) {
-          const auto mapped = starting.map(int64_t(next_audio * ms), (10'000 + t + wobble()) * ms,
-                                           nullptr, MediaClock::Stream::Audio);
-          if (!mapped) ++lost;
+    struct Result {
+      int64_t worst_ms = 0;  // Sound against picture once settled; negative is early.
+      unsigned lost = 0;     // Audio frames never played.
+      unsigned lost_settled = 0;
+      unsigned interruptions = 0;
+    };
+    struct Session {
+      std::function<uint64_t(uint64_t)> video_lag;  // How long after audio video is ready.
+      uint64_t settled_from = 2'000;
+      uint64_t jitter = 0;
+      uint64_t audio_from = 0;
+      uint64_t stall_at = 0, stall = 0;
+      bool expect = true;
+    };
+    const auto watch = [&](const Session &session) {
+      MediaClock clock;
+      openstream::AudioJoin join;
+      ObsAudio obs;
+      Result result;
+      if (session.expect) clock.expect_video(display);
+      uint64_t next_audio = session.audio_from, next_video = 0, random = 1;
+      bool playing = true;
+      const auto wobble = [&] {
+        random = random * 48'271 % 2'147'483'647;
+        return session.jitter ? random % session.jitter : 0;
+      };
+      const auto arrive = [&](uint64_t at) {
+        return session.stall && at >= session.stall_at && at < session.stall_at + session.stall
+                   ? session.stall_at + session.stall : at;
+      };
+      for (uint64_t t = 0; t < 45'000; ++t) {  // 1 ms steps
+        while (arrive(next_audio) <= t) {
+          const auto mapped = clock.map(int64_t(next_audio * ms), (10'000 + t + wobble()) * ms, nullptr,
+                                        MediaClock::Stream::Audio);
+          if (mapped && clock.take_step(MediaClock::Stream::Audio)) join.follow_clock();
+          const bool settled = t >= session.settled_from &&
+                               (!session.stall || t < session.stall_at || t > session.stall_at + session.stall + 3'000);
+          if (!mapped || !join.keep(*mapped, 21 * ms)) {
+            ++result.lost;
+            if (settled) ++result.lost_settled;
+            if (playing) ++result.interruptions;
+            playing = false;
+          } else {
+            playing = true;
+            if (join.pad_ns() != 0) {
+              check(obs.play(join.pad_from_ns(), join.pad_ns()) == join.pad_from_ns());
+              ++result.interruptions;
+            }
+            const uint64_t heard = obs.play(*mapped, 21 * ms);
+            const uint64_t shown =
+                (10'000 + next_audio + session.video_lag(t) + session.jitter / 2) * ms + display;
+            const int64_t apart = (int64_t(heard) - int64_t(shown)) / int64_t(ms);
+            if (settled && std::llabs(apart) > std::llabs(result.worst_ms)) result.worst_ms = apart;
+          }
           next_audio += 21;
         }
-        while (next_video + lag <= t) {
-          starting.map(int64_t(next_video * ms), (10'000 + t + wobble()) * ms, nullptr,
-                       MediaClock::Stream::Video);
+        while (arrive(next_video + session.video_lag(t)) <= t) {
+          clock.map(int64_t(next_video * ms), (10'000 + t + wobble()) * ms, nullptr, MediaClock::Stream::Video);
           next_video += 33;
         }
       }
-      check(lost == 0);
+      return result;
+    };
+
+    for (const uint64_t lag : {30, 60, 100, 130, 170, 250, 400}) {
+      const auto steady = [lag](uint64_t) { return lag; };
+      for (const uint64_t jitter : {0, 40}) {
+        const auto result = watch({.video_lag = steady, .jitter = jitter});
+        check(std::llabs(result.worst_ms) <= 55);
+        check(result.lost_settled == 0);
+        // Only audio that would have been late for its picture may be left out.
+        check(result.lost <= (lag < 60 ? 3u : 0u));
+        check(result.interruptions <= 1);
+      }
+      for (const uint64_t stall : {300, 1'200}) {
+        const auto result = watch({.video_lag = steady, .stall_at = 12'000, .stall = stall});
+        check(std::llabs(result.worst_ms) <= 55);
+        check(result.lost_settled == 0);
+        check(result.lost <= stall / 21 + 12);
+      }
+    }
+    // What it did before: sound well ahead of the picture.
+    check(watch({.video_lag = [](uint64_t) { return 60; }, .expect = false}).worst_ms < -60);
+
+    // OBS starts slowly, so video is late at first and then catches up.
+    for (const uint64_t audio_from : {0, 400}) {
+      const auto result = watch({.video_lag = [](uint64_t t) -> uint64_t {
+                                   return t < 5'000 ? 350 : t < 8'000 ? 350 - (t - 5'000) / 10 : 50;
+                                 },
+                                 .settled_from = 10'000,
+                                 .jitter = 40,
+                                 .audio_from = audio_from});
+      check(std::llabs(result.worst_ms) <= 55);
+      check(result.lost_settled == 0);
+      check(result.interruptions <= 4);
+    }
+
+    // Untimed audio keeps its place when it is stamped ahead for the picture.
+    {
+      MediaClock clock;
+      clock.expect_video(display);
+      const uint64_t now = 10'000 * ms;
+      uint64_t next = now + MediaClock::kTypicalVideoLagNs;
+      for (int i = 0; i < 200; ++i) {
+        const auto at = MediaClock::next_untimed_audio_ns(next, now + i * 21 * ms, now + i * 21 * ms,
+                                                          clock.audio_lead_ns());
+        check(at && *at == next);
+        next = *at + 21 * ms;
+      }
+    }
+
+    // The join after a cut continues from the last sample instead of clicking.
+    {
+      openstream::AudioJoin join;
+      std::vector<float> before(1024, 0.8f), after(1024, -0.6f);
+      float *plane = before.data();
+      check(join.keep(1'000 * ms, 21 * ms));
+      join.blend(&plane, 1, 1024);
+      join.follow_clock();
+      check(!join.keep(961 * ms, 21 * ms));
+      check(!join.keep(982 * ms, 21 * ms));
+      check(!join.keep(1'003 * ms, 21 * ms));
+      check(join.keep(1'024 * ms, 21 * ms));
+      plane = after.data();
+      join.blend(&plane, 1, 1024);
+      float previous = 0.8f, jump = 0;
+      for (const float sample : after) jump = std::max(jump, std::fabs(sample - previous)), previous = sample;
+      check(jump < 0.01f && after.back() == -0.6f);
+      join.blend(&plane, 1, 1024);  // Only the join itself is blended.
+      check(after.front() != -0.6f && after.back() == -0.6f);
+
+      // Missing time is filled with silence that fades in and out.
+      join.follow_clock();
+      check(join.keep(1'100 * ms, 21 * ms));
+      check(join.pad_ns() == 58 * ms && join.pad_from_ns() == 1'042 * ms);
+      std::vector<float> pad(2784, 1.0f);
+      plane = pad.data();
+      join.fill_pad(&plane, 1, 2784);
+      check(pad.front() == -0.6f && std::fabs(pad[1] - pad[0]) < 0.01f && pad.back() == 0.0f);
+      std::fill(after.begin(), after.end(), 0.5f);
+      plane = after.data();
+      join.blend(&plane, 1, 1024);
+      check(after.front() == 0.0f && after.back() == 0.5f);
     }
 
     // Hidden camera: audio alone, from a phone whose clock runs 100 ppm slow.
@@ -1106,6 +1205,65 @@ int main() {
     check(shown_per_second(29.97, canvas30, 8, nullptr) >= 29.9);
     check(shown_per_second(60, 16'666'667ULL, 4, nullptr) == 60.0);
     check(shown_per_second(60, 0, 0, nullptr) == 60.0);  // No canvas known.
+  }
+
+  // Video load: OBS makes its own selection from what is left, by timestamp.
+  // Thinning must not cost any frame that OBS would have shown.
+  {
+    // libobs, ready_async_frame() and get_closest_frame() for buffered video.
+    struct ObsVideo {
+      std::vector<uint64_t> frames;
+      uint64_t last_frame_ts = 0, last_sys_time = 0;
+      bool ready(uint64_t sys_time) {
+        uint64_t next = frames[0];
+        last_frame_ts += sys_time - last_sys_time;
+        bool have = false;
+        while (last_frame_ts > next) {
+          if (have && last_frame_ts - next < 2'000'000) break;
+          if (have) frames.erase(frames.begin());
+          if (frames.size() == 1) return true;
+          have = true;
+          next = frames[1];
+        }
+        return have;
+      }
+      bool tick(uint64_t sys_time) {
+        bool shown = false;
+        if (!frames.empty() && (last_frame_ts == 0 || ready(sys_time))) {
+          if (last_frame_ts == 0) last_frame_ts = frames[0];
+          frames.erase(frames.begin());
+          shown = true;
+        }
+        last_sys_time = sys_time;
+        return shown;
+      }
+    };
+    const auto shown_per_second = [](double camera_fps, double canvas_fps, bool thin) {
+      constexpr int seconds = 20;
+      constexpr uint64_t start = 5'000'000'000ULL;
+      const uint64_t period = static_cast<uint64_t>(1e9 / canvas_fps);
+      openstream::VideoLoad load;
+      ObsVideo obs;
+      int shown = 0, sent = 0;
+      for (uint64_t tick = start + 3'000'000; tick < start + seconds * 1'000'000'000ULL; tick += period) {
+        for (;; ++sent) {
+          const uint64_t pts = start + static_cast<uint64_t>(sent * 1e9 / camera_fps);
+          const uint64_t arrives = pts + static_cast<uint64_t>(sent * 7 % 5) * 1'000'000;
+          if (arrives > tick) break;
+          if (load.show_frame(static_cast<int64_t>(pts), arrives, 0, thin ? period : 0)) obs.frames.push_back(pts);
+        }
+        shown += obs.tick(tick);
+      }
+      return shown / double(seconds);
+    };
+    for (const double canvas : {25.0, 29.97, 30.0, 50.0, 60.0}) {
+      for (const double camera : {24.0, 25.0, 30.0, 50.0, 60.0, 120.0}) {
+        check(shown_per_second(camera, canvas, true) >= shown_per_second(camera, canvas, false) - 0.5);
+      }
+    }
+    check(shown_per_second(50, 30, true) >= 29);
+    check(shown_per_second(60, 30, true) >= 29);
+    check(shown_per_second(60, 25, true) >= 24);
   }
 
   // Video load: while decoding is late the picture moves, but costs less.

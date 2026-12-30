@@ -977,7 +977,8 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   MediaClock media_clock;
   SmoothPlayout smooth_playout;
   openstream::VideoLoad video_load;
-  uint64_t canvas_period_ns = canvas_frame_period_ns();
+  openstream::AudioJoin audio_join;
+  uint64_t canvas_period_ns = canvas_frame_period_ns.load();
   uint64_t last_load_report_ns = 0;
   if (video_decoder_ctx) media_clock.expect_video(canvas_period_ns);
   uint64_t video_frames_output = 0;
@@ -1155,9 +1156,15 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         keyframe_candidate_pts = AV_NOPTS_VALUE;
       }
 
+      if (const uint64_t period_ns = canvas_frame_period_ns.load(); period_ns != canvas_period_ns) {
+        canvas_period_ns = period_ns;
+        media_clock.set_display_time(period_ns);
+      }
       const uint64_t lag_ns = playback_lag_ns();
+      // Microphone calibration looks for a flash that may last only one frame.
       if (!video_load.show_frame(source_timestamp_ns(frame.get(), video_time_base).value_or(-1),
-                                 os_gettime_ns(), lag_ns, canvas_period_ns)) {
+                                 os_gettime_ns(), lag_ns, canvas_period_ns) &&
+          !ctx->mic_sync_active.load(std::memory_order_acquire)) {
         av_frame_unref(frame.get());
         continue;
       }
@@ -1211,6 +1218,11 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       const uint64_t now_ns = os_gettime_ns();
       auto timestamp = presentation(frame.get(), video_time_base,
                                     MediaClock::Stream::Video, now_ns);
+      if (media_clock.take_step(MediaClock::Stream::Video)) {
+        // Buffered OBS video would turn a step into lasting delay.
+        smooth_playout.restart();
+        last_video_out_ns = 0;
+      }
       if (!timestamp) {
         // Late video is still the newest picture: show it at once so a stall
         // catches up visibly instead of freezing until the backlog is gone.
@@ -1247,7 +1259,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
           queue_clock_sync(ctx, true);
         } else if (video_frames_output % 300 == 0) {
           queue_clock_sync(ctx, false);
-          canvas_period_ns = canvas_frame_period_ns();
         }
       }
       av_frame_unref(frame.get());
@@ -1290,7 +1301,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
           static_cast<uint64_t>(audio_frame->nb_samples) * 1'000'000'000ULL /
           static_cast<uint64_t>(sample_rate);
       const auto fallback_ns = MediaClock::next_untimed_audio_ns(
-          audio_clock_ns, now_ns, arrival_ns + delay_ns);
+          audio_clock_ns, now_ns, arrival_ns + delay_ns, media_clock.audio_lead_ns());
       const auto timestamp = presentation(audio_frame.get(), audio_time_base,
                                           MediaClock::Stream::Audio, fallback_ns);
       if (!timestamp) {
@@ -1301,6 +1312,32 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       if (last_audio_out_ns != 0 && out_audio_ns <= last_audio_out_ns) {
         av_frame_unref(audio_frame.get());
         continue;
+      }
+      const bool planar_float = sample_format == AV_SAMPLE_FMT_FLTP && channels <= openstream::AudioJoin::kMaxChannels;
+      if (media_clock.take_step(MediaClock::Stream::Audio) && planar_float) audio_join.follow_clock();
+      if (!audio_join.keep(out_audio_ns, frame_duration_ns)) {
+        av_frame_unref(audio_frame.get());
+        continue;
+      }
+      if (const int samples = static_cast<int>(audio_join.pad_ns() * static_cast<uint64_t>(sample_rate) / 1'000'000'000ULL)) {
+        std::vector<float> silence(static_cast<size_t>(samples) * static_cast<size_t>(channels));
+        std::array<float *, openstream::AudioJoin::kMaxChannels> planes{};
+        struct obs_source_audio pad = {};
+        for (int c = 0; c < channels; ++c) {
+          planes[c] = silence.data() + static_cast<size_t>(c) * static_cast<size_t>(samples);
+          pad.data[c] = reinterpret_cast<const uint8_t *>(planes[c]);
+        }
+        audio_join.fill_pad(planes.data(), channels, samples);
+        pad.samples_per_sec = sample_rate;
+        pad.frames = static_cast<uint32_t>(samples);
+        pad.timestamp = audio_join.pad_from_ns();
+        pad.format = obs_format;
+        pad.speakers = speakers;
+        obs_source_output_audio(ctx->source, &pad);
+      }
+      if (planar_float && av_frame_make_writable(audio_frame.get()) >= 0) {
+        audio_join.blend(reinterpret_cast<float *const *>(audio_frame->extended_data), channels,
+                         audio_frame->nb_samples);
       }
       last_audio_out_ns = out_audio_ns;
 
