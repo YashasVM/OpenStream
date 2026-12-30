@@ -623,7 +623,6 @@ class DiscoveryAdvertiser {
     slot_label_ = std::move(slot_label);
     pairing_host_.clear();
     busy_ = busy;
-    set_receiving(false);
     stop_requested_ = false;
     worker_ = std::thread(&DiscoveryAdvertiser::run, this);
   }
@@ -633,19 +632,10 @@ class DiscoveryAdvertiser {
       std::lock_guard<std::mutex> lock(mutex_);
       stop_requested_ = true;
     }
-    changed_.notify_one();
+    stopped_.notify_one();
     if (worker_.joinable()) {
       worker_.join();
     }
-  }
-
-  void set_receiving(bool receiving) {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (receiving_ == receiving) return;
-      receiving_ = receiving;
-    }
-    changed_.notify_one();
   }
 
   void set_source_name(std::string name) {
@@ -734,7 +724,6 @@ class DiscoveryAdvertiser {
     sockaddr_in multicast_destination = destination;
     multicast_destination.sin_addr.s_addr = inet_addr(kDiscoveryMulticastAddress);
 
-    bool receiving = false;
     while (!stop_requested_.load()) {
       const auto network = discovery_network();
       const std::string payload = beacon_payload(*network);
@@ -779,12 +768,7 @@ class DiscoveryAdvertiser {
                sizeof(multicast_destination));
       }
       std::unique_lock<std::mutex> lock(mutex_);
-      // Android expires slots after five seconds. A two-second heartbeat
-      // keeps the busy slot visible even if a beacon is missed.
-      changed_.wait_for(lock, std::chrono::seconds(receiving ? 2 : 1), [&] {
-        return stop_requested_.load() || receiving_ != receiving;
-      });
-      receiving = receiving_;
+      stopped_.wait_for(lock, std::chrono::seconds(1), [&] { return stop_requested_.load(); });
     }
 
     close_socket(socket);
@@ -792,8 +776,7 @@ class DiscoveryAdvertiser {
 
   std::atomic<bool> stop_requested_ = false;
   mutable std::mutex mutex_;
-  std::condition_variable changed_;
-  bool receiving_ = false;
+  std::condition_variable stopped_;
   std::thread worker_;
   int listener_port_ = 9100;
   int latency_ms_ = 120;

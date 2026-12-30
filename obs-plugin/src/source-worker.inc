@@ -333,12 +333,10 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       flush_tally_locked(ctx);
     }
     uint64_t reconnect_attempt_audio_frames = 0;
-    if (reserved_phone) ctx->discovery.set_receiving(true);
     const uint64_t reconnect_attempt_video_frames =
         decode_packets(ctx, format_ctx.get(), video_stream_index, &video_decoder_ctx,
                        &video_hw_state, audio_stream_index, &audio_decoder_ctx,
                        buffer_ms, &reconnect_attempt_audio_frames);
-    if (reserved_phone) ctx->discovery.set_receiving(false);
     {
       std::lock_guard<std::mutex> lock(ctx->tally_mutex);
       // A reconnect holds its reservation. Normal stop resets in the urgent release.

@@ -152,47 +152,6 @@ void test_control_reply_completes_before_peer_closes() {
           "control client waited for the peer to close a complete reply");
 }
 
-void test_discovery_heartbeats_slow_during_media() {
-  const auto network = discovery_network();
-  if (network->local_addresses.empty()) return;
-  const auto &host = network->local_addresses.front();
-  const int socket = ::socket(AF_INET, SOCK_DGRAM, 0);
-  require(socket >= 0, "could not create discovery probe socket");
-  int reuse = 1;
-  require(::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0,
-          "could not share the discovery port");
-  sockaddr_in address = {};
-  address.sin_family = AF_INET;
-  require(inet_pton(AF_INET, host.c_str(), &address.sin_addr) == 1,
-          "discovery probe needs a local IPv4 address");
-  address.sin_port = htons(kDiscoveryPort);
-  require(::bind(socket, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0,
-          "could not bind discovery probe socket");
-
-  DiscoveryAdvertiser advertiser;
-  std::atomic<bool> busy{false};
-  advertiser.set_phone_address(host);
-  advertiser.start(9100, 120, 8, "Probe", "beacon-probe", "probe", "Probe", &busy);
-  const auto beacon_arrives = [&](int timeout_ms) {
-    pollfd input{socket, POLLIN, 0};
-    if (poll(&input, 1, timeout_ms) != 1) return false;
-    char buffer[1024];
-    const auto count = recv(socket, buffer, sizeof(buffer), 0);
-    return count > 0 && std::string_view(buffer, count).find("beacon-probe") != std::string_view::npos;
-  };
-
-  require(beacon_arrives(4000), "initial discovery beacon did not arrive");
-  advertiser.set_receiving(true);
-  require(beacon_arrives(1500), "connected state did not publish a beacon");
-  require(!beacon_arrives(1400), "connected advertiser continued at its idle cadence");
-  require(beacon_arrives(1700), "connected heartbeat did not keep the slot discoverable");
-  advertiser.set_receiving(false);
-  require(beacon_arrives(1500), "discovery did not resume promptly after media ended");
-  require(beacon_arrives(1500), "reconnecting advertiser did not restore the idle cadence");
-  advertiser.stop();
-  close_socket(socket);
-}
-
 void start_release_probe(ReleaseProbe &probe, int expected_requests = 1) {
   const std::string body = probe.response_body;
   start_control_probe(probe, [body](const std::string &) { return body; }, expected_requests);
@@ -675,7 +634,6 @@ void test_reservation_retry_survives_discovery_changes() {
 
 int main() {
   test_control_reply_completes_before_peer_closes();
-  test_discovery_heartbeats_slow_during_media();
   test_renegotiation_cancels_the_current_queue();
   test_reservation_retry_survives_discovery_changes();
   test_usb_route_preference_and_labeling();
