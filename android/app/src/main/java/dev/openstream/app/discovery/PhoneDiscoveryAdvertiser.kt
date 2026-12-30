@@ -28,14 +28,20 @@ class PhoneDiscoveryAdvertiser(
     private val selectedObsHostProvider: () -> String? = { null },
     private val knownObsHostsProvider: () -> List<String> = { emptyList() },
     private val controlReadyProvider: () -> Boolean,
+    /** Nothing is sent while the person has this phone disconnected. */
+    private val openProvider: () -> Boolean = { true },
+    private val portIdProvider: () -> String = { "" },
 ) {
     private val networks = LocalNetworks(context)
     private val running = AtomicBoolean(false)
     @Volatile private var pendingRestart = false
     @Volatile private var worker: Thread? = null
 
+    /** Tells the computer that holds this phone that it left. [proof] shows that the phone sent it. */
+    data class Goodbye(val portId: String, val proof: String)
+
     fun start() {
-        if (running.get()) return
+        if (!openProvider() || running.get()) return
         if (worker?.isAlive == true) {
             pendingRestart = true
             return
@@ -48,8 +54,8 @@ class PhoneDiscoveryAdvertiser(
         }
     }
 
-    /** With [goodbye], OBS is told that this phone is gone, so it stops asking for it. */
-    fun stop(goodbye: Boolean = false) {
+    /** With a [goodbye], OBS is told that this phone is gone, so it stops asking for it. */
+    fun stop(goodbye: Goodbye? = null) {
         pendingRestart = false
         running.set(false)
         val thread = worker
@@ -59,11 +65,11 @@ class PhoneDiscoveryAdvertiser(
                 .onFailure { Thread.currentThread().interrupt() }
         }
         if (worker === thread && thread?.isAlive != true) worker = null
-        if (goodbye) runCatching { sayGoodbye() }.onFailure { Log.w(TAG, "Could not tell OBS this phone left", it) }
+        if (goodbye != null) runCatching { say(goodbye) }.onFailure { Log.w(TAG, "Could not tell OBS this phone left", it) }
     }
 
-    private fun sayGoodbye() {
-        val payload = closedPayload(instanceId())
+    private fun say(goodbye: Goodbye) {
+        val payload = closedPayload(instanceId(), goodbye)
         DatagramSocket().use { socket ->
             socket.broadcast = true
             // A few copies, because broadcasts are easily lost on Wi-Fi.
@@ -100,7 +106,7 @@ class PhoneDiscoveryAdvertiser(
         }
         try {
             var beaconsSent = 0
-            while (running.get()) {
+            while (running.get() && openProvider()) {
                 if (!controlReadyProvider()) {
                     Thread.sleep(CONTROL_READY_POLL_MS)
                     continue
@@ -214,6 +220,7 @@ class PhoneDiscoveryAdvertiser(
             .put("version", 1)
             .put("name", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
             .put("instanceId", instanceId)
+            .put("portId", portIdProvider())
             .put("host", hostAddress)
             .put("listenerPort", port)
             .put("latencyMs", config.latencyMs)
@@ -260,8 +267,9 @@ class PhoneDiscoveryAdvertiser(
         private const val GOODBYE_INTERVAL_MS = 100L
 
         /** Has no ports, so plugins that don't know this message ignore it. */
-        internal fun closedPayload(instanceId: String): String =
+        internal fun closedPayload(instanceId: String, goodbye: Goodbye): String =
             "$PREFIX " + JSONObject().put("type", TYPE).put("version", 1)
                 .put("instanceId", instanceId).put("closed", true)
+                .put("portId", goodbye.portId).put("proof", goodbye.proof)
     }
 }

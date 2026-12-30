@@ -97,6 +97,8 @@ class CameraControlServer(
     },
     private val srtTiming: () -> Pair<Double, Double>? = { null },
     private val onError: ((String) -> Unit)? = null,
+    /** Nothing is answered while the person has this phone disconnected. */
+    private val openProvider: () -> Boolean = { true },
 ) {
     @Volatile var tally = Tally.OFF
         private set
@@ -159,7 +161,7 @@ class CameraControlServer(
     }
 
     private fun startLocked() {
-        if (!desiredRunning || running.get()) return
+        if (!desiredRunning || !openProvider() || running.get()) return
         if (worker?.isAlive == true) {
             pendingRestart.set(true)
             Log.w(TAG, "Control server worker is still stopping; restart queued")
@@ -315,6 +317,8 @@ class CameraControlServer(
                 }
                 String(bytes, Charsets.UTF_8)
             } else ""
+
+            if (!openProvider()) return
 
             // This is a native LAN control protocol, not a browser API. Do not
             // expose permissive CORS/preflight behavior: a web page running on
@@ -534,6 +538,10 @@ class CameraControlServer(
         localAddress: String = "",
     ): Pair<Int, String> = handleReserve(body, controllerAddress, localAddress)
 
+    /** Proves to the OBS source holding this phone that a goodbye for [portId] is genuine. */
+    internal fun goodbyeProof(portId: String): String? =
+        activeReservationToken?.let { computeGoodbyeProof(it, portId) }
+
     private fun hasValidRebindProof(
         activeToken: String?,
         localAddress: String,
@@ -637,6 +645,7 @@ class CameraControlServer(
         controllerAddress: String,
         localAddress: String = "",
     ): Pair<Int, String> {
+        if (!openProvider()) return 403 to """{"ok":false,"error":"disconnected"}"""
         val json = parseJson(body) ?: return malformedResponse("reserve")
         val sourceInstanceId = json.optString("sourceInstanceId").trim()
         if (sourceInstanceId.isEmpty()) return 400 to """{"ok":false,"error":"missing sourceInstanceId"}"""
@@ -888,6 +897,9 @@ class CameraControlServer(
             localAddress: String,
             nextToken: String,
         ): String = sha256Hex("$activeToken|ack|$localAddress|$nextToken")
+
+        internal fun computeGoodbyeProof(activeToken: String, portId: String): String =
+            sha256Hex("$activeToken|goodbye|$portId")
 
         private fun sha256Hex(material: String): String {
             val digest = MessageDigest.getInstance("SHA-256")

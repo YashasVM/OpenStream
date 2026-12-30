@@ -2,10 +2,12 @@
 
 The phone announces itself, accepts the reservation, sends H.264 and AAC over
 SRT with ffmpeg, drops off the network once, comes back, ends the stream itself,
-connects again, and is released.
+connects again, and is released. Then a phone that picks its source ends the
+stream without OBS hearing it, and connects again.
 Usage: phone_stream.py <openstream-phone-stream-host>. Exits 77 to skip.
 """
 
+import hashlib
 import json
 import shutil
 import socket
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SKIP = 77
@@ -31,6 +34,9 @@ class Phone:
         self.calls = []
         self.limit_kbps = 0
         self.owner = ""
+        self.token = ""
+        self.wanted = ""  # The source picked on the phone.
+        self.port_id = str(uuid.uuid4())
         self.started = time.monotonic()
         self.sender = None
         self.running = True
@@ -42,9 +48,9 @@ class Phone:
             def log_message(self, *_):
                 pass
 
-            def reply(self, body):
+            def reply(self, body, code=200):
                 data = json.dumps(body).encode()
-                self.send_response(200)
+                self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -56,6 +62,8 @@ class Phone:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
                 phone.calls.append((self.path, body))
+                if not phone.open:
+                    return self.reply({"ok": False, "error": "disconnected"}, 403)
                 self.reply(phone.handle(self.path, body))
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -74,6 +82,7 @@ class Phone:
     def handle(self, path, body):
         if path == "/reserve":
             self.owner = body["sourceInstanceId"]
+            self.token = body["reservationToken"]
             return {"ok": True, "reservedBy": self.owner, "session": {
                 "codec": "video/avc", "width": 640, "height": 360, "fps": 30, "dynamicRange": "sdr"}}
         if path == "/bitrate-limit":
@@ -88,13 +97,20 @@ class Phone:
         beacon = {"type": "dev.shin.phone", "version": 1, "instanceId": "synthetic-phone", **message}
         self.radio.sendto(b"SHIN_PHONE/1 " + json.dumps(beacon).encode(), ("127.0.0.1", DISCOVERY_PORT))
 
+    def beacon(self):
+        return {"name": "Synthetic phone", "listenerPort": self.media_port, "portId": self.port_id,
+                "controlPort": self.server.server_port, "latencyMs": 80,
+                "busy": bool(self.owner), "reservedBy": self.owner or self.wanted}
+
     def announce(self):
         while self.running:
             if self.open:
-                self.say({"name": "Synthetic phone", "listenerPort": self.media_port,
-                          "controlPort": self.server.server_port, "latencyMs": 80,
-                          "busy": bool(self.owner), "reservedBy": self.owner})
+                self.say(self.beacon())
             time.sleep(0.3)
+
+    def say_goodbye(self, token):
+        proof = hashlib.sha256(f"{token}|goodbye|{self.port_id}".encode()).hexdigest()
+        self.say({"closed": True, "portId": self.port_id, "proof": proof})
 
     def start_camera(self):
         command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-re",
@@ -124,18 +140,30 @@ class Phone:
             self.sender.kill()
             self.sender.wait()
 
-    def end_stream(self):
+    def end_stream(self, heard=True):
         """What End stream does in the app: say goodbye and stop answering."""
+        late = self.beacon()
         self.open = False
-        self.owner = ""
-        # The app closes the connection. A kill would look like lost Wi-Fi.
-        self.sender.terminate()
-        self.sender.wait()
-        self.say({"closed": True})
+        self.owner = self.wanted = ""
+        if heard:
+            # The app closes the connection. A kill would look like lost Wi-Fi.
+            self.sender.terminate()
+            self.sender.wait()
+            self.say_goodbye(self.token)
+        else:
+            self.stop_camera()
+        return late
 
-    def connect(self):
+    def connect(self, source=""):
         self.start_camera()
+        self.port_id = str(uuid.uuid4())
+        self.wanted = source
         self.open = True
+
+    def close(self):
+        self.running = False
+        self.stop_camera()
+        self.server.shutdown()
 
     def count(self, path):
         return sum(1 for called, _ in self.calls if called == path)
@@ -144,9 +172,9 @@ class Phone:
 class Host:
     """The OBS side. [seen] is the newest report."""
 
-    def __init__(self, program):
+    def __init__(self, *command):
         self.seen = {}
-        self.process = subprocess.Popen([program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -163,6 +191,11 @@ class Host:
             time.sleep(0.05)
         raise AssertionError(f"timed out waiting for {what}: {self.seen}")
 
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+
 
 def main():
     if not shutil.which("ffmpeg"):
@@ -173,9 +206,39 @@ def main():
         print("this ffmpeg has no SRT")
         return SKIP
 
+    stream_drop_end_and_connect(sys.argv[1])
+    miss_the_goodbye(sys.argv[1])
+    return 0
+
+
+def miss_the_goodbye(program):
+    phone = Phone()
+    host = Host(program, "auto")
+    try:
+        source = host.wait("the source", lambda s: s["source"])["source"]
+        phone.start_camera()
+        time.sleep(1)
+        assert not phone.count("/reserve"), "a source took a phone that did not pick it"
+        phone.wanted = source
+        host.wait("video", lambda s: s["video"] >= 45 and s["held"])
+
+        phone.end_stream(heard=False)
+        lost = host.wait("the drop to be noticed", lambda s: not s["connected"])
+        assert lost["held"], "a short drop gave the source up"
+        gone = host.wait("the source to be free again", lambda s: not s["held"], seconds=12)
+        assert gone["status"] == "Phone disconnected", gone
+        phone.connect(source)
+        host.wait("video after Connect", lambda s: s["video"] >= gone["video"] + 45 and s["held"])
+        print("missed the goodbye and connected again", host.seen)
+    finally:
+        phone.close()
+        host.close()
+
+
+def stream_drop_end_and_connect(program):
     phone = Phone()
     phone.start_camera()
-    host = Host(sys.argv[1])
+    host = Host(program)
     try:
         live = host.wait("video and audio", lambda s: s["video"] >= 45 and s["audio"] >= 48000)
         assert live["width"] == 640, live
@@ -191,10 +254,31 @@ def main():
         # A limit the phone already holds is not sent again.
         assert phone.count("/bitrate-limit") == 1, phone.calls
 
-        phone.end_stream()
-        host.wait("OBS to let go", lambda s: s["status"] == "Phone disconnected" and s["cleared"], seconds=3)
+        # Somebody else on the network says goodbye.
+        before = dict(host.seen)
+        phone.say_goodbye("not the token")
+        host.wait("video after a false goodbye", lambda s: s["video"] >= before["video"] + 30)
+        phone.stop_camera()
+        host.wait("the second drop to be noticed", lambda s: not s["connected"])
+        time.sleep(0.5)
+        assert host.seen["held"] and not host.seen["cleared"], f"a false goodbye ended the stream: {host.seen}"
+        phone.start_camera()
+        host.wait("video after the second drop", lambda s: s["connected"] and s["video"] >= before["video"] + 75)
+
+        # Not even a real one counts while video still arrives.
+        before = dict(host.seen)
+        phone.say_goodbye(phone.token)
+        going = host.wait("video after an early goodbye", lambda s: s["video"] >= before["video"] + 30)
+        assert going["connected"] and going["held"], going
+
+        late = phone.end_stream()
+        host.wait("OBS to let go", lambda s: s["status"] == "Phone disconnected" and s["cleared"] and not s["held"],
+                  seconds=3)
         asked = len(phone.calls)
-        time.sleep(4)
+        # Sent before the goodbye, but it arrives after it.
+        for _ in range(8):
+            phone.say(late)
+            time.sleep(0.5)
         assert len(phone.calls) == asked, f"OBS kept asking: {phone.calls[asked:]}"
         ended = host.wait("OBS to stay disconnected", lambda s: not s["connected"])
         phone.connect()
@@ -206,12 +290,9 @@ def main():
         releases = [body for path, body in phone.calls if path == "/release"]
         assert releases and releases[-1]["reservationToken"] == token, phone.calls[-3:]
         print("streamed, recovered and released", live, host.seen)
-        return 0
     finally:
-        phone.running = False
-        phone.stop_camera()
-        if host.process.poll() is None:
-            host.process.kill()
+        phone.close()
+        host.close()
 
 
 if __name__ == "__main__":

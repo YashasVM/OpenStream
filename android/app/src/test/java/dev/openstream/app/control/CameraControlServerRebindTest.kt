@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
@@ -77,6 +78,57 @@ class CameraControlServerRebindTest {
         } finally {
             server.stop()
         }
+    }
+
+    @Test
+    fun obsCannotReserveOnceEndStreamWasTapped() {
+        val port = ServerSocket(0).use { it.localPort }
+        var open = true
+        var reservedBy: String? = null
+        val server = CameraControlServer(
+            port = port,
+            cameraProvider = { error("camera not needed for reservation test") },
+            lensListProvider = { emptyList() },
+            currentLensProvider = { CameraLens.Back },
+            onSwitchLens = {},
+            onToggleTorch = {},
+            reservationProvider = { reservedBy },
+            onReserve = { source, _, _ -> reservedBy = source; true },
+            onRelease = { false },
+            onIdentify = { _, _ -> },
+            openProvider = { open },
+        )
+        val body = """{"sourceInstanceId":"obs","reservationToken":"0123456789abcdef0123456789abcdef"}"""
+        fun ask(): String = java.net.Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 5_000
+            socket.getOutputStream().write(
+                "POST /reserve HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body".toByteArray(),
+            )
+            socket.getInputStream().readBytes().decodeToString()
+        }
+        try {
+            server.start()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (!server.isListening && System.nanoTime() < deadline) Thread.sleep(25)
+            assertTrue(ask().startsWith("HTTP/1.1 200"))
+            assertEquals(
+                CameraControlServer.computeGoodbyeProof("0123456789abcdef0123456789abcdef", "port-1"),
+                server.goodbyeProof("port-1"),
+            )
+
+            // The port is still listening while the phone says goodbye.
+            open = false
+            reservedBy = null
+            assertEquals("", ask())
+            assertEquals(403, server.handleReserveRequest(body, "127.0.0.1").first)
+            assertNull(reservedBy)
+        } finally {
+            server.stop()
+        }
+        server.start()
+        assertFalse("a closed port is not opened by a late start", server.isListening)
+        Thread.sleep(100)
+        assertFalse(server.isListening)
     }
 
     @Test

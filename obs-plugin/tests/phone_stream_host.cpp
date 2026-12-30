@@ -1,5 +1,6 @@
 // Runs the real camera source without OBS, for phone_stream.py. Prints what OBS
 // would have received every 200 ms and stops when stdin closes.
+#define OPENSTREAM_RECONNECT_HOLD_S 6
 #include "../src/openstream-source.cpp"
 
 #include <cstdio>
@@ -27,11 +28,12 @@ void obs_source_output_audio(obs_source_t *, const obs_source_audio *audio) {
   if (audio) audio_frames += static_cast<int>(audio->frames);
 }
 
-int main() {
+// Pass "auto" to leave the choice of the source to the phone.
+int main(int argc, char **argv) {
   obs_data_t *settings = obs_data_create();
   openstream_defaults(settings);
   obs_data_set_bool(settings, "enabled", true);
-  obs_data_set_string(settings, "selected_phone_id", "synthetic-phone");
+  obs_data_set_string(settings, "selected_phone_id", argc > 1 ? argv[1] : "synthetic-phone");
   auto *source = static_cast<OpenStreamSource *>(openstream_create(settings, nullptr));
   source->bitrate_limit_kbps = 6000;
 
@@ -42,10 +44,11 @@ int main() {
     std::lock_guard<std::mutex> lock(source->settings_mutex);
     const auto &link = source->link_meter.link;
     std::printf("{\"video\":%d,\"width\":%d,\"audio\":%d,\"connected\":%s,\"mbps\":%.2f,\"rtt\":%.1f,"
-                "\"cleared\":%s,\"status\":\"%s\"}\n",
+                "\"cleared\":%s,\"held\":%s,\"source\":\"%s\",\"status\":\"%s\"}\n",
                 video_frames.load(), video_width.load(), audio_frames.load(),
                 source->phone_connected ? "true" : "false", link.mbps.value_or(-1), link.rtt_ms.value_or(-1),
-                cleared ? "true" : "false", source->slot_status.c_str());
+                cleared ? "true" : "false", source->slot_busy ? "true" : "false",
+                source->instance_id.c_str(), source->slot_status.c_str());
     std::fflush(stdout);
   }
   openstream_destroy(source);

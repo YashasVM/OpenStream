@@ -117,9 +117,7 @@ class MicOnlyService : Service() {
             return
         }
         // The app is gone, so remember that the person ended the stream.
-        getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE).edit()
-            .putBoolean(ObsPort.KEY, false)
-            .apply()
+        ObsPort.get(this).close()
         clearRetainedSession(teardown = true)
     }
 
