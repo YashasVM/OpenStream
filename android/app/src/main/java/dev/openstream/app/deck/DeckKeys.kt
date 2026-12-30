@@ -168,6 +168,7 @@ internal open class KeyView(
 /** A camera setting's name. The dial shows the value, so only a dot tells that it was changed. */
 internal class ParamKey(context: Context, val name: String) : KeyView(context, textSp = 14f, clear = true) {
     private var changed = false
+    private var lastValue: String? = null
     private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = context.getColor(R.color.deck_orange) }
     private var dotSize = 0f
     private var dotMotion: ValueAnimator? = null
@@ -186,7 +187,7 @@ internal class ParamKey(context: Context, val name: String) : KeyView(context, t
     }
 
     fun show(value: String, changed: Boolean, selected: Boolean) {
-        contentDescription = "$name, $value"
+        if (!TextUtils.equals(lastValue, value)) { lastValue = value; contentDescription = "$name, $value" }
         isSelected = selected
         on = selected
         if (this.changed == changed) return
@@ -286,23 +287,30 @@ internal class WaveView(context: Context, private val bars: Int, private val bar
     private val hot = context.getColor(R.color.deck_live)
     private val box = RectF()
     private var shift = 0f
-    private var slide: ValueAnimator? = null
+    private val slide = ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = LEVEL_MS
+        interpolator = null
+        addUpdateListener { shift = it.animatedValue as Float; invalidate() }
+    }
 
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
 
     fun push(level: Float) {
+        val clamped = level.coerceIn(0f, 1f)
+        if (isIdleSilence(levels, clamped)) { pause(); return }
         System.arraycopy(levels, 1, levels, 0, levels.lastIndex)
-        levels[levels.lastIndex] = level.coerceIn(0f, 1f)
-        slide?.cancel()
+        levels[levels.lastIndex] = clamped
+        slide.cancel()
         if (!isShown) return
         if (!DeckStyle.motion) { shift = 1f; invalidate(); return }
-        slide = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = LEVEL_MS
-            interpolator = null
-            addUpdateListener { shift = it.animatedValue as Float; invalidate() }
-            start()
-        }
+        slide.setFloatValues(0f, 1f)
+        slide.start()
     }
+
+    fun pause() { if (slide.isRunning) slide.cancel() }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) { super.onVisibilityAggregated(isVisible); if (!isVisible) pause() }
+    override fun onDetachedFromWindow() { super.onDetachedFromWindow(); pause() }
 
     fun clear() {
         if (levels.all { it == 0f }) return
@@ -329,6 +337,9 @@ internal class WaveView(context: Context, private val bars: Int, private val bar
         const val LEVEL_MS = 80L
         /** About 5 dB below full scale on the 60 dB range shown. */
         const val HOT_LEVEL = 0.92f
+
+        internal fun isIdleSilence(levels: FloatArray, next: Float): Boolean =
+            next <= 0f && levels.all { it == 0f }
     }
 }
 
@@ -338,23 +349,29 @@ internal class LevelBars(context: Context) : View(context) {
     private val shape = floatArrayOf(0.4f, 0.75f, 1f, 0.62f, 0.85f)
     private val box = RectF()
     private var shown = 0f
-    private var ease: ValueAnimator? = null
+    private val ease = ValueAnimator.ofFloat(0f, 0f).apply {
+        addUpdateListener { shown = it.animatedValue as Float; invalidate() }
+    }
     var colour = context.getColor(R.color.deck_ink)
-        set(value) { field = value; invalidate() }
+        set(value) { if (field != value) { field = value; invalidate() } }
 
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
 
     fun level(value: Float) {
         val next = value.coerceIn(0f, 1f)
+        if (!isShown) { pause(); shown = next; return }
         if (kotlin.math.abs(next - shown) < 0.01f) return
-        ease?.cancel()
-        if (!DeckStyle.motion || !isShown) { shown = next; invalidate(); return }
-        ease = ValueAnimator.ofFloat(shown, next).apply {
-            duration = if (next > shown) 60L else 220L
-            addUpdateListener { shown = it.animatedValue as Float; invalidate() }
-            start()
-        }
+        ease.cancel()
+        if (!DeckStyle.motion) { shown = next; invalidate(); return }
+        ease.setFloatValues(shown, next)
+        ease.duration = if (next > shown) 60L else 220L
+        ease.start()
     }
+
+    fun pause() { if (ease.isRunning) ease.cancel() }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) { super.onVisibilityAggregated(isVisible); if (!isVisible) pause() }
+    override fun onDetachedFromWindow() { super.onDetachedFromWindow(); pause() }
 
     override fun onDraw(canvas: Canvas) {
         val wide = dp(3f)

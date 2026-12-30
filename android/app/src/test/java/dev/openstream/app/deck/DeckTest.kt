@@ -1,5 +1,6 @@
 package dev.openstream.app.deck
 
+import dev.openstream.app.MainActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -94,5 +95,27 @@ class DeckTest {
         assertEquals("0 dB", ControlDeck.levelText(-0.2))
         assertEquals("−∞ dB", ControlDeck.levelText(null))
         assertEquals("−∞ dB", ControlDeck.levelText(-96.0))
+    }
+
+    @Test fun hiddenDialNeverRunsAmbientFrames() {
+        assertFalse(DialView.shouldRunAmbient(shown = false, motion = true, scanning = true, nowMs = 500, burstStartMs = 400, hasLoud = true, lastHeardMs = 450))
+        assertFalse(DialView.shouldRunAmbient(shown = true, motion = false, scanning = true, nowMs = 500, burstStartMs = 400, hasLoud = true, lastHeardMs = 450))
+        assertTrue(DialView.shouldRunAmbient(shown = true, motion = true, scanning = true, nowMs = 500, burstStartMs = 0, hasLoud = false, lastHeardMs = 0))
+        assertTrue(DialView.shouldRunAmbient(shown = true, motion = true, scanning = false, nowMs = 500, burstStartMs = 200, hasLoud = false, lastHeardMs = 0))
+        assertFalse(DialView.shouldRunAmbient(shown = true, motion = true, scanning = false, nowMs = 1_500, burstStartMs = 200, hasLoud = false, lastHeardMs = 0))
+        assertTrue(DialView.shouldRunAmbient(shown = true, motion = true, scanning = false, nowMs = 1_000, burstStartMs = 0, hasLoud = true, lastHeardMs = 500))
+        assertFalse(DialView.shouldRunAmbient(shown = true, motion = true, scanning = false, nowMs = 2_000, burstStartMs = 0, hasLoud = true, lastHeardMs = 500))
+    }
+
+    @Test fun silentWaveSkipsAnimationOnlyOnceBarsClear() {
+        assertTrue(WaveView.isIdleSilence(floatArrayOf(0f, 0f, 0f), 0f))
+        assertFalse(WaveView.isIdleSilence(floatArrayOf(0f, 0f, 0f), 0.25f))
+        assertFalse(WaveView.isIdleSilence(floatArrayOf(0.1f, 0f, 0f), 0f))
+    }
+
+    @Test fun liveClockWidthTemplatesCoverEachFormatLength() {
+        assertEquals("88:88", MainActivity.clockWidthTemplate(5))
+        assertEquals("8:88:88", MainActivity.clockWidthTemplate(7))
+        assertEquals("88:88:88", MainActivity.clockWidthTemplate(8))
     }
 }
