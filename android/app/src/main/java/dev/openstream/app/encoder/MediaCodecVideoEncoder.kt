@@ -212,6 +212,7 @@ class MediaCodecVideoEncoder(
     private var activeWidth: Int = width
     private var activeHeight: Int = height
     private var activeBitrate: Int = bitrate
+    private var maxPossibleBitrate: Int = bitrate
     private val safetyRate = SafetyBitrate(bitrate)
     @Volatile private var lastHeroFace: NormalizedFaceRect? = null
     @Volatile private var sessionPinnedMime: String? = null
@@ -247,6 +248,7 @@ class MediaCodecVideoEncoder(
     /** Changes rate without replacing the input surface or media timestamps. */
     fun setBitrate(bitsPerSecond: Int): Boolean = synchronized(lifecycleLock) {
         require(bitsPerSecond > 0)
+        maxPossibleBitrate = maxOf(maxPossibleBitrate, bitsPerSecond)
         safetyRate.request(bitsPerSecond, ::applyRate)
     }
 
@@ -326,6 +328,7 @@ class MediaCodecVideoEncoder(
         repeatPreviousFrameAfterUs: Long? = null,
     ): Surface = synchronized(lifecycleLock) {
         val pinned = mimeType
+        maxPossibleBitrate = maxOf(maxPossibleBitrate, newBitrate)
         // Preflight before destroying the working encoder.
         chooseEncoder(newWidth, newHeight, fps, safetyRate.effective(newBitrate), pinnedMime = pinned)
         activeWidth = newWidth
@@ -701,6 +704,7 @@ class MediaCodecVideoEncoder(
         fps: Int,
         bitrate: Int,
         pinnedMime: String? = null,
+        levelBitrate: Int = maxOf(this.bitrate, maxPossibleBitrate, bitrate),
     ): List<CandidateHints> {
         val mime = preference.advertisedMimeType()
         val effectiveMime = pinnedMime ?: mime
@@ -794,13 +798,14 @@ class MediaCodecVideoEncoder(
                     else -> null
                 }
                 // Pair KEY_PROFILE with the lowest supported KEY_LEVEL that meets the
-                // target resolution/fps/bitrate so neither encoders nor weak PC decoders
-                // choke on over-advertised levels (e.g. Level 6.2 for 1080p30).
+                // target resolution/fps and the highest bitrate the stream may reach
+                // (e.g. after ABR recovery or lifting a thermal cap), so neither
+                // encoders nor weak PC decoders choke on over-advertised levels.
                 val optionalLevel = optionalProfile?.let { prof ->
                     val levelsForProfile = capabilities.profileLevels
                         .filter { it.profile == prof }
                         .map { it.level }
-                    selectRecommendedCodecLevel(targetMime, width, height, fps, bitrate, levelsForProfile)
+                    selectRecommendedCodecLevel(targetMime, width, height, fps, levelBitrate, levelsForProfile)
                 }
 
                 CandidateHints(

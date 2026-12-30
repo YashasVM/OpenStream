@@ -7,6 +7,29 @@ import org.junit.Test
 
 class DynamicScaleSurfaceTest {
     @Test
+    fun twoQueuedFramesPreservesBothInsteadOfDroppingOnShortHiccup() {
+        // Single queued frame renders normally with zero drops.
+        assertEquals(FrameDrainPlan(skipCount = 0, consumeCount = 1), computeFrameDrainPlan(1))
+
+        // Two queued frames (e.g. one ~33 ms GL hiccup): render the older frame first
+        // and leave 1 frame pending so both frames keep their own sensor timestamps.
+        val firstPass = computeFrameDrainPlan(2)
+        assertEquals(FrameDrainPlan(skipCount = 0, consumeCount = 1), firstPass)
+        val remaining = 2 - firstPass.consumeCount
+        assertEquals(1, remaining)
+        val secondPass = computeFrameDrainPlan(remaining)
+        assertEquals(FrameDrainPlan(skipCount = 0, consumeCount = 1), secondPass)
+        assertEquals(0, remaining - secondPass.consumeCount)
+    }
+
+    @Test
+    fun realBacklogOfThreeOrMoreFramesDropsStaleFramesToLatest() {
+        assertEquals(FrameDrainPlan(skipCount = 2, consumeCount = 3), computeFrameDrainPlan(3))
+        assertEquals(FrameDrainPlan(skipCount = 4, consumeCount = 5), computeFrameDrainPlan(5))
+        assertEquals(FrameDrainPlan(skipCount = 0, consumeCount = 0), computeFrameDrainPlan(0))
+    }
+
+    @Test
     fun native1080pUsesFastSingleTapPath() {
         val params = computeDownscaleFilterParams(
             captureWidth = 1920,

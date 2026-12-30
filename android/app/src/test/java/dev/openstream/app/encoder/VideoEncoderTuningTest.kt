@@ -100,6 +100,27 @@ class VideoEncoderTuningTest {
     }
 
     @Test
+    fun levelUsesHighestReachableBitrateNotReducedStartingBitrate() {
+        // Example: 1080p30 HEVC configured for 20 Mbps ceiling starting at 6 Mbps under
+        // thermal/ABR cap must still pick Level 4.1 (20 Mbps) instead of Level 4.0 (12 Mbps).
+        val ceilingBitrate = maxOf(20_000_000, 6_000_000)
+        assertEquals(
+            CodecProfileLevel.HEVCMainTierLevel41,
+            selectRecommendedCodecLevel(
+                MediaFormat.MIMETYPE_VIDEO_HEVC, 1920, 1080, 30, ceilingBitrate, allHevcLevels,
+            ),
+        )
+        // Example: 1080p30 AVC configured for 25 Mbps ceiling starting at 8 Mbps must pick
+        // Level 4.1 (50 Mbps) instead of Level 4.0 (20 Mbps).
+        assertEquals(
+            CodecProfileLevel.AVCLevel41,
+            selectRecommendedCodecLevel(
+                MediaFormat.MIMETYPE_VIDEO_AVC, 1920, 1080, 30, maxOf(25_000_000, 8_000_000), allAvcLevels,
+            ),
+        )
+    }
+
+    @Test
     fun fallsBackToHighestSupportedLevelWhenTargetExceedsTableOrReturnsNullIfEmpty() {
         assertEquals(
             CodecProfileLevel.AVCLevel4,

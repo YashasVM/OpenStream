@@ -70,6 +70,32 @@ internal fun computeDownscaleFilterParams(
     return DownscaleFilterParams(useMultiTap, stepU, stepV, minU, minV, maxU, maxV)
 }
 
+internal data class FrameDrainPlan(
+    val skipCount: Int,
+    val consumeCount: Int,
+)
+
+/**
+ * Decides how many queued camera frames to skip before rendering one frame.
+ *
+ * A 2-frame burst is a normal single-frame scheduling hiccup: both frames are
+ * preserved in order with their original sensor timestamps so downstream video
+ * pacing stays smooth (no dropped-frame stutter). Only a real backlog (> 2
+ * queued frames) drops stale intermediate frames to jump back to live.
+ */
+internal fun computeFrameDrainPlan(
+    queuedFrames: Int,
+    maxBufferedFrames: Int = MAX_BUFFERED_FRAMES,
+): FrameDrainPlan {
+    if (queuedFrames <= 0) return FrameDrainPlan(skipCount = 0, consumeCount = 0)
+    return if (queuedFrames <= maxBufferedFrames) {
+        FrameDrainPlan(skipCount = 0, consumeCount = 1)
+    } else {
+        FrameDrainPlan(skipCount = queuedFrames - 1, consumeCount = queuedFrames)
+    }
+}
+
+private const val MAX_BUFFERED_FRAMES = 2
 private const val DOWNSCALE_MULTITAP_THRESHOLD = 1.25f
 private const val MONOTONIC_TRANSLATION_WINDOW_NS = 2_000_000_000L
 private const val MIN_VIDEO_PTS_STEP_NS = 1_000L
@@ -392,13 +418,40 @@ class DynamicScaleSurface(
     private fun drawLatestFrameOnGlThread() {
         val st = surfaceTexture ?: return
         if (released.get()) return
+        if (outputPaused.get() || encoderEglSurface == EGL14.EGL_NO_SURFACE) {
+            // While output is paused (e.g. mid-stream resolution switch), drain all
+            // queued buffers immediately so Camera2 never stalls.
+            val queued = pendingFrames.getAndSet(0)
+            try {
+                for (i in 0 until queued) {
+                    st.updateTexImage()
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "GL scaler paused drain skipped: ${t.message}")
+            }
+            return
+        }
+
+        var plan: FrameDrainPlan
+        var remainingAfterClaim: Int
+        while (true) {
+            val current = pendingFrames.get()
+            if (current <= 0) return
+            plan = computeFrameDrainPlan(current)
+            val next = current - plan.consumeCount
+            if (pendingFrames.compareAndSet(current, next)) {
+                remainingAfterClaim = next
+                break
+            }
+        }
+
         try {
-            // Drain all queued camera frames at the source so Camera2 never stalls and
-            // stale frames are discarded before spending GPU draw / encode time on them.
-            val queued = pendingFrames.getAndSet(0).coerceAtLeast(1)
-            for (i in 0 until queued) {
+            // Drop stale frames only when a real backlog (> 2 queued) exists; a
+            // 2-frame scheduling hiccup renders both frames with their own sensor PTS.
+            for (i in 0 until plan.skipCount) {
                 st.updateTexImage()
             }
+            st.updateTexImage()
             if (outputPaused.get() || encoderEglSurface == EGL14.EGL_NO_SURFACE) return
             val rawTimestampNs = st.timestamp
             val ptsNs = if (sensorUsesRealtimeClock && rawTimestampNs > 0L) {
@@ -492,6 +545,10 @@ class DynamicScaleSurface(
             }
         } catch (t: Throwable) {
             Log.w(TAG, "GL scaler frame blit skipped: ${t.message}")
+        } finally {
+            if (remainingAfterClaim > 0 && !released.get()) {
+                glHandler?.post(drainFramesRunnable)
+            }
         }
     }
 
