@@ -216,15 +216,17 @@ internal class DialView @JvmOverloads constructor(context: Context, attrs: Attri
     }
 
     private fun wake() {
-        if (running) return
+        if (running || !isShown || !hasFrameWork()) return
         running = true
         lastFrame = AnimationUtils.currentAnimationTimeMillis()
         postOnAnimation(frame)
     }
 
+    private fun hasFrameWork() = settling || needle != 0f || needleSpeed != 0f || reveal < 1f || restless
+
     private val frame: Runnable = object : Runnable {
         override fun run() {
-            if (!isAttachedToWindow) { running = false; return }
+            if (!isAttachedToWindow || !isShown) { running = false; return }
             val now = AnimationUtils.currentAnimationTimeMillis()
             val dt = ((now - lastFrame) / 1000f).coerceIn(0.001f, 0.034f)
             lastFrame = now
@@ -255,7 +257,7 @@ internal class DialView @JvmOverloads constructor(context: Context, attrs: Attri
             if (abs(needle) < 0.02f && abs(needleSpeed) < 1f) { needle = 0f; needleSpeed = 0f }
             if (reveal < 1f) reveal = (reveal + dt / 0.22f).coerceAtMost(1f)
             invalidate()
-            if (settling || needle != 0f || reveal < 1f || restless) postOnAnimation(this) else running = false
+            if (shouldKeepDialFrameRunning(isShown, settling, needle, needleSpeed, reveal, restless)) postOnAnimation(this) else running = false
         }
     }
 
@@ -385,11 +387,17 @@ internal class DialView @JvmOverloads constructor(context: Context, attrs: Attri
 
     override fun onVisibilityAggregated(isVisible: Boolean) {
         super.onVisibilityAggregated(isVisible)
-        if (isVisible && scanning) wake()
+        if (!isVisible) {
+            removeCallbacks(frame)
+            running = false
+        } else if (hasFrameWork()) {
+            wake()
+        }
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        removeCallbacks(frame)
         running = false
         if (settling) { position = target; velocity = 0f; settling = false }
         needle = 0f
@@ -550,3 +558,12 @@ internal class DialView @JvmOverloads constructor(context: Context, attrs: Attri
         private const val COAST_S = 0.2f
     }
 }
+
+internal fun shouldKeepDialFrameRunning(
+    isShown: Boolean,
+    settling: Boolean,
+    needle: Float,
+    needleSpeed: Float,
+    reveal: Float,
+    restless: Boolean,
+): Boolean = isShown && (settling || needle != 0f || needleSpeed != 0f || reveal < 1f || restless)

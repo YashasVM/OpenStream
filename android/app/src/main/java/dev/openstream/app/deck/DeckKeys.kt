@@ -275,7 +275,6 @@ internal class SegmentView(context: Context, private val names: List<String>, pr
         super.onSizeChanged(w, h, oldw, oldh)
         marker.layoutParams = marker.layoutParams.apply { width = w / names.size }
         marker.translationX = selected * w / names.size.toFloat()
-        post { marker.requestLayout() }
     }
 }
 
@@ -340,7 +339,11 @@ internal class LevelBars(context: Context) : View(context) {
     private var shown = 0f
     private var ease: ValueAnimator? = null
     var colour = context.getColor(R.color.deck_ink)
-        set(value) { field = value; invalidate() }
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
 
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
 

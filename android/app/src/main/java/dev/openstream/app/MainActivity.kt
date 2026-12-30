@@ -78,6 +78,7 @@ import dev.openstream.app.deck.Haptics
 import dev.openstream.app.deck.WaveView
 import dev.openstream.app.deck.deckPage
 import dev.openstream.app.deck.springPress
+import dev.openstream.app.deck.shouldRefreshDeckCameraParams
 import dev.openstream.app.discovery.DiscoveredObsDevice
 import dev.openstream.app.discovery.ObsDiscoveryClient
 import dev.openstream.app.discovery.PhoneDiscoveryAdvertiser
@@ -196,15 +197,18 @@ class MainActivity : Activity() {
             if (meter != null) meter.pollLevels()
             deck.level(meter?.rmsDb, meter?.peakDb ?: 0.0)
             if (micOnlyMode) {
-                micOnlyLevel.text = ControlDeck.levelText(meter?.rmsDb)
+                val levelText = ControlDeck.levelText(meter?.rmsDb)
+                if (!TextUtils.equals(micOnlyLevel.text, levelText)) micOnlyLevel.text = levelText
                 micOnlyWave.push(if (meter == null) 0f else ((60 + meter.peakDb) / 60).toFloat())
             }
             // The live mark breathes with the voice.
             val loud = if (meter == null || liveSinceMs == 0L || micMuted || !DeckStyle.motion) 0f else ((meter.rmsDb + 50) / 38).toFloat().coerceIn(0f, 1f)
-            statusDot.animate().scaleX(1f + 0.35f * loud).scaleY(1f + 0.35f * loud).setDuration(WaveView.LEVEL_MS).start()
+            if (statusDot.isShown && (loud > 0f || statusDot.scaleX != 1f || statusDot.scaleY != 1f)) {
+                statusDot.animate().scaleX(1f + 0.35f * loud).scaleY(1f + 0.35f * loud).setDuration(WaveView.LEVEL_MS).start()
+            }
             if (beat++ % 3 == 0) {
                 renderDeck()
-                refreshCameraParams()
+                if (shouldRefreshDeckCameraParams(deck.page, controlsVisible)) refreshCameraParams()
             }
             mainHandler.postDelayed(this, WaveView.LEVEL_MS)
         }

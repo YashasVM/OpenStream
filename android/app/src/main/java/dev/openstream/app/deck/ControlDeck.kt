@@ -5,6 +5,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
+import android.text.TextUtils
 import android.util.AttributeSet
 import android.view.Gravity
 import android.view.MotionEvent
@@ -87,6 +89,8 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
     // ── Panel geometry ──
     private val panel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = context.getColor(R.color.deck_panel) }
     private val outline = Path()
+    private val panelBounds = Rect()
+    private val lastPanelBounds = Rect()
     private var arcHeight = 0f
     private var radius = 1f
     private var panelHeight = 0f
@@ -286,8 +290,8 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
         soundKey.contentDescription = if (next.muted) "Sound, muted" else "Sound"
         levelBars.colour = context.getColor(if (next.muted) R.color.deck_on_orange else if (soundKey.on) R.color.deck_key else R.color.deck_ink)
         if (confirming && next.main != DeckMain.End) confirm(false)
-        note.text = next.computerNote
-        lostTitle.text = context.getString(R.string.deck_lost, next.lostName)
+        note.setTextIfChanged(next.computerNote)
+        lostTitle.setTextIfChanged(context.getString(R.string.deck_lost, next.lostName))
 
         fun show(tool: DeckTool, on: Boolean, available: Boolean = true, label: String? = null) = tools.getValue(tool).let {
             it.on = on
@@ -310,7 +314,7 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
         mutes.forEach { it.on = next.muted }
         rumbles.forEach { it.on = next.rumbleCut }
         limiters.forEach { it.on = next.limiter }
-        inputValue.text = next.input
+        inputValue.setTextIfChanged(next.input)
 
         dial.valueRoom = dp(if (next.page == DeckPage.Live) 60f else 118f)
         if (first || next.page != before.page) changePage(if (first) null else before.page, next.page)
@@ -427,8 +431,29 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
         dial.detail = ((open - 0.45f) / 0.55f).coerceIn(0f, 1f)
         val body = ((open - 0.25f) / 0.75f).coerceIn(0f, 1f)
         pages.getValue(state.page).let { it.slide(tuck); if (tuck > 0f || it.alpha == 1f || pullingOrTucking) it.alpha = body }
-        listOf(bar, confirmBar).forEach { it.slide(tuck); if (it.visibility == VISIBLE && (tuck > 0f || pullingOrTucking)) it.alpha = body }
-        invalidate()
+        bar.slide(tuck)
+        if (bar.visibility == VISIBLE && (tuck > 0f || pullingOrTucking)) bar.alpha = body
+        confirmBar.slide(tuck)
+        if (confirmBar.visibility == VISIBLE && (tuck > 0f || pullingOrTucking)) confirmBar.alpha = body
+        invalidatePanel()
+    }
+
+    private fun invalidatePanel() {
+        val top = depth - panelHeight + tuck
+        if (side) panelBounds.set(deckPanelDamageStart(top, width), 0, width, height)
+        else panelBounds.set(0, deckPanelDamageStart(top, height), width, height)
+        if (panelBounds.isEmpty) return
+        if (lastPanelBounds.isEmpty) {
+            invalidate(panelBounds.left, panelBounds.top, panelBounds.right, panelBounds.bottom)
+        } else {
+            invalidate(
+                minOf(panelBounds.left, lastPanelBounds.left),
+                minOf(panelBounds.top, lastPanelBounds.top),
+                maxOf(panelBounds.right, lastPanelBounds.right),
+                maxOf(panelBounds.bottom, lastPanelBounds.bottom),
+            )
+        }
+        lastPanelBounds.set(panelBounds)
     }
 
     private val pullingOrTucking get() = pulling || tuckMotion?.isRunning == true
@@ -446,6 +471,7 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
         morph?.cancel()
         tuckMotion?.cancel()
         tuck = 0f
+        lastPanelBounds.setEmpty()
         doOnNextMeasure { movePanel(false); if (tucked) setTucked(true, animate = false) }
     }
 
@@ -788,8 +814,8 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
         if (state.page != DeckPage.Sound) return
         val top = if (rmsDb == null) 0f else ((60 + peakDb) / 60).toFloat().coerceIn(0f, 1f)
         waves.forEach { it.push(top) }
-        db.text = levelText(rmsDb)
-        peak.text = if (rmsDb == null) "No sound yet" else "Peak ${levelText(peakDb)}"
+        db.setTextIfChanged(levelText(rmsDb))
+        peak.setTextIfChanged(if (rmsDb == null) "No sound yet" else "Peak ${levelText(peakDb)}")
     }
 
     companion object {
@@ -809,6 +835,15 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
             return String.format(Locale.ROOT, if (whole < 0) "−%d dB" else "%d dB", abs(whole))
         }
     }
+}
+
+internal fun deckPanelDamageStart(top: Float, extent: Int): Int = top.toInt().coerceIn(0, extent)
+
+internal fun shouldRefreshDeckCameraParams(page: DeckPage, controlsVisible: Boolean): Boolean =
+    controlsVisible && page == DeckPage.Live
+
+private fun TextView.setTextIfChanged(value: CharSequence) {
+    if (!TextUtils.equals(text, value)) text = value
 }
 
 @Suppress("NOTHING_TO_INLINE")

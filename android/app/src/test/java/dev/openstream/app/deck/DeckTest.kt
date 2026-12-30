@@ -95,4 +95,25 @@ class DeckTest {
         assertEquals("−∞ dB", ControlDeck.levelText(null))
         assertEquals("−∞ dB", ControlDeck.levelText(-96.0))
     }
+
+    @Test fun hiddenDialDoesNotKeepAnimationFramesRunning() {
+        assertFalse(shouldKeepDialFrameRunning(false, settling = false, needle = 0f, needleSpeed = 0f, reveal = 1f, restless = true))
+        assertFalse(shouldKeepDialFrameRunning(false, settling = true, needle = 0f, needleSpeed = 0f, reveal = 1f, restless = false))
+        assertTrue(shouldKeepDialFrameRunning(true, settling = false, needle = 0f, needleSpeed = 2f, reveal = 1f, restless = false))
+        assertTrue(shouldKeepDialFrameRunning(true, settling = false, needle = 0f, needleSpeed = 0f, reveal = 1f, restless = true))
+        assertTrue(shouldKeepDialFrameRunning(true, settling = true, needle = 0f, needleSpeed = 0f, reveal = 1f, restless = false))
+        assertFalse(shouldKeepDialFrameRunning(true, settling = false, needle = 0f, needleSpeed = 0f, reveal = 1f, restless = false))
+    }
+
+    @Test fun cameraParametersRefreshOnlyForVisibleLiveControls() {
+        assertTrue(shouldRefreshDeckCameraParams(DeckPage.Live, controlsVisible = true))
+        assertFalse(shouldRefreshDeckCameraParams(DeckPage.Live, controlsVisible = false))
+        assertFalse(shouldRefreshDeckCameraParams(DeckPage.Sound, controlsVisible = true))
+    }
+
+    @Test fun panelDamageStartsAtTheVisiblePanelEdge() {
+        assertEquals(280, deckPanelDamageStart(280.9f, 2_000))
+        assertEquals(0, deckPanelDamageStart(-12f, 2_000))
+        assertEquals(2_000, deckPanelDamageStart(2_020f, 2_000))
+    }
 }
