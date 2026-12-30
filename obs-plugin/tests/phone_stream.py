@@ -128,7 +128,9 @@ class Phone:
         """What End stream does in the app: say goodbye and stop answering."""
         self.open = False
         self.owner = ""
-        self.stop_camera()
+        # The app closes the connection. A kill would look like lost Wi-Fi.
+        self.sender.terminate()
+        self.sender.wait()
         self.say({"closed": True})
 
     def connect(self):
