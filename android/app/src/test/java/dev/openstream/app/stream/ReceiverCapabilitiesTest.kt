@@ -31,6 +31,9 @@ class ReceiverCapabilitiesTest {
         assertEquals(30, fps(30))
         assertEquals(60, fps(60))
         assertEquals(60, fps(120))
+        assertEquals(30, fps(25))
+        assertEquals(60, fps(50))
+        assertEquals(30, ReceiverCapabilities.sessionFps(30, 25))
         // Older OBS plugins and unusable values keep the chosen frame rate.
         assertEquals(60, fps(null))
         assertEquals(60, fps(0))

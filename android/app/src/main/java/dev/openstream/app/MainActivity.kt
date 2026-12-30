@@ -3585,6 +3585,7 @@ class MainActivity : Activity() {
         wentLive = false
         controlServer.resetTally()
         controlServer.clearBitrateLimit()
+        obsCanvasFps = null
         endHiddenLive()
         if (streamConfig.requiresUsb) streamClient.disconnect()
         highRoute = null
