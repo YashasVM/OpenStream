@@ -153,10 +153,6 @@ class MainActivity : Activity() {
     private lateinit var identifyOverlay: TextView
     private lateinit var topControls: View
     private var lastDotScale = 1f
-    private var lastLiveElapsedSec = -1L
-    private var lastLiveTimeLen = 0
-    private var lastDeckAeLock: Boolean? = null
-    private var lastDeckAeLockAvailable: Boolean? = null
     private var lastBackLens: CameraLens = CameraLens.Back
     @Volatile private var micOnlyMode = false
     private var hudToastHideRunnable: Runnable? = null
@@ -213,13 +209,9 @@ class MainActivity : Activity() {
                 lastDotScale = dotScale
                 statusDot.animate().scaleX(dotScale).scaleY(dotScale).setDuration(WaveView.LEVEL_MS).start()
             }
-            updateLiveClock(liveSinceMs > 0L && deck.page != DeckPage.Lost)
-            if (beat++ % 3 == 0) {
-                if ((renegotiatingUntilMs > 0L && SystemClock.elapsedRealtime() >= renegotiatingUntilMs) ||
-                    camera.controlStateNow.aeLocked != lastDeckAeLock ||
-                    camera.controlCapabilitiesNow.aeLock != lastDeckAeLockAvailable) renderDeck()
-                if (deck.page == DeckPage.Live) refreshCameraParams()
-            }
+            val tick = beat++
+            if (tick % 12 == 0) renderDeck()
+            if (tick % 3 == 0 && deck.page == DeckPage.Live) refreshCameraParams()
             mainHandler.postDelayed(this, WaveView.LEVEL_MS)
         }
     }
@@ -668,6 +660,7 @@ class MainActivity : Activity() {
         followDisplay()
         mainHandler.removeCallbacks(deckTicker)
         activityStarted = true
+        renderDeck()
         if (!displayOff) mainHandler.post(deckTicker)
         showLivePreviewAgain()
         if (!lifecycleStartGate.onStart()) return
@@ -1111,10 +1104,13 @@ class MainActivity : Activity() {
                         }
                     }
                 }, "OpenStreamScreenCaptureStart").apply { isDaemon = true; start() }
-            } else if (!activityStarted) {
-                phoneServerRunning = false
-                listenerGeneration += 1
-                stopStream()
+            } else {
+                if (!activityStarted) {
+                    phoneServerRunning = false
+                    listenerGeneration += 1
+                    stopStream()
+                }
+                refreshDeck()
             }
             return
         }
@@ -1214,9 +1210,7 @@ class MainActivity : Activity() {
     private fun setupButtons() {
         listOf(statusCapsule, qualityChip, btnHideHud, btnTopSettings).forEach(::attachPressSpring)
 
-        statusCapsule.setOnClickListener {
-            showHudToast(if (activeTargetName != null && statusDetail.visibility != View.VISIBLE) formatLiveStats(streamClient.stats) else statusDetail.text.toString())
-        }
+        statusCapsule.setOnClickListener { showHudToast(statusDetail.text.toString()) }
         btnHideHud.setOnClickListener {
             deck.haptics.play(Haptics.Effect.Press)
             if (controlsVisible) hidePreviewControls() else showPreviewControls()
@@ -1523,8 +1517,8 @@ class MainActivity : Activity() {
                 center = prefs.getBoolean(SettingsActivity.KEY_CROSSHAIR, false),
                 safeZone = if (zone == SafeZone.OFF) "Safe zone" else zone.label,
                 stayOn = keepScreenOn,
-                aeLock = camera.controlStateNow.aeLocked.also { lastDeckAeLock = it },
-                aeLockAvailable = camera.controlCapabilitiesNow.aeLock.also { lastDeckAeLockAvailable = it },
+                aeLock = camera.controlStateNow.aeLocked,
+                aeLockAvailable = camera.controlCapabilitiesNow.aeLock,
                 cameraOn = !micOnlyMode && !screenCaptureActive,
                 muted = micMuted,
                 rumbleCut = prefs.getBoolean(SettingsActivity.KEY_HIGH_PASS, false),
@@ -1565,7 +1559,8 @@ class MainActivity : Activity() {
                 })
             else -> if (page == DeckPage.Lost) statusText.show(getString(R.string.status_reconnecting))
         }
-        updateLiveClock(live)
+        liveTime.visibility = if (live) View.VISIBLE else View.GONE
+        if (live) liveTime.show(DateUtils.formatElapsedTime((SystemClock.elapsedRealtime() - liveSinceMs) / 1000))
         val target = if (live || page == DeckPage.Lost) lostName else ""
         liveTarget.show(target)
         liveTarget.visibility = if (target.isEmpty()) View.GONE else View.VISIBLE
@@ -1592,23 +1587,6 @@ class MainActivity : Activity() {
         statusText.visibility = if (said) View.GONE else View.VISIBLE
         qualityChip.visibility = View.GONE
         btnHideHud.visibility = if (live && page.dial) View.VISIBLE else View.GONE
-    }
-
-    /** Formats once per second and pins width by digit count so ticking never triggers a layout pass. */
-    private fun updateLiveClock(live: Boolean) {
-        if (!live) { lastLiveElapsedSec = -1L; if (liveTime.visibility != View.GONE) liveTime.visibility = View.GONE; return }
-        if (liveTime.visibility != View.VISIBLE) liveTime.visibility = View.VISIBLE
-        val elapsedSec = ((SystemClock.elapsedRealtime() - liveSinceMs) / 1_000L).coerceAtLeast(0L)
-        if (elapsedSec == lastLiveElapsedSec) return
-        lastLiveElapsedSec = elapsedSec
-        val formatted = DateUtils.formatElapsedTime(elapsedSec)
-        if (formatted.length != lastLiveTimeLen) {
-            lastLiveTimeLen = formatted.length
-            liveTime.layoutParams = liveTime.layoutParams.apply {
-                width = kotlin.math.ceil(liveTime.paint.measureText(clockWidthTemplate(formatted.length)).toDouble()).toInt() + 2
-            }
-        }
-        liveTime.text = formatted
     }
 
     /** Drains the colour from the preview while OBS is away, so it can't be mistaken for live. */
@@ -3958,17 +3936,10 @@ class MainActivity : Activity() {
         streamWifiLocks = emptyList()
     }
 
-    private fun formatLiveStats(stats: dev.openstream.app.stream.StreamStats = streamClient.stats): String = String.format(
-        Locale.ROOT,
-        "%.1f Mb sent, %d errors, %s%s",
-        stats.bytesSent * 8.0 / 1_000_000.0, stats.sendFailures,
-        when { micOnlyMode -> "mic only"; screenCaptureActive -> "screen"; else -> currentLens.displayName },
-        adaptiveFeedback.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty(),
-    )
-
     private fun renderStreamStats(forceFailure: Boolean = false) {
         if (activeTargetName == null) return
         val stats = streamClient.stats
+        val megabits = stats.bytesSent * 8.0 / 1_000_000.0
         val qualityWarning = adaptiveQualityWarning.takeUnless { micOnlyMode || screenCaptureActive }
         fun TextView.show(value: String) { if (!TextUtils.equals(text, value)) text = value }
 
@@ -3997,13 +3968,21 @@ class MainActivity : Activity() {
             setStatusDotColor(if (qualityWarning != null) R.color.os_warning else R.color.os_live_red)
         }
 
-        val nextDetail = when {
+        statusDetail.show(when {
             audioSilencedBySystem -> "Microphone silenced by Android privacy switch or another app"
             qualityWarning != null && !forceFailure && stats.sendFailures == 0L -> qualityWarning
-            statusDetail.visibility == View.VISIBLE || forceFailure || stats.sendFailures > 0L -> formatLiveStats(stats)
-            else -> null
-        }
-        if (nextDetail != null) statusDetail.show(nextDetail)
+            else -> String.format(
+                "%.1f Mb sent, %d errors, %s%s",
+                megabits,
+                stats.sendFailures,
+                when {
+                    micOnlyMode -> "mic only"
+                    screenCaptureActive -> "screen"
+                    else -> currentLens.displayName
+                },
+                adaptiveFeedback.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty(),
+            )
+        })
     }
 
     // ─────────────────────────── Utilities ───────────────────────────
@@ -4063,6 +4042,8 @@ class MainActivity : Activity() {
         updateFramingVisibility()
         if (displayOff) {
             mainHandler.removeCallbacks(deckTicker)
+            monitorAllowed = false
+            runCatching { cameraWorker.execute { micMonitor.stop() } }
             statusDot.animate().cancel(); statusDot.scaleX = 1f; statusDot.scaleY = 1f; lastDotScale = 1f
             deck.suspendMeters(); micOnlyWave.pause()
             // Save current brightness and dim to minimum
@@ -4363,8 +4344,5 @@ class MainActivity : Activity() {
             Manifest.permission.CAMERA,
             Manifest.permission.RECORD_AUDIO,
         )
-
-        internal fun clockWidthTemplate(length: Int): String =
-            when { length <= 5 -> "88:88"; length == 7 -> "8:88:88"; else -> "88:88:88" }
     }
 }

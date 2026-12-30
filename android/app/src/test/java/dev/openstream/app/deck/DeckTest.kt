@@ -1,6 +1,5 @@
 package dev.openstream.app.deck
 
-import dev.openstream.app.MainActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -111,11 +110,5 @@ class DeckTest {
         assertTrue(WaveView.isIdleSilence(floatArrayOf(0f, 0f, 0f), 0f))
         assertFalse(WaveView.isIdleSilence(floatArrayOf(0f, 0f, 0f), 0.25f))
         assertFalse(WaveView.isIdleSilence(floatArrayOf(0.1f, 0f, 0f), 0f))
-    }
-
-    @Test fun liveClockWidthTemplatesCoverEachFormatLength() {
-        assertEquals("88:88", MainActivity.clockWidthTemplate(5))
-        assertEquals("8:88:88", MainActivity.clockWidthTemplate(7))
-        assertEquals("88:88:88", MainActivity.clockWidthTemplate(8))
     }
 }
