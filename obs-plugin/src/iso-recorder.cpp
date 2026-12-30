@@ -26,12 +26,6 @@ namespace {
 std::mutex g_active_paths_mutex;
 std::set<std::string> g_active_iso_paths;
 
-void register_active_path(const std::string &path) {
-  if (path.empty()) return;
-  std::lock_guard<std::mutex> lock(g_active_paths_mutex);
-  g_active_iso_paths.insert(path);
-}
-
 void unregister_active_path(const std::string &path) {
   if (path.empty()) return;
   std::lock_guard<std::mutex> lock(g_active_paths_mutex);
@@ -86,18 +80,28 @@ std::string make_unique_output_path(const std::string &output_dir,
   const std::string base_name =
       format_iso_filename(camera_label, session_stamp, container, segment_index);
   fs::path candidate = base_dir / base_name;
+  std::lock_guard<std::mutex> lock(g_active_paths_mutex);
   std::error_code ec;
-  if (!fs::exists(candidate, ec)) {
-    return candidate.string();
+  auto claim = [&](const fs::path &p) -> std::string {
+    const std::string s = p.string();
+    if (g_active_iso_paths.count(s) == 0 && !fs::exists(p, ec)) {
+      g_active_iso_paths.insert(s);
+      return s;
+    }
+    return {};
+  };
+  if (auto claimed = claim(candidate); !claimed.empty()) {
+    return claimed;
   }
   const std::string ext = "." + normalize_container(container);
   const std::string stem = candidate.stem().string();
   for (int suffix = 2; suffix <= 999; ++suffix) {
-    fs::path alt = base_dir / (stem + "_" + std::to_string(suffix) + ext);
-    if (!fs::exists(alt, ec)) {
-      return alt.string();
+    if (auto claimed = claim(base_dir / (stem + "_" + std::to_string(suffix) + ext));
+        !claimed.empty()) {
+      return claimed;
     }
   }
+  g_active_iso_paths.insert(candidate.string());
   return candidate.string();
 }
 
@@ -155,6 +159,54 @@ void IsoRecorder::StreamTemplate::clear() {
   valid = false;
 }
 
+bool IsoRecorder::StreamTemplate::copy_from(const StreamTemplate &src) {
+  clear();
+  if (!src.valid || !src.video_par) return false;
+  video_par = avcodec_parameters_alloc();
+  if (!video_par || avcodec_parameters_copy(video_par, src.video_par) < 0) {
+    clear();
+    return false;
+  }
+  video_tb_num = src.video_tb_num;
+  video_tb_den = src.video_tb_den;
+  fps_num = src.fps_num;
+  fps_den = src.fps_den;
+  if (src.audio_par) {
+    audio_par = avcodec_parameters_alloc();
+    if (audio_par && avcodec_parameters_copy(audio_par, src.audio_par) >= 0) {
+      audio_tb_num = src.audio_tb_num;
+      audio_tb_den = src.audio_tb_den;
+    } else if (audio_par) {
+      avcodec_parameters_free(&audio_par);
+      audio_par = nullptr;
+    }
+  }
+  valid = true;
+  return true;
+}
+
+void IsoRecorder::snapshot_drain_locked(bool move_template) {
+  if (queue_.empty() || queue_.back().generation != generation_ ||
+      !stream_template_.valid) {
+    return;
+  }
+  drain_.clear();
+  drain_.config = config_;
+  drain_.camera_label = camera_label_;
+  drain_.session_stamp = session_stamp_;
+  drain_.generation = generation_;
+  drain_.session_id = session_id_;
+  if (move_template) {
+    drain_.tmpl = stream_template_;
+    stream_template_.video_par = nullptr;
+    stream_template_.audio_par = nullptr;
+    stream_template_.valid = false;
+  } else {
+    drain_.tmpl.copy_from(stream_template_);
+  }
+  drain_.active = drain_.tmpl.valid;
+}
+
 IsoRecorder::IsoRecorder() = default;
 
 IsoRecorder::~IsoRecorder() {
@@ -202,9 +254,11 @@ bool IsoRecorder::start(const OpenStreamIsoRecordConfig &config,
   camera_label_ = camera_label.empty() ? "Camera" : camera_label;
   session_stamp_ = current_timestamp_stamp();
   segment_index_ = 0;
+  drop_until_keyframe_ = false;
   last_error_.clear();
   current_file_.clear();
   clear_queue_locked();
+  drain_.clear();
   ++session_id_;
   ++generation_;
   bytes_written_.store(0, std::memory_order_release);
@@ -223,7 +277,9 @@ void IsoRecorder::stop() {
   if (!armed_.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
+  snapshot_drain_locked(/*move_template=*/false);
   waiting_for_keyframe_.store(false, std::memory_order_release);
+  drop_until_keyframe_ = false;
   config_.timeline.reset();
   ++generation_;
   cv_.notify_one();
@@ -233,12 +289,13 @@ void IsoRecorder::shutdown() {
   std::thread to_join;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    snapshot_drain_locked(/*move_template=*/true);
     armed_.store(false, std::memory_order_release);
     waiting_for_keyframe_.store(false, std::memory_order_release);
+    drop_until_keyframe_ = false;
     config_.timeline.reset();
     shutdown_requested_ = true;
     ++generation_;
-    clear_queue_locked();
     if (writer_thread_.joinable()) {
       to_join = std::move(writer_thread_);
     }
@@ -248,12 +305,15 @@ void IsoRecorder::shutdown() {
     to_join.join();
   }
   std::lock_guard<std::mutex> lock(mutex_);
+  clear_queue_locked();
+  drain_.clear();
   stream_template_.clear();
 }
 
 void IsoRecorder::on_stream_opened(const AVStream *video_stream,
                                    const AVStream *audio_stream) {
   std::lock_guard<std::mutex> lock(mutex_);
+  drop_until_keyframe_ = false;
   stream_template_.clear();
   fallback_video_width_.store(0, std::memory_order_release);
   fallback_video_height_.store(0, std::memory_order_release);
@@ -303,7 +363,9 @@ void IsoRecorder::on_stream_opened(const AVStream *video_stream,
 
 void IsoRecorder::on_stream_closed() {
   std::lock_guard<std::mutex> lock(mutex_);
+  snapshot_drain_locked(/*move_template=*/true);
   stream_template_.clear();
+  drop_until_keyframe_ = false;
   fallback_video_width_.store(0, std::memory_order_release);
   fallback_video_height_.store(0, std::memory_order_release);
   fallback_audio_sample_rate_.store(0, std::memory_order_release);
@@ -331,9 +393,6 @@ void IsoRecorder::push_packet(const AVPacket *packet, bool is_video) {
   if (!packet || !armed_.load(std::memory_order_acquire)) {
     return;
   }
-  if ((packet->flags & AV_PKT_FLAG_CORRUPT) != 0) {
-    return;
-  }
   std::lock_guard<std::mutex> lock(mutex_);
   if (!armed_.load(std::memory_order_relaxed) || !stream_template_.valid) {
     return;
@@ -341,23 +400,36 @@ void IsoRecorder::push_packet(const AVPacket *packet, bool is_video) {
   if (!is_video && !config_.include_audio) {
     return;
   }
+  if ((packet->flags & AV_PKT_FLAG_CORRUPT) != 0) {
+    if (is_video) drop_until_keyframe_ = true;
+    return;
+  }
+  const bool is_key = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+  if (is_video && drop_until_keyframe_ && !is_key) {
+    dropped_packets_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
   const size_t pkt_size = packet->size > 0 ? static_cast<size_t>(packet->size) : 0;
   if (queue_.size() >= kMaxQueuedPackets ||
       queued_bytes_ + pkt_size > kMaxQueuedBytes) {
     dropped_packets_.fetch_add(1, std::memory_order_relaxed);
+    if (is_video) drop_until_keyframe_ = true;
     return;
   }
   AVPacket *cloned = av_packet_alloc();
   if (!cloned) {
     dropped_packets_.fetch_add(1, std::memory_order_relaxed);
+    if (is_video) drop_until_keyframe_ = true;
     return;
   }
   if (av_packet_ref(cloned, packet) < 0) {
     av_packet_free(&cloned);
     dropped_packets_.fetch_add(1, std::memory_order_relaxed);
+    if (is_video) drop_until_keyframe_ = true;
     return;
   }
-  const auto offset_us = config_.timeline && is_video && (packet->flags & AV_PKT_FLAG_KEY)
+  if (is_video && is_key) drop_until_keyframe_ = false;
+  const auto offset_us = config_.timeline && is_video && is_key
                              ? config_.timeline->elapsed(SessionClock::now()) : 0;
   queue_.push_back(QueuedPacket{cloned, is_video, generation_, offset_us});
   queued_bytes_ += pkt_size;
@@ -465,7 +537,7 @@ void IsoRecorder::init_writer_params_from_template(const StreamTemplate &tmpl) {
 void IsoRecorder::close_output_file_writer(bool increment_segment_if_written) {
   int trailer_result = 0;
   int close_result = 0;
-  const bool had_packets = rebaser_.is_anchored();
+  const bool had_packets = (active_video_packets_written_ > 0);
   const std::string closed_path = active_output_path_;
 
   if (aac_bsf_) {
@@ -523,8 +595,11 @@ void IsoRecorder::close_output_file_writer(bool increment_segment_if_written) {
   active_width_ = 0;
   active_height_ = 0;
   active_generation_ = 0;
+  active_video_packets_written_ = 0;
   last_out_video_dts_ = kNoPts;
   last_out_audio_dts_ = kNoPts;
+  last_raw_video_dts_us_ = kNoPts;
+  last_raw_audio_dts_us_ = kNoPts;
   rebaser_.reset();
 }
 
@@ -567,6 +642,7 @@ bool IsoRecorder::open_output_file_locked_writer(
     if (remove_output) {
       remove_file_quietly(output_path);
     }
+    unregister_active_path(output_path);
     open_backoff_.record_failure(steady_now_ns());
     out_video_index_ = -1;
     out_audio_index_ = -1;
@@ -707,12 +783,14 @@ bool IsoRecorder::open_output_file_locked_writer(
   active_width_ = dims.width;
   active_height_ = dims.height;
   active_output_path_ = output_path;
+  active_video_packets_written_ = 0;
+  last_raw_video_dts_us_ = kNoPts;
+  last_raw_audio_dts_us_ = kNoPts;
   open_backoff_.reset();
   pending_resolution_split_ = false;
   pending_audio_split_ = false;
   audio_wait_start_us_ = kNoPts;
   audio_wait_start_steady_ns_ = 0;
-  register_active_path(active_output_path_);
   rebaser_.reset();
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -773,6 +851,25 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
       if (parsed.valid) {
         local_audio_params_ = parsed;
       }
+    }
+  }
+
+  const AVRational in_tb =
+      is_video ? AVRational{tmpl.video_tb_num, tmpl.video_tb_den}
+               : AVRational{tmpl.audio_tb_num, tmpl.audio_tb_den};
+  const int64_t pts_us = to_microseconds(pkt->pts, in_tb);
+  const int64_t dts_us = to_microseconds(pkt->dts, in_tb);
+  const int64_t raw_dts_us = (dts_us != kNoPts) ? dts_us : pts_us;
+
+  // Backward timestamp jump (encoder reset / 33-bit wrap): start a new
+  // segment on the next keyframe instead of clamping frames 1 us apart.
+  if (out_ctx_ && rebaser_.is_anchored() && raw_dts_us != kNoPts) {
+    const int64_t last_raw =
+        is_video ? last_raw_video_dts_us_ : last_raw_audio_dts_us_;
+    if (last_raw != kNoPts &&
+        (raw_dts_us - last_raw) < kMaxBackwardTimestampJumpUs) {
+      close_output_file_writer(/*increment_segment_if_written=*/true);
+      waiting_for_keyframe_.store(true, std::memory_order_release);
     }
   }
 
@@ -852,9 +949,10 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
   }
 
   if (!out_ctx_) {
-    // Wait for a clean video keyframe with known dimensions and complete
-    // parameter sets before creating any file on disk.
-    if (!is_keyframe || !local_video_params_.is_ready_to_open()) {
+    // Wait for a clean, timed video keyframe with known dimensions and
+    // complete parameter sets before creating any file on disk.
+    if (!is_keyframe || raw_dts_us == kNoPts ||
+        !local_video_params_.is_ready_to_open()) {
       av_packet_free(&pkt);
       return;
     }
@@ -913,11 +1011,6 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
     return;
   }
 
-  const AVRational in_tb =
-      is_video ? AVRational{tmpl.video_tb_num, tmpl.video_tb_den}
-               : AVRational{tmpl.audio_tb_num, tmpl.audio_tb_den};
-  const int64_t pts_us = to_microseconds(pkt->pts, in_tb);
-  const int64_t dts_us = to_microseconds(pkt->dts, in_tb);
   const auto rebased = is_video
                            ? rebaser_.rebase_video(pts_us, dts_us, is_keyframe)
                            : rebaser_.rebase_audio(pts_us, dts_us);
@@ -965,6 +1058,7 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
 
   // Apply ADTS-to-ASC filter for AAC audio in MP4 containers when needed.
   if (!is_video && aac_bsf_ && has_adts_header(pkt->data, pkt->size)) {
+    bool wrote_audio = false;
     if (av_bsf_send_packet(aac_bsf_, pkt) == 0) {
       av_packet_unref(pkt);
       while (av_bsf_receive_packet(aac_bsf_, pkt) == 0) {
@@ -976,10 +1070,14 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
           handle_write_error(write_ret);
           break;
         }
+        wrote_audio = true;
         bytes_written_.fetch_add(out_bytes, std::memory_order_relaxed);
       }
     }
     av_packet_free(&pkt);
+    if (wrote_audio && raw_dts_us != kNoPts) {
+      last_raw_audio_dts_us_ = raw_dts_us;
+    }
     if (out_ctx_) {
       duration_ms_.store(prior_segments_duration_ms_ + rebaser_.duration_ms(),
                          std::memory_order_relaxed);
@@ -995,6 +1093,12 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
   if (write_ret < 0) {
     handle_write_error(write_ret);
     return;
+  }
+  if (is_video) {
+    ++active_video_packets_written_;
+    if (raw_dts_us != kNoPts) last_raw_video_dts_us_ = raw_dts_us;
+  } else if (raw_dts_us != kNoPts) {
+    last_raw_audio_dts_us_ = raw_dts_us;
   }
   if (is_video && active_timeline_) {
     const auto &fmt = active_timeline_->format;
@@ -1012,12 +1116,14 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
 void IsoRecorder::writer_loop() {
   StreamTemplate local_tmpl;
   uint64_t local_tmpl_gen = 0;
+  OpenStreamIsoRecordConfig local_cfg;
+  std::string local_label;
+  std::string local_stamp;
+  uint64_t local_session_id = 0;
+  int64_t shutdown_deadline_ns = 0;
 
   while (true) {
     QueuedPacket item;
-    OpenStreamIsoRecordConfig cfg_copy;
-    std::string label_copy;
-    std::string stamp_copy;
     uint64_t current_gen = 0;
     uint64_t current_session = 0;
     bool armed_now = false;
@@ -1027,111 +1133,102 @@ void IsoRecorder::writer_loop() {
     {
       std::unique_lock<std::mutex> lock(mutex_);
       cv_.wait(lock, [&] {
+        const bool armed = armed_.load(std::memory_order_relaxed);
         return shutdown_requested_ || !queue_.empty() ||
+               (local_tmpl_gen != 0 && !armed) ||
                (out_ctx_ != nullptr &&
-                (!armed_.load(std::memory_order_relaxed) ||
-                 generation_ != active_generation_));
+                (!armed || generation_ != active_generation_));
       });
       shutdown_now = shutdown_requested_;
       armed_now = armed_.load(std::memory_order_relaxed);
       current_gen = generation_;
       current_session = session_id_;
-      cfg_copy = config_;
-      label_copy = camera_label_;
-      stamp_copy = session_stamp_;
-
-      if (!shutdown_now && armed_now && stream_template_.valid &&
-          local_tmpl_gen != current_gen) {
-        local_tmpl.clear();
-        if (stream_template_.video_par) {
-          local_tmpl.video_par = avcodec_parameters_alloc();
-          if (local_tmpl.video_par &&
-              avcodec_parameters_copy(local_tmpl.video_par,
-                                      stream_template_.video_par) >= 0) {
-            local_tmpl.video_tb_num = stream_template_.video_tb_num;
-            local_tmpl.video_tb_den = stream_template_.video_tb_den;
-            local_tmpl.fps_num = stream_template_.fps_num;
-            local_tmpl.fps_den = stream_template_.fps_den;
-            local_tmpl.valid = true;
-          }
-        }
-        if (local_tmpl.valid && stream_template_.audio_par) {
-          local_tmpl.audio_par = avcodec_parameters_alloc();
-          if (local_tmpl.audio_par &&
-              avcodec_parameters_copy(local_tmpl.audio_par,
-                                      stream_template_.audio_par) >= 0) {
-            local_tmpl.audio_tb_num = stream_template_.audio_tb_num;
-            local_tmpl.audio_tb_den = stream_template_.audio_tb_den;
-          } else if (local_tmpl.audio_par) {
-            avcodec_parameters_free(&local_tmpl.audio_par);
-            local_tmpl.audio_par = nullptr;
-          }
-        }
-        local_tmpl_gen = current_gen;
-        template_reloaded = true;
+      if (shutdown_now && shutdown_deadline_ns == 0) {
+        shutdown_deadline_ns = steady_now_ns() + kShutdownDrainTimeoutNs;
       }
 
-      if (!queue_.empty()) {
+      if (!queue_.empty() &&
+          (!shutdown_now || steady_now_ns() < shutdown_deadline_ns)) {
         item = queue_.front();
         queue_.pop_front();
         const size_t sz = (item.pkt && item.pkt->size > 0)
                               ? static_cast<size_t>(item.pkt->size)
                               : 0;
         queued_bytes_ = (sz <= queued_bytes_) ? (queued_bytes_ - sz) : 0;
+
+        if (item.generation != local_tmpl_gen) {
+          if (drain_.active && item.generation == drain_.generation) {
+            local_tmpl.clear();
+            local_tmpl = drain_.tmpl;
+            drain_.tmpl.video_par = nullptr;
+            drain_.tmpl.audio_par = nullptr;
+            drain_.tmpl.valid = false;
+            local_cfg = std::move(drain_.config);
+            local_label = std::move(drain_.camera_label);
+            local_stamp = std::move(drain_.session_stamp);
+            local_tmpl_gen = drain_.generation;
+            local_session_id = drain_.session_id;
+            drain_.active = false;
+            template_reloaded = true;
+          } else if (!shutdown_now && armed_now &&
+                     item.generation == current_gen &&
+                     local_tmpl.copy_from(stream_template_)) {
+            local_cfg = config_;
+            local_label = camera_label_;
+            local_stamp = session_stamp_;
+            local_tmpl_gen = current_gen;
+            local_session_id = current_session;
+            template_reloaded = true;
+          }
+        }
       }
     }
 
-    if (shutdown_now) {
-      if (item.pkt) av_packet_free(&item.pkt);
-      close_output_file_writer(/*increment_segment_if_written=*/false);
-      reset_writer_stream_state();
-      local_tmpl.clear();
-      return;
+    if (item.pkt) {
+      if (item.generation != local_tmpl_gen || !local_tmpl.valid) {
+        av_packet_free(&item.pkt);
+        continue;
+      }
+      if (out_ctx_ && active_generation_ != item.generation) {
+        close_output_file_writer(
+            /*increment_segment_if_written=*/active_session_id_ == local_session_id);
+      }
+      if (active_session_id_ != local_session_id) {
+        prior_segments_duration_ms_ = 0;
+        active_session_id_ = local_session_id;
+      }
+      if (template_reloaded) {
+        init_writer_params_from_template(local_tmpl);
+      }
+      write_packet_writer(item.pkt, item.offset_us, item.is_video, local_cfg,
+                          local_label, local_stamp, local_tmpl, item.generation);
+      continue;
     }
 
     const bool new_session = (active_session_id_ != current_session);
-    if (out_ctx_ && (!armed_now || active_generation_ != current_gen)) {
-      // Increment the segment counter ONLY on mid-session reconnects. A quick
-      // stop()+start() advances session_id_ and must start cleanly at segment 0
-      // with zero carried-over duration.
-      const bool mid_session_reconnect = armed_now && !new_session;
+    if (out_ctx_ &&
+        (shutdown_now || !armed_now || active_generation_ != current_gen)) {
+      const bool mid_session_reconnect =
+          !shutdown_now && armed_now && !new_session;
       close_output_file_writer(
           /*increment_segment_if_written=*/mid_session_reconnect);
-      if (!armed_now || new_session) {
+      if (shutdown_now || !armed_now || new_session) {
         prior_segments_duration_ms_ = 0;
-        active_session_id_ = armed_now ? current_session : 0;
+        active_session_id_ = (!shutdown_now && armed_now) ? current_session : 0;
       }
-      if (!armed_now || !template_reloaded) {
-        reset_writer_stream_state();
-        local_tmpl.clear();
-        local_tmpl_gen = 0;
-      }
-    } else if (!armed_now) {
+      reset_writer_stream_state();
+      local_tmpl.clear();
+      local_tmpl_gen = 0;
+      local_cfg.timeline.reset();
+    } else if (shutdown_now || !armed_now) {
       prior_segments_duration_ms_ = 0;
       active_session_id_ = 0;
       reset_writer_stream_state();
       local_tmpl.clear();
       local_tmpl_gen = 0;
-    } else if (new_session) {
-      prior_segments_duration_ms_ = 0;
-      active_session_id_ = current_session;
+      local_cfg.timeline.reset();
     }
-
-    if (template_reloaded) {
-      init_writer_params_from_template(local_tmpl);
-    }
-
-    if (!item.pkt) {
-      continue;
-    }
-
-    if (!armed_now || item.generation != current_gen || !local_tmpl.valid) {
-      av_packet_free(&item.pkt);
-      continue;
-    }
-
-    write_packet_writer(item.pkt, item.offset_us, item.is_video, cfg_copy, label_copy,
-                        stamp_copy, local_tmpl, current_gen);
+    if (shutdown_now) return;
   }
 }
 
