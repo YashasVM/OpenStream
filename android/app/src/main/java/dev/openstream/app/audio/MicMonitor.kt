@@ -68,6 +68,13 @@ internal class MicMonitor {
         }
     }
 
+    /** Non-blocking stop signal safe from the UI thread even if the worker is shutting down. */
+    fun requestStop() {
+        wanted = false
+        meter = null
+        runCatching { recorder?.stop() }
+    }
+
     /** Returns once the microphone is free again, or after a short wait. */
     @Synchronized
     fun stop() {
