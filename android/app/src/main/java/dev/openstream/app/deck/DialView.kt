@@ -66,6 +66,19 @@ internal class DialView @JvmOverloads constructor(context: Context, attrs: Attri
         }
     private var scanStart = 0L
     private var burstStart = 0L
+    var ambientPaused = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value) {
+                heard.fill(0f); heardAt.fill(0L); burstStart = 0L
+                removeCallbacks(frame); running = false
+            } else if (isShown && (scanning || settling || needle != 0f || reveal < 1f)) {
+                if (scanning) scanStart = AnimationUtils.currentAnimationTimeMillis()
+                wake()
+            }
+        }
+    private val active get() = isShown && !ambientPaused
 
     // The last few sound levels. Each one travels outwards along the marks.
     private val heardAt = LongArray(HEARD)
@@ -73,7 +86,7 @@ internal class DialView @JvmOverloads constructor(context: Context, attrs: Attri
     private var heardNow = 0
 
     fun level(value: Float) {
-        if (!isShown) return
+        if (!active) return
         val next = if (DeckStyle.motion) value else 0f
         if (next < QUIET && heard.all { it < QUIET }) return
         heardNow = (heardNow + 1) % HEARD
@@ -84,14 +97,9 @@ internal class DialView @JvmOverloads constructor(context: Context, attrs: Attri
 
     /** One bright wave, for the moment the stream goes live. */
     fun burst() {
-        if (!DeckStyle.motion || !isShown) return
+        if (!DeckStyle.motion || !active) return
         burstStart = AnimationUtils.currentAnimationTimeMillis()
         wake()
-    }
-
-    fun pauseAmbient() {
-        heard.fill(0f); heardAt.fill(0L); burstStart = 0L
-        if (!settling && needle == 0f && needleSpeed == 0f && reveal >= 1f) { removeCallbacks(frame); running = false }
     }
 
     private fun heardAgo(at: Long): Float {
@@ -123,7 +131,7 @@ internal class DialView @JvmOverloads constructor(context: Context, attrs: Attri
     private fun bump(x: Float) = kotlin.math.exp(-x * x)
 
     private val restless get() = shouldRunAmbient(
-        isShown, DeckStyle.motion, scanning, AnimationUtils.currentAnimationTimeMillis(),
+        active, DeckStyle.motion, scanning, AnimationUtils.currentAnimationTimeMillis(),
         burstStart, heard.any { it >= QUIET }, heardAt[heardNow],
     )
 
@@ -223,7 +231,7 @@ internal class DialView @JvmOverloads constructor(context: Context, attrs: Attri
     }
 
     private fun wake() {
-        if (running || !isShown) return
+        if (running || !active) return
         running = true
         lastFrame = AnimationUtils.currentAnimationTimeMillis()
         postOnAnimation(frame)
@@ -231,7 +239,7 @@ internal class DialView @JvmOverloads constructor(context: Context, attrs: Attri
 
     private val frame: Runnable = object : Runnable {
         override fun run() {
-            if (!isAttachedToWindow || !isShown) { running = false; return }
+            if (!isAttachedToWindow || !active) { running = false; return }
             val now = AnimationUtils.currentAnimationTimeMillis()
             val dt = ((now - lastFrame) / 1000f).coerceIn(0.001f, 0.034f)
             lastFrame = now
@@ -392,8 +400,8 @@ internal class DialView @JvmOverloads constructor(context: Context, attrs: Attri
 
     override fun onVisibilityAggregated(isVisible: Boolean) {
         super.onVisibilityAggregated(isVisible)
-        if (!isVisible) { removeCallbacks(frame); running = false; heard.fill(0f); heardAt.fill(0L) }
-        else if (scanning || settling || needle != 0f || reveal < 1f) wake()
+        if (!isVisible) { removeCallbacks(frame); running = false; heard.fill(0f); heardAt.fill(0L); burstStart = 0L }
+        else if (active && (scanning || settling || needle != 0f || reveal < 1f)) wake()
     }
 
     override fun onDetachedFromWindow() {

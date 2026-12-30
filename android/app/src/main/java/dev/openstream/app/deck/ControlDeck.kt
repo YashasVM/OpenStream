@@ -781,10 +781,9 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
 
     // ── Sound ──
 
-    fun suspendMeters() {
-        levelBars.pause()
-        waves.forEach { it.pause() }
-        dial.pauseAmbient()
+    fun setMetersPaused(paused: Boolean) {
+        dial.ambientPaused = paused
+        if (paused) { levelBars.pause(); waves.forEach { it.pause() } }
     }
 
     fun level(rmsDb: Double?, peakDb: Double) {

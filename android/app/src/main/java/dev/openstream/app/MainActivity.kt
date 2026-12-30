@@ -222,11 +222,12 @@ class MainActivity : Activity() {
     /** Before the stream, the meter runs on its own so the microphone can be checked. */
     private fun checkedMeter(): dev.openstream.app.audio.PcmProcessor? {
         val prefs = settings()
-        val allowed = resumed && !phoneConnected && activeTargetName == null && !micMuted && !displayOff && !IrlStreamService.isLive &&
+        val allowed = resumed && !phoneConnected && activeTargetName == null && callerConnectThread == null && !micMuted && !displayOff && !IrlStreamService.isLive &&
             prefs.getBoolean(SettingsActivity.KEY_MICROPHONE_ENABLED, true) &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (allowed == monitorAllowed && (micMonitor.meter != null) == allowed) return micMonitor.meter
         monitorAllowed = allowed
+        if (!allowed) micMonitor.requestStop()
         val key = prefs.getString(SettingsActivity.KEY_AUDIO_INPUT, null)
         // The microphone can take a moment to open, which must not hold up the screen.
         runCatching {
@@ -660,6 +661,7 @@ class MainActivity : Activity() {
         followDisplay()
         mainHandler.removeCallbacks(deckTicker)
         activityStarted = true
+        deck.setMetersPaused(displayOff)
         renderDeck()
         if (!displayOff) mainHandler.post(deckTicker)
         showLivePreviewAgain()
@@ -688,6 +690,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         resumed = false
         monitorAllowed = false
+        micMonitor.requestStop()
         runCatching { cameraWorker.execute { micMonitor.stop() } }
         super.onPause()
     }
@@ -817,7 +820,7 @@ class MainActivity : Activity() {
         getSystemService(android.hardware.display.DisplayManager::class.java).unregisterDisplayListener(turnListener)
         mainHandler.removeCallbacks(deckTicker)
         statusDot.animate().cancel(); statusDot.scaleX = 1f; statusDot.scaleY = 1f; lastDotScale = 1f
-        deck.suspendMeters(); micOnlyWave.pause()
+        deck.setMetersPaused(true); micOnlyWave.pause()
         showPreviewControls()
         activityStarted = false
         mainHandler.removeCallbacks(irlLiveRecheck)
@@ -925,6 +928,8 @@ class MainActivity : Activity() {
         CameraLiveService.stop(this)
         hiddenLive = false
         saturationAnimator?.cancel()
+        monitorAllowed = false
+        micMonitor.requestStop()
         cameraWorker.shutdownNow()
         screenCapture.stop()
         if (screenCaptureActive) stopStream(updateStatus = false)
@@ -4043,9 +4048,10 @@ class MainActivity : Activity() {
         if (displayOff) {
             mainHandler.removeCallbacks(deckTicker)
             monitorAllowed = false
+            micMonitor.requestStop()
             runCatching { cameraWorker.execute { micMonitor.stop() } }
             statusDot.animate().cancel(); statusDot.scaleX = 1f; statusDot.scaleY = 1f; lastDotScale = 1f
-            deck.suspendMeters(); micOnlyWave.pause()
+            deck.setMetersPaused(true); micOnlyWave.pause()
             // Save current brightness and dim to minimum
             originalBrightness = window.attributes.screenBrightness
             val params = window.attributes
@@ -4071,6 +4077,7 @@ class MainActivity : Activity() {
             if (!keepScreenOn) {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
+            deck.setMetersPaused(false)
             refreshDeck()
             if (activityStarted) { mainHandler.removeCallbacks(deckTicker); mainHandler.post(deckTicker) }
         }
