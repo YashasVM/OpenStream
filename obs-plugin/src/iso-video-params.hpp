@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace openstream::iso {
@@ -337,17 +338,20 @@ template <typename Fn>
 bool for_each_annexb_nalu(const uint8_t *data, size_t size, Fn &&fn) {
   if (!data || size < 4) return false;
   auto find_start_code = [&](size_t from, size_t *prefix_len) -> size_t {
-    for (size_t i = from; i + 2 < size; ++i) {
-      if (data[i] == 0x00 && data[i + 1] == 0x00) {
-        if (data[i + 2] == 0x01) {
-          *prefix_len = 3;
-          return i;
-        }
-        if (i + 3 < size && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
+    for (size_t s = from + 2; s < size; ) {
+      const auto *hit = static_cast<const uint8_t *>(
+          std::memchr(data + s, 0x01, size - s));
+      if (!hit) return size;
+      const size_t k = static_cast<size_t>(hit - data);
+      if (data[k - 1] == 0x00 && data[k - 2] == 0x00) {
+        if (k >= from + 3 && data[k - 3] == 0x00) {
           *prefix_len = 4;
-          return i;
+          return k - 3;
         }
+        *prefix_len = 3;
+        return k - 2;
       }
+      s = k + 1;
     }
     return size;
   };
