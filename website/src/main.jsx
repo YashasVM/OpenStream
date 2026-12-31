@@ -366,6 +366,33 @@ function Readout({ kind }) {
           <div className="meter-head"><span className="ro-dim">Desktop audio</span><span className="ro-dim">separate</span></div>
         </div>
       );
+    case "smooth":
+      return (
+        <div className="ro ro-log">
+          <div><span>repeated or skipped, before</span><span className="warn">74 / 1,000</span></div>
+          <div><span>repeated or skipped, now</span><span className="ok">0.7 / 1,000</span></div>
+          <div><span>OBS CPU, one core</span><span className="ro-v">57% → 30%</span></div>
+          <div className="ro-foot">simulated phone · good Wi-Fi · AMD A4-9125</div>
+        </div>
+      );
+    case "iso":
+      return (
+        <div className="ro ro-log">
+          <div><span>Cam A</span><span className="ro-v">video + sound</span></div>
+          <div><span>Cam B</span><span className="ro-v">video + sound</span></div>
+          <div><span>Timeline</span><span className="ok">FCPXML</span></div>
+          <div className="ro-foot">MKV or MP4 · one file per phone</div>
+        </div>
+      );
+    case "background":
+      return (
+        <div className="ro ro-log">
+          <div><span>Screen</span><span className="ro-v">locked</span></div>
+          <div><span>Camera</span><span className="ok">live</span></div>
+          <div><span>Tally</span><span className="warn">program</span></div>
+          <div className="ro-foot">Stop button in the notification</div>
+        </div>
+      );
     case "screen":
       return (
         <div className="ro ro-screen">

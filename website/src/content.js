@@ -30,6 +30,9 @@ export const ticker = [
   "Zero-tear OBS decode",
   "1-click Mic Sync",
   "Mic-Only background mode",
+  "Background streaming",
+  "Tally lights",
+  "Hotspot ready",
   "Camera2 Pro controls",
   "Screen share",
   "IRL Live",
@@ -55,7 +58,7 @@ export const features = [
     key: "multicam",
     tag: "OBS plugin · Qt6 dock",
     title: "Multi-cam inside OBS",
-    body: "Add an OpenStream Camera source for each Android phone. Phones show up over LAN discovery, and you bind, rename, and connect them from the dock.",
+    body: "Add an OpenStream Camera source for each Android phone. The All cameras tab shows every phone's connection, bitrate, loss, battery, and temperature, with Connect all and one shared Wi-Fi limit.",
     span: "wide",
   },
   {
@@ -82,6 +85,24 @@ export const features = [
     tag: "OBS audio mixer",
     title: "Separate phone mic track",
     body: "Hardware AAC audio from each phone lands on its own OBS Audio Mixer channel, separate from desktop audio.",
+  },
+  {
+    key: "smooth",
+    tag: "New in 1.7 · Linux",
+    title: "Smooth on small PCs",
+    body: "OBS draws the decoder's picture without copying it, and each frame is ready before it is due. Good Wi-Fi stays smooth on a two-core computer, about a third of a second behind live.",
+  },
+  {
+    key: "iso",
+    tag: "New in 1.7 · Recording",
+    title: "Record every camera",
+    body: "Save each phone to its own file with sound while OBS records the program. Export an FCPXML timeline with your scene changes as markers.",
+  },
+  {
+    key: "background",
+    tag: "New in 1.7 · Android",
+    title: "Lock the phone, stay live",
+    body: "The camera keeps streaming while the app is hidden or the phone is locked. Tally lights show program and preview, and End stream really disconnects.",
   },
   {
     key: "screen",
@@ -125,11 +146,11 @@ export const transports = {
   wifi: {
     label: "Wi-Fi",
     title: "Local network streaming.",
-    body: "Keep both devices on the same LAN. Discovery finds your phone over UDP multicast and streams SRT straight to OBS. Use 5 GHz or Wi-Fi 6 for 1080p60.",
+    body: "Use the same Wi-Fi network, or a hotspot from the phone, the computer, or another phone. No internet needed. OpenStream finds your phone and streams straight to OBS. Use 5 GHz or Wi-Fi 6 for 1080p60.",
     modes: ["480p24 HEVC", "720p30 HEVC", "1080p30", "1080p60", "Mic Only"],
     stats: [
       ["Discovery", "UDP :51615"],
-      ["SRT buffer", "80 ms Balanced"],
+      ["SRT buffer", "120 ms default"],
       ["ABR", "Bitrate + FPS + Res"],
     ],
   },
@@ -180,18 +201,18 @@ export const disadvantages = [
   },
   {
     title: "Sideloaded APK & manual updates",
-    body: "Not listed on the Play Store, F-Droid, or Linux distro repos yet. Grab APKs and plugin updates from GitHub Releases and verify them with SHA-256.",
+    body: "Not listed on the Play Store, F-Droid, or Linux distro repos yet. Grab APKs and plugin updates from GitHub Releases and verify them with SHA-256. The app and dock can check for updates once a day.",
     note: "Play Store fees and review hoops slow everything down. Play Store, F-Droid, and Linux packages are planned once things settle.",
   },
   {
-    title: "No automatic cross-camera sync yet",
-    body: "Mixing USB and Wi-Fi phones in one scene can leave slight latency differences between angles until cross-camera sync lands; set a manual sync offset in OBS.",
-    note: "Actively working on shared latency alignment right now. Until it ships, a quick sync offset in OBS Audio Properties does the trick.",
+    title: "Weak Wi-Fi still shows",
+    body: "When the signal drops, the picture freezes for a moment and the sound cuts out. Stay close to a 5 GHz router, or use a USB cable.",
+    note: "After a dropout the picture catches up to live instead of falling behind. The phone also lowers its bitrate, but it can't bring back a lost signal.",
   },
   {
     title: "No SRT passphrase encryption yet",
-    body: "Phone to OBS stays on your local LAN or USB cable, and custom IRL SRT pushes are currently unencrypted until AES passphrase support ships.",
-    note: "AES passphrase support is already in progress. Local LAN and USB are fine for now, and encrypted IRL SRT is up next.",
+    body: "Phone to OBS stays on your local network or USB cable, but the stream is not encrypted, and neither are custom IRL SRT pushes. Anyone on the same network can open it, so use one you trust.",
+    note: "AES passphrase support is already in progress. USB is the private option until then.",
   },
 ];
 
@@ -214,7 +235,7 @@ export const platforms = {
     label: "Linux",
     need: "Linux x86_64 · Native OBS Studio",
     files: [
-      { name: "Ubuntu 24.04 plugin tarball", desc: "FFmpeg 7 · libavformat 60", ext: "tar.gz", href: links.linux, primary: true },
+      { name: "Ubuntu 24.04 plugin tarball", desc: "FFmpeg 6 · libavformat 60", ext: "tar.gz", href: links.linux, primary: true },
       { name: "Ubuntu 24.04 SHA-256 checksum", desc: "Verify package integrity", ext: "sha256", href: links.linuxSha },
       { name: "Ubuntu 26.04 plugin tarball", desc: "FFmpeg 8 · libavformat 62", ext: "tar.gz", href: links.linuxFfmpeg8 },
       { name: "Ubuntu 26.04 SHA-256 checksum", desc: "Verify package integrity", ext: "sha256", href: links.linuxFfmpeg8Sha },
@@ -243,16 +264,15 @@ export const platforms = {
 
 export const golive = [
   { title: "Install both sides", body: "Quit OBS, run the Windows installer or Linux script, then install the signed APK on Android." },
-  { title: "Link phone and PC", body: "Join the same 5 GHz Wi-Fi network, or plug in a USB data cable with USB tethering enabled." },
+  { title: "Link phone and PC", body: "Join the same 5 GHz Wi-Fi network or hotspot, or plug in a USB data cable with USB tethering enabled." },
   { title: "Add the OBS source", body: "Add one OpenStream Camera source per phone and open Docks → OpenStream Camera Control." },
   { title: "Connect and shoot", body: "Pick Auto, USB, or Wi-Fi in the dock, click Connect, and adjust lens, zoom, or Pro controls." },
 ];
 
 export const roadmap = [
-  { status: "building", title: "Multi-cam dock overview", body: "Live state, bitrate, RTT, loss, and battery for all cameras in one panel, plus Connect All." },
-  { status: "building", title: "Cross-camera sync", body: "Latency alignment across mixed USB and Wi-Fi cameras so cuts stay in sync." },
-  { status: "building", title: "Wi-Fi bandwidth budget", body: "Coordinated bitrate caps when multiple phones share one Wi-Fi access point." },
   { status: "building", title: "SRT encryption", body: "End-to-end AES passphrase support across OBS, Android, and IRL SRT." },
+  { status: "building", title: "Several wired phones", body: "Keep multiple USB-tethered phones on separate routes at the same time." },
+  { status: "planned", title: "Long-session testing", body: "Heat, battery, and stability checks for 4K and HDR over USB on more phones." },
   { status: "planned", title: "Distro & store packages", body: "Prebuilt .deb, .rpm, and Flatpak packages, plus Play Store and F-Droid releases." },
 ];
 
@@ -263,7 +283,7 @@ export const faq = [
   },
   {
     q: "My phone isn't showing up in OBS.",
-    a: "Check that both devices are on the same LAN or linked with a USB data cable and USB tethering enabled. Guest Wi-Fi, client isolation, and VPNs can block UDP multicast discovery on port 51615. Make sure the dock transport matches your connection.",
+    a: "Check that both devices are on the same LAN or linked with a USB data cable and USB tethering enabled. Guest Wi-Fi, client isolation, and VPNs can block UDP multicast discovery on port 51615. Make sure the dock transport matches your connection. If they still don't find each other, type the computer's IPv4 address under Settings → Computer address in the app.",
   },
   {
     q: "How do I share my Android screen?",
@@ -272,6 +292,14 @@ export const faq = [
   {
     q: "Video stutters over Wi-Fi.",
     a: "Keep ABR turned on, try a lower bitrate profile, switch to 5 GHz or Wi-Fi 6, or connect over USB tethering for stable bandwidth and low RTT.",
+  },
+  {
+    q: "Can I lock my phone while streaming?",
+    a: "Yes. The camera keeps streaming with the app hidden or the phone locked, and a notification has a Stop button. You can turn this off in Settings. Android can still end the stream if it closes the app to free memory.",
+  },
+  {
+    q: "How do I update from an older version?",
+    a: "Update both sides together. Install the new APK over the old one, close OBS, then run the new plugin installer. If you aligned an external microphone with Auto-sync, run it again.",
   },
   {
     q: "Can I stream without a PC?",
