@@ -1104,7 +1104,8 @@ int main() {
       p[3] = uint8_t((adaptation ? 0x30 : 0x10) | (counters[video]++ & 0x0f));
       if (adaptation) p[4] = uint8_t(adaptation - 1);
       if (adaptation > 1) p[5] = pcr ? 0x10 : 0;
-      if (start) std::copy_n(std::begin({0, 0, 1, video ? 0xe0 : 0xc0}), 4, p.end() - std::ptrdiff_t(payload));
+      const uint8_t pes[] = {0, 0, 1, uint8_t(video ? 0xe0 : 0xc0)};
+      if (start) std::copy_n(pes, 4, p.end() - std::ptrdiff_t(payload));
       return p;
     };
     Bytes in, expected, out;
