@@ -1509,7 +1509,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     uint64_t last_measurement_ns = 0;
     double measured_ms = 0;
     while (!stopped()) {
-      const uint64_t read_ns = os_gettime_ns();
       const int read_result = av_read_frame(format_ctx, packet.get());
       if (read_result == AVERROR(EAGAIN)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1530,7 +1529,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       if (!startup_done && packet->pts != AV_NOPTS_VALUE) {
         const int64_t pts_ns = av_rescale_q(packet->pts, video ? video_time_base : audio_time_base,
                                             AVRational{1, 1'000'000'000});
-        startup_done = startup.add(video, received_ns - read_ns, static_cast<int64_t>(received_ns) - pts_ns);
+        startup_done = startup.add(video, static_cast<int64_t>(received_ns) - pts_ns);
         if (startup_done) startup_result.set_value(std::move(startup));
       }
       if (video) ctx->iso_recorder.push_packet(packet.get(), true);
@@ -1565,7 +1564,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     if (!startup_done) startup_result.set_value(std::nullopt);
     pending.close();
   });
-  if (wants_cushion() && startup_ready.wait_for(std::chrono::seconds(1)) == std::future_status::ready)
+  if (wants_cushion() && startup_ready.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready)
     live_latency = startup_ready.get();
   const uint64_t started_ns = os_gettime_ns();
 

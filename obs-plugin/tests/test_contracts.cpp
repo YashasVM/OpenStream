@@ -1133,18 +1133,29 @@ int main() {
 
   // Live latency: packets that piled up while the stream was opened do not count.
   {
-    openstream::LiveLatency latency;
-    for (int n = 0; n < 15; ++n) check(!latency.add(n % 2, 100'000, 5'000 - n * 300));
-    for (int n = 0; n < 8; ++n) {
-      check(!latency.add(true, 30'000'000, n == 3 ? 900 : 100 + n));
-      check(!latency.add(false, 0, 40 + n % 3));
+    constexpr int64_t ms = 1'000'000;
+    for (const int64_t frame_ms : {16, 33}) {
+      openstream::LiveLatency latency;
+      // 20 frames are waiting. Reading takes 4 ms each, more for a keyframe.
+      for (int n = 0; n < 20; ++n) {
+        check(!latency.add(true, (150 + (20 - n) * (frame_ms - 4) + (n == 9 ? 12 : 0)) * ms));
+        latency.add(false, (120 + (20 - n) * (frame_ms - 4)) * ms);
+      }
+      int live = 0;
+      while (!latency.add(true, (150 + live * 7 % 5 * 3) * ms)) {
+        latency.add(false, (120 + live++ % 3) * ms);
+        check(live < 10);
+      }
+      check(std::llabs(latency.video() - 156 * ms) <= 6 * ms);
+      check(std::llabs(latency.audio() - 121 * ms) <= 2 * ms);
     }
-    check(latency.audio() == 41);
-    check(latency.add(true, 0, 108));
-    check(latency.video() == 105);
+    // A connection that never settles still starts.
+    openstream::LiveLatency unsteady;
+    int frames = 1;
+    while (!unsteady.add(true, frames % 2 * 90 * ms)) ++frames;
+    check(frames == 30);
 
     // The clock then keeps the known delays, although the first packets are late.
-    constexpr int64_t ms = 1'000'000;
     MediaClock clock;
     check(!clock.peek(1'000 * ms));
     clock.start(1'000 * ms, 9'060 * ms, 9'030 * ms);
