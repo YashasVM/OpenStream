@@ -33,7 +33,12 @@ internal class ObsPort(saved: Saved = Saved(), private val save: (Saved) -> Unit
     /** Connect was tapped, but the computer was not there yet. */
     @Volatile var looking = false
         private set
-    private var lookingFor: String? = null
+
+    /** The computer the person chose for it. Null means the last one used, or else the only one there. */
+    @Volatile var lookingFor: String? = null
+        private set
+    private var chosenBy = 0L
+    private var firstSeenAt: Long? = null
 
     val isOpen get() = state.open
     val lastComputer get() = state.lastComputer
@@ -63,10 +68,12 @@ internal class ObsPort(saved: Saved = Saved(), private val save: (Saved) -> Unit
 
     @Synchronized fun savePairing(link: String?) = change(state.copy(pairing = link))
 
-    /** Remembers the tap on Connect. Without a [computer], the last one used is meant. */
-    @Synchronized fun lookFor(computer: String?) {
+    /** Remembers the tap on Connect. A choice made by turning the dial counts from [chosenBy] on. */
+    @Synchronized fun lookFor(computer: String?, chosenBy: Long = 0L) {
         looking = true
         lookingFor = computer
+        this.chosenBy = chosenBy
+        firstSeenAt = null
     }
 
     @Synchronized fun found() {
@@ -75,10 +82,16 @@ internal class ObsPort(saved: Saved = Saved(), private val save: (Saved) -> Unit
     }
 
     /** The computer the remembered tap is waiting for, once it can be used. */
-    @Synchronized fun wanted(devices: List<DiscoveredObsDevice>): DiscoveredObsDevice? {
-        if (!looking) return null
-        val target = lookingFor ?: state.lastComputer
-        return devices.firstOrNull { (target == null || it.sourceInstanceId == target) && canUse(it) }
+    @Synchronized fun wanted(devices: List<DiscoveredObsDevice>, nowMs: Long): DiscoveredObsDevice? {
+        if (!looking || nowMs < chosenBy) return null
+        val usable = devices.filter(::canUse)
+        lookingFor?.let { chosen -> return usable.firstOrNull { it.sourceInstanceId == chosen } }
+        if (devices.isEmpty()) return null
+        val since = firstSeenAt ?: nowMs.also { firstSeenAt = it }
+        // The last one gets a moment to show up. After that a single other one will do,
+        // and with several the person chooses.
+        return usable.firstOrNull { it.sourceInstanceId == state.lastComputer }
+            ?: usable.singleOrNull()?.takeIf { nowMs - since >= PREFER_LAST_MS }
     }
 
     /** OBS accepted this phone. */
@@ -97,6 +110,7 @@ internal class ObsPort(saved: Saved = Saved(), private val save: (Saved) -> Unit
         !device.busy || state.let { it.stillHeld && it.lastComputer == device.sourceInstanceId }
 
     companion object {
+        const val PREFER_LAST_MS = 2_500L
         private const val OPEN = "obs_port_open"
         private const val LAST = "obs_last_computer"
         private const val HELD = "obs_last_computer_held"
