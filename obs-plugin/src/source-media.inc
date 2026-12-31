@@ -475,6 +475,89 @@ void external_mic_audio_capture_cb(void *param,
   }
 }
 
+#ifdef __linux__
+// Reads the phone's stream so that each frame is passed on as soon as it is
+// complete. FFmpeg alone holds it back for two frames: the demuxer until the next
+// one starts, and the parser until it has seen that one too. The parser would
+// join and split frames, but the phone puts exactly one into each PES packet.
+class LiveInput {
+ public:
+  ~LiveInput() {
+    if (outer_) av_freep(&outer_->buffer);
+    avio_context_free(&outer_);
+    avio_closep(&inner_);
+  }
+
+  int open(AVFormatContext *format_ctx, const char *url, AVDictionary **options) {
+    const int result = avio_open2(&inner_, url, AVIO_FLAG_READ, &format_ctx->interrupt_callback, options);
+    if (result < 0) return result;
+    constexpr int kBufferSize = 32 * 1024;
+    auto *buffer = static_cast<uint8_t *>(av_malloc(kBufferSize));
+    outer_ = buffer ? avio_alloc_context(buffer, kBufferSize, 0, this, read, nullptr, nullptr) : nullptr;
+    if (!outer_) {
+      av_free(buffer);
+      return AVERROR(ENOMEM);
+    }
+    format_ctx->pb = outer_;
+    format_ctx->flags |= AVFMT_FLAG_NOPARSE;
+    // The demuxer cuts longer frames in two and leaves joining them to the parser.
+    av_dict_set_int(options, "max_packet_size", 4 * 1024 * 1024, 0);
+    return 0;
+  }
+
+ private:
+  static int read(void *opaque, uint8_t *buffer, int size) {
+    auto &self = *static_cast<LiveInput *>(opaque);
+    while (self.taken_ == self.ready_.size()) {
+      self.ready_.clear();
+      self.taken_ = 0;
+      uint8_t received[2048];
+      const int result = avio_read_partial(self.inner_, received, sizeof received);
+      if (result <= 0) return result ? result : AVERROR_EOF;
+      self.frame_ends_.process(received, static_cast<size_t>(result), self.ready_);
+    }
+    const size_t count = std::min(static_cast<size_t>(size), self.ready_.size() - self.taken_);
+    std::memcpy(buffer, self.ready_.data() + self.taken_, count);
+    self.taken_ += count;
+    return static_cast<int>(count);
+  }
+
+  AVIOContext *inner_ = nullptr;
+  AVIOContext *outer_ = nullptr;
+  openstream::TsFrameEnds frame_ends_;
+  std::vector<uint8_t> ready_;
+  size_t taken_ = 0;
+};
+#endif
+
+// Sets the keyframe flag of whole frames, which FFmpeg's parser does otherwise.
+class KeyframeMarker {
+ public:
+  explicit KeyframeMarker(const AVCodecParameters *params)
+      : parser_(av_parser_init(params->codec_id)), codec_(avcodec_alloc_context3(nullptr)) {
+    if (!parser_ || !codec_ || avcodec_parameters_to_context(codec_.get(), params) < 0) {
+      av_parser_close(parser_);
+      parser_ = nullptr;
+    } else {
+      parser_->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    }
+  }
+  ~KeyframeMarker() { av_parser_close(parser_); }
+
+  void mark(AVPacket *packet) {
+    if (!parser_) return;
+    uint8_t *data = nullptr;
+    int size = 0;
+    av_parser_parse2(parser_, codec_.get(), &data, &size, packet->data, packet->size, packet->pts, packet->dts, 0);
+    if (parser_->key_frame == 1 || (parser_->key_frame < 0 && parser_->pict_type == AV_PICTURE_TYPE_I))
+      packet->flags |= AV_PKT_FLAG_KEY;
+  }
+
+ private:
+  AVCodecParserContext *parser_;
+  CodecContextPtr codec_;
+};
+
 bool open_video_decoder(AVFormatContext *format_ctx,
                         int *video_stream_index,
                         CodecContextPtr *decoder_ctx,
@@ -545,6 +628,9 @@ bool open_video_decoder(AVFormatContext *format_ctx,
           codec_ctx->thread_type = FF_THREAD_SLICE;
           codec_ctx->err_recognition |= AV_EF_CAREFUL | AV_EF_BITSTREAM | AV_EF_BUFFER;
           codec_ctx->error_concealment = FF_EC_GUESS_MVS | FF_EC_DEBLOCK;
+#ifdef __linux__
+          codec_ctx->extra_hw_frames = openstream::CameraPicture::kHeldSurfaces;
+#endif
           if (avcodec_open2(codec_ctx.get(), decoder, nullptr) == 0) {
             hw_state->hw_active = true;
             blog(LOG_INFO,
@@ -634,20 +720,17 @@ std::optional<int64_t> source_timestamp_ns(const AVFrame *frame,
   return av_rescale_q(timestamp, time_base, AVRational{1, 1'000'000'000});
 }
 
-bool output_decoded_frame(OpenStreamSource *ctx,
+// Checks a frame before it is shown at shown_ns. Its pixels may still be on the GPU.
+bool accept_decoded_frame(OpenStreamSource *ctx,
                           AVCodecContext *decoder_ctx,
-                          AVFrame *decoded_frame,
-                          uint64_t timestamp_ns,
-                          SwsContextPtr *sws_ctx,
-                          std::vector<uint8_t> *bgra_buffer) {
+                          const AVFrame *decoded_frame,
+                          uint64_t shown_ns) {
   if (decoded_frame->width <= 0 || decoded_frame->height <= 0) {
     return false;
   }
 
   const int width = decoded_frame->width;
   const int height = decoded_frame->height;
-  const AVPixelFormat source_format =
-      static_cast<AVPixelFormat>(decoded_frame->format);
 
   if (ctx->last_decoded_width != width || ctx->last_decoded_height != height) {
     if (ctx->last_decoded_width > 0 && ctx->last_decoded_height > 0) {
@@ -678,7 +761,7 @@ bool output_decoded_frame(OpenStreamSource *ctx,
         if (base >= 0.0 && ((mean_y - base) >= 30.0 || (base < 220.0 && mean_y >= 235.0))) {
           uint64_t expected = 0;
           ctx->mic_sync_video_ns.compare_exchange_strong(
-              expected, os_gettime_ns(), std::memory_order_acq_rel);
+              expected, shown_ns, std::memory_order_acq_rel);
         }
       }
     }
@@ -698,6 +781,21 @@ bool output_decoded_frame(OpenStreamSource *ctx,
       }
     }
   }
+  return true;
+}
+
+bool output_decoded_frame(OpenStreamSource *ctx,
+                          AVCodecContext *decoder_ctx,
+                          AVFrame *decoded_frame,
+                          uint64_t timestamp_ns,
+                          SwsContextPtr *sws_ctx,
+                          std::vector<uint8_t> *bgra_buffer) {
+  if (!accept_decoded_frame(ctx, decoder_ctx, decoded_frame, os_gettime_ns())) return false;
+
+  const int width = decoded_frame->width;
+  const int height = decoded_frame->height;
+  const AVPixelFormat source_format =
+      static_cast<AVPixelFormat>(decoded_frame->format);
 
   const bool can_output_i420 =
       (source_format == AV_PIX_FMT_YUV420P || source_format == AV_PIX_FMT_YUVJ420P) &&
@@ -833,19 +931,21 @@ bool output_decoded_frame(OpenStreamSource *ctx,
   return true;
 }
 
+bool preview_thumbnail_due(const OpenStreamSource *ctx, uint64_t now_ns) {
+  if (now_ns > ctx->preview_requested_until_ns.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  constexpr uint64_t kPreviewMinIntervalNs = 200'000'000ULL;  // ~5 FPS max
+  return ctx->last_preview_capture_ns == 0 ||
+         now_ns - ctx->last_preview_capture_ns >= kPreviewMinIntervalNs;
+}
+
 void maybe_capture_preview_thumbnail(OpenStreamSource *ctx,
                                      const AVFrame *decoded_frame,
                                      SwsContextPtr *preview_sws_ctx) {
   if (!ctx || !decoded_frame || !preview_sws_ctx) return;
   const uint64_t now_ns = os_gettime_ns();
-  if (now_ns > ctx->preview_requested_until_ns.load(std::memory_order_relaxed)) {
-    return;
-  }
-  constexpr uint64_t kPreviewMinIntervalNs = 200'000'000ULL;  // ~5 FPS max
-  if (ctx->last_preview_capture_ns != 0 &&
-      now_ns - ctx->last_preview_capture_ns < kPreviewMinIntervalNs) {
-    return;
-  }
+  if (!preview_thumbnail_due(ctx, now_ns)) return;
   const int src_w = decoded_frame->width;
   const int src_h = decoded_frame->height;
   const AVPixelFormat src_fmt = static_cast<AVPixelFormat>(decoded_frame->format);
@@ -1006,6 +1106,16 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     }
   }
   uint64_t arrival_ns = 0, delay_ns = 0;
+  // Pictures that OBS draws straight from the decoder are decoded this long before
+  // they are due, so that a late packet or a slow moment does not make them late.
+  constexpr uint64_t kCushionNs = 100'000'000ULL;
+  uint64_t cushion_ns = 0;
+  uint64_t audio_resume_ns = 0;
+  bool opening = false;  // The packet arrived before decoding started.
+  std::optional<openstream::LiveLatency> live_latency;
+  // Ten bits per sample means HDR, which OBS's async video handles.
+  bool can_share = video_params && (video_params->format == AV_PIX_FMT_NONE ||
+                                    av_pix_fmt_desc_get(static_cast<AVPixelFormat>(video_params->format))->comp[0].depth == 8);
   // How far decoding is behind the packet being played.
   uint64_t deadline_ns = 0;
   const auto playback_lag_ns = [&] {
@@ -1026,11 +1136,23 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     if (now_ns > delay_ns && now_ns - delay_ns > arrival_ns) {
       arrival_ns = now_ns - delay_ns;
     }
+    if (live_latency) {
+      // The first packets waited while the stream was opened. Starting the clock
+      // at their arrival would keep that wait for the whole session.
+      media_clock.start(*pts, live_latency->video(), live_latency->audio());
+      live_latency.reset();
+    }
+    if (cushion_ns && opening) {
+      // Of what piled up, use only what can still be on time. The clock would
+      // take the rest for a stream that is running late.
+      const auto due_ns = media_clock.peek(*pts);
+      if (due_ns && MediaClock::present(*due_ns, delay_ns + cushion_ns) < now_ns) return std::nullopt;
+    }
     bool gap = false;
     const auto mapped = media_clock.map(*pts, arrival_ns, &gap, kind);
     if (gap) blog(LOG_WARNING, "[OpenStream] Media timestamp discontinuity");
     if (!mapped) return std::nullopt;
-    return MediaClock::present(*mapped, delay_ns);
+    return MediaClock::present(*mapped, delay_ns + cushion_ns);
   };
   BufferRefPtr cached_hw_frames_ctx(nullptr);
   std::unique_ptr<AVPixelFormat, decltype(&av_free)> cached_formats(nullptr, av_free);
@@ -1154,8 +1276,15 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       }
 
       const uint64_t lag_ns = playback_lag_ns();
+      std::optional<openstream::CameraPicture::Frame> shared;
+      if (cushion_ns) {
+        shared = ctx->picture.share(frame.get(), obs_colorspace_for_frame(frame.get()),
+                                    obs_range_for_frame(frame.get(), AV_PIX_FMT_NV12));
+        can_share = shared.has_value();
+      }
       // Microphone calibration looks for a flash that may last only one frame.
-      if (!video_load.show_frame(source_timestamp_ns(frame.get(), video_time_base).value_or(-1),
+      if (!shared &&
+          !video_load.show_frame(source_timestamp_ns(frame.get(), video_time_base).value_or(-1),
                                  os_gettime_ns(), lag_ns, canvas_frame_period_ns.load()) &&
           !ctx->mic_sync_active.load(std::memory_order_acquire)) {
         av_frame_unref(frame.get());
@@ -1163,9 +1292,12 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       }
 
       AVFrame *frame_to_output = frame.get();
-      if (frame->hw_frames_ctx != nullptr ||
-          (video_hw_state && video_hw_state->hw_active && video_hw_state->hw_negotiated &&
-           frame->format == video_hw_state->hw_pix_fmt)) {
+      const bool pixels_needed = !shared || preview_thumbnail_due(ctx, os_gettime_ns()) ||
+                                 ctx->mic_sync_active.load(std::memory_order_acquire);
+      if (pixels_needed &&
+          (frame->hw_frames_ctx != nullptr ||
+           (video_hw_state && video_hw_state->hw_active && video_hw_state->hw_negotiated &&
+            frame->format == video_hw_state->hw_pix_fmt))) {
         const AVPixelFormat transfer_fmt = select_hw_transfer_format(frame.get());
         int transfer_res = AVERROR(EINVAL);
         if (transfer_fmt != AV_PIX_FMT_NONE) {
@@ -1226,18 +1358,29 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         }
         out_timestamp_ns = nudged;
       }
-      obs_source_set_async_unbuffered(
-          ctx->source, !smooth_playout.on_frame(now_ns, out_timestamp_ns));
-      if (output_decoded_frame(ctx,
-                               video_decoder_ctx,
-                               frame_to_output,
-                               out_timestamp_ns,
-                               &sws_ctx,
-                               &bgra_buffer)) {
-        maybe_capture_preview_thumbnail(ctx, frame_to_output, &preview_sws_ctx);
+      bool output = false;
+      if (shared) {
+        output = accept_decoded_frame(ctx, video_decoder_ctx, frame_to_output, out_timestamp_ns);
+        if (output) {
+          ctx->picture.show(std::move(*shared), out_timestamp_ns);
+          if (ctx->frames_output++ == 0)
+            blog(LOG_INFO, "[OpenStream] OBS draws the decoder's pictures without copying them");
+        }
+      } else {
+        obs_source_set_async_unbuffered(
+            ctx->source, !smooth_playout.on_frame(now_ns, out_timestamp_ns));
+        output = output_decoded_frame(ctx,
+                                      video_decoder_ctx,
+                                      frame_to_output,
+                                      out_timestamp_ns,
+                                      &sws_ctx,
+                                      &bgra_buffer);
+      }
+      if (output) {
+        if (pixels_needed) maybe_capture_preview_thumbnail(ctx, frame_to_output, &preview_sws_ctx);
         last_video_out_ns = out_timestamp_ns;
         ++video_frames_output;
-        const auto device = frame_to_output == sw_frame.get() && video_hw_state
+        const auto device = (shared || frame_to_output == sw_frame.get()) && video_hw_state
                                 ? video_hw_state->hw_device_type : AV_HWDEVICE_TYPE_NONE;
         if (video_frames_output == 1 || device != reported_device) {
           reported_device = device;
@@ -1289,7 +1432,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
           static_cast<uint64_t>(audio_frame->nb_samples) * 1'000'000'000ULL /
           static_cast<uint64_t>(sample_rate);
       const auto fallback_ns = MediaClock::next_untimed_audio_ns(
-          audio_clock_ns, now_ns, arrival_ns + delay_ns);
+          audio_clock_ns, now_ns + cushion_ns, arrival_ns + delay_ns + cushion_ns);
       const auto timestamp = presentation(audio_frame.get(), audio_time_base,
                                           MediaClock::Stream::Audio, fallback_ns);
       if (!timestamp) {
@@ -1297,7 +1440,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         continue;
       }
       const uint64_t out_audio_ns = *timestamp;
-      if (last_audio_out_ns != 0 && out_audio_ns <= last_audio_out_ns) {
+      if ((last_audio_out_ns != 0 && out_audio_ns <= last_audio_out_ns) || out_audio_ns < audio_resume_ns) {
         av_frame_unref(audio_frame.get());
         continue;
       }
@@ -1334,6 +1477,10 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     return AVERROR_EXIT;
   };
 
+  const auto wants_cushion = [&] {
+    return can_share && ctx->picture.available() && video_hw_state && video_hw_state->hw_active &&
+           video_hw_state->hw_device_type == AV_HWDEVICE_TYPE_VAAPI;
+  };
   const auto stopped = [&] {
     return ctx->stop_requested.load() || ctx->renegotiate_requested.load();
   };
@@ -1352,10 +1499,17 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   }
   // Only ingress may block in FFmpeg. Keep ISO and capture measurements at
   // arrival while the decoder independently waits for the next A/V deadline.
+  std::promise<std::optional<openstream::LiveLatency>> startup_result;
+  auto startup_ready = startup_result.get_future();
   std::thread ingress([&, packet = std::move(packet)]() mutable {
+    std::optional<KeyframeMarker> keyframes;
+    if (video_params && (format_ctx->flags & AVFMT_FLAG_NOPARSE)) keyframes.emplace(video_params.get());
+    openstream::LiveLatency startup;
+    bool startup_done = false;
     uint64_t last_measurement_ns = 0;
     double measured_ms = 0;
     while (!stopped()) {
+      const uint64_t read_ns = os_gettime_ns();
       const int read_result = av_read_frame(format_ctx, packet.get());
       if (read_result == AVERROR(EAGAIN)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1371,6 +1525,13 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       if (!video && packet->stream_index != audio_stream_index) {
         av_packet_unref(packet.get());
         continue;
+      }
+      if (video && keyframes) keyframes->mark(packet.get());
+      if (!startup_done && packet->pts != AV_NOPTS_VALUE) {
+        const int64_t pts_ns = av_rescale_q(packet->pts, video ? video_time_base : audio_time_base,
+                                            AVRational{1, 1'000'000'000});
+        startup_done = startup.add(video, received_ns - read_ns, static_cast<int64_t>(received_ns) - pts_ns);
+        if (startup_done) startup_result.set_value(std::move(startup));
       }
       if (video) ctx->iso_recorder.push_packet(packet.get(), true);
       else ctx->iso_recorder.push_packet(packet.get(), false);
@@ -1401,15 +1562,27 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         break;
       }
     }
+    if (!startup_done) startup_result.set_value(std::nullopt);
     pending.close();
   });
+  if (wants_cushion() && startup_ready.wait_for(std::chrono::seconds(1)) == std::future_status::ready)
+    live_latency = startup_ready.get();
+  const uint64_t started_ns = os_gettime_ns();
 
   while (auto ready = pending.take(os_gettime_ns)) {
     packet = std::move(ready->packet);
     arrival_ns = ready->arrival_ns;
     delay_ns = ready->delay_ns;
-    deadline_ns = arrival_ns + delay_ns;
+    opening = arrival_ns < started_ns;
+    // Decoding is not behind because of packets that piled up before it started.
+    deadline_ns = std::max(arrival_ns + delay_ns, started_ns);
     ctx->applied_delay_ns = delay_ns;
+    if (wants_cushion() != (cushion_ns != 0)) {
+      cushion_ns = cushion_ns ? 0 : kCushionNs;
+      // OBS joins sound that moves by less than 70 ms to the sound before it, which
+      // would leave it out of step with the picture. A gap makes it follow.
+      if (audio_clock_ns) audio_resume_ns = audio_clock_ns + 75'000'000ULL;
+    }
     if (video_decoder_ctx && packet->stream_index == video_stream_index) {
       const bool preview_wanted =
           os_gettime_ns() <=

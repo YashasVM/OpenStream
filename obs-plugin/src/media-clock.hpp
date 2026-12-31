@@ -73,6 +73,22 @@ class MediaClock {
     return candidate;
   }
 
+  // Starts from known delays (arrival minus source time) instead of from the
+  // first frame that happens to be mapped. The slower stream sets the pace.
+  void start(int64_t source_ns, int64_t video_latency_ns, int64_t audio_latency_ns) {
+    const int64_t latency_ns = std::max(video_latency_ns, audio_latency_ns);
+    reanchor(source_ns, static_cast<uint64_t>(source_ns + latency_ns));
+    gap_count_ = 0;
+    stream_lead_ns_[1] = static_cast<uint64_t>(latency_ns - video_latency_ns);
+    stream_lead_ns_[2] = static_cast<uint64_t>(latency_ns - audio_latency_ns);
+    stream_seen_.fill(true);
+  }
+
+  // Where a frame belongs, without judging whether the stream is on time.
+  std::optional<uint64_t> peek(int64_t source_ns) const {
+    return source_origin_ns_ ? compute_mapped(source_ns) : std::nullopt;
+  }
+
   std::optional<uint64_t> map(int64_t source_ns, uint64_t obs_now_ns,
                               bool *discontinuity_out = nullptr,
                               Stream stream = Stream::Generic) {

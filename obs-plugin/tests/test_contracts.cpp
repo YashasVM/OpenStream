@@ -7,6 +7,9 @@
 #include "../src/smooth-playout.hpp"
 #include "../src/video-load.hpp"
 #include "../src/camera-sync.hpp"
+#include "../src/frame-queue.hpp"
+#include "../src/live-latency.hpp"
+#include "../src/ts-frame-ends.hpp"
 #include "../src/playback-queue.hpp"
 #include "../src/vendor-request-gate.hpp"
 #include "contract_helpers.hpp"
@@ -1085,6 +1088,137 @@ int main() {
     check(shown_per_second(50, 30, true) >= 29);
     check(shown_per_second(60, 30, true) >= 29);
     check(shown_per_second(60, 25, true) >= 24);
+  }
+
+  // Frame ends: an empty start packet follows each video frame.
+  {
+    using Bytes = std::vector<uint8_t>;
+    // One TS packet of payload, the rest padded. Counts continue per PID.
+    int counters[2] = {14, 5};
+    const auto packet = [&](bool video, bool start, std::size_t payload, bool pcr = false) {
+      Bytes p(188, 0xff);
+      p[0] = 0x47;
+      p[1] = start ? 0x41 : 0x01;
+      p[2] = video ? 0x00 : 0x01;
+      const std::size_t adaptation = 184 - payload;
+      p[3] = uint8_t((adaptation ? 0x30 : 0x10) | (counters[video]++ & 0x0f));
+      if (adaptation) p[4] = uint8_t(adaptation - 1);
+      if (adaptation > 1) p[5] = pcr ? 0x10 : 0;
+      if (start) std::copy_n(std::begin({0, 0, 1, video ? 0xe0 : 0xc0}), 4, p.end() - std::ptrdiff_t(payload));
+      return p;
+    };
+    Bytes in, expected, out;
+    std::vector<int> counts;
+    const auto add = [&](const Bytes &p) { in.insert(in.end(), p.begin(), p.end()); };
+    add(packet(false, true, 100));       // Sound is left alone.
+    add(packet(true, true, 176, true));  // A clock is not padding.
+    add(packet(true, false, 184));
+    add(packet(true, false, 60));        // End of the first frame.
+    add(packet(true, true, 184));
+    add(packet(true, false, 183));       // End of the second, with one byte of padding.
+    add(packet(true, true, 184));        // Fills its packet, so its end is not known.
+    add(packet(true, true, 184));
+    for (std::size_t step : {std::size_t{188}, std::size_t{1316}, std::size_t{61}}) {
+      openstream::TsFrameEnds ends;
+      out.clear();
+      for (std::size_t at = 0; at < in.size(); at += step) ends.process(&in[at], std::min(step, in.size() - at), out);
+      check(out.size() == in.size() + 2 * 188);
+      check(std::equal(in.begin(), in.begin() + 4 * 188, out.begin()));
+      check(out[4 * 188 + 1] == 0x41 && out[4 * 188 + 4] == 174);
+      check(Bytes(&out[5 * 188 - 9], &out[5 * 188]) == Bytes({0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0}));
+      for (std::size_t n = 2, count = 5; n < out.size() / 188; ++n) check((out[n * 188 + 3] & 0x0f) == (++count & 0x0f));
+    }
+  }
+
+  // Live latency: packets that piled up while the stream was opened do not count.
+  {
+    openstream::LiveLatency latency;
+    for (int n = 0; n < 15; ++n) check(!latency.add(n % 2, 100'000, 5'000 - n * 300));
+    for (int n = 0; n < 8; ++n) {
+      check(!latency.add(true, 30'000'000, n == 3 ? 900 : 100 + n));
+      check(!latency.add(false, 0, 40 + n % 3));
+    }
+    check(latency.audio() == 41);
+    check(latency.add(true, 0, 108));
+    check(latency.video() == 105);
+
+    // The clock then keeps the known delays, although the first packets are late.
+    constexpr int64_t ms = 1'000'000;
+    MediaClock clock;
+    check(!clock.peek(1'000 * ms));
+    clock.start(1'000 * ms, 9'060 * ms, 9'030 * ms);
+    check(clock.peek(700 * ms) == uint64_t(9'760 * ms));
+    uint64_t farthest = 0;
+    for (int n = 1; n < 3'000; ++n) {
+      const int64_t pts = 1'000 * ms + n * 10 * ms;
+      const bool video = n % 3 == 0;
+      const uint64_t arrival = uint64_t(std::max(pts + (video ? 9'060 : 9'030) * ms, 10'500 * ms));
+      const auto shown = clock.map(pts, arrival, nullptr, video ? MediaClock::Stream::Video : MediaClock::Stream::Audio);
+      if (shown) farthest = std::max(farthest, uint64_t(std::llabs(int64_t(*shown) - (pts + 9'060 * ms))));
+      if (n > 50) check(shown.has_value());
+    }
+    check(farthest < 10 * ms);
+  }
+
+  // Frame queue: every OBS frame gets the camera frame that belongs to it.
+  {
+    constexpr int64_t ms = 1'000'000;
+    struct Result { int repeats = 0, skips = 0, longest = 0; int64_t farthest = 0; };
+    // Frames are ready early_ms before their time, which jitters by up to 4 ms.
+    const auto play = [&](double camera_fps, double canvas_fps, double phase_ms, int64_t early_ms = 45) {
+      constexpr int seconds = 60;
+      openstream::FrameQueue<int> queue;
+      const auto period = static_cast<uint64_t>(1e9 / canvas_fps);
+      const auto time_of = [&](int n) {
+        return int64_t(5e9 + phase_ms * ms + n * 1e9 / camera_fps) + (n * 7 % 5 - 2) * 2 * ms;
+      };
+      Result result;
+      int sent = 0, last = -1, held = 0;
+      for (int64_t tick = 5'000 * ms; tick < (5'000 + seconds * 1000) * ms; tick += int64_t(period)) {
+        for (; time_of(sent) - early_ms * ms <= tick; ++sent) queue.push(sent, uint64_t(time_of(sent)));
+        const auto frame = queue.take(uint64_t(tick), period);
+        if (tick < 6'000 * ms) {
+          last = frame.value_or(last);
+          continue;
+        }
+        held = frame ? 1 : held + 1;
+        result.longest = std::max(result.longest, held);
+        if (!frame) {
+          ++result.repeats;
+          continue;
+        }
+        check(*frame > last);
+        result.skips += *frame - last - 1;
+        last = *frame;
+        result.farthest = std::max<int64_t>(result.farthest, std::llabs(time_of(last) - tick));
+      }
+      return result;
+    };
+    for (double phase = 0; phase < 34; phase += 1.5) {
+      const Result same = play(30, 30, phase);
+      check(same.repeats == 0 && same.skips == 0 && same.farthest <= 26 * ms);
+      const Result half = play(60, 30, phase);
+      check(half.repeats == 0 && std::abs(half.skips - 59 * 30) <= 1);
+      const Result early = play(60, 30, phase, 120);
+      check(early.repeats == 0 && std::abs(early.skips - 59 * 30) <= 1);
+      const Result twice = play(30, 60, phase);
+      check(twice.skips == 0 && twice.longest == 2);
+    }
+    // Clocks that differ: only the repeats or skips that cannot be avoided.
+    const Result slower = play(29.97, 30, 5);
+    check(slower.repeats >= 1 && slower.repeats <= 3 && slower.skips == 0);
+    const Result faster = play(30.03, 30, 5);
+    check(faster.skips >= 1 && faster.skips <= 3 && faster.repeats == 0);
+
+    // After a stall the newest due frame is shown, and the ones before it are gone.
+    openstream::FrameQueue<int> queue;
+    for (int n = 0; n < 6; ++n) queue.push(n, uint64_t(1'000 + n * 33) * ms);
+    check(queue.take(2'000 * ms, 33 * ms) == 5);
+    check(!queue.take(2'033 * ms, 33 * ms));
+    // Frames far too early are shown in order rather than piling up.
+    for (int n = 10; n < 30; ++n) queue.push(n, uint64_t(9'000 + n * 33) * ms);
+    check(queue.take(2'066 * ms, 33 * ms) == 30 - int(queue.kMaxFrames));
+    check(!queue.take(2'100 * ms, 33 * ms));
   }
 
   // Video load: while decoding is late the picture moves, but costs less.

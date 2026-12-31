@@ -6,6 +6,7 @@ struct OpenStreamSource {
   std::atomic<double> srt_transport_ms{0};
   std::atomic<uint64_t> applied_delay_ns{0};
   obs_source_t *source = nullptr;
+  openstream::CameraPicture picture;
   std::string srt_url;
   std::string device_name;
   std::string phone_target_hint;
@@ -139,6 +140,11 @@ struct OpenStreamSource {
   uint64_t preview_generation = 0;
   uint64_t last_preview_capture_ns = 0;
 };
+
+void clear_picture(OpenStreamSource *ctx) {
+  obs_source_output_video(ctx->source, nullptr);
+  ctx->picture.clear();
+}
 
 // Context registry with UAF mitigation (see comment at forward declaration).
 // The map holds shared ownership so a lookup can keep the source alive across
@@ -460,7 +466,7 @@ bool apply_mic_only_profile(OpenStreamSource *ctx, const std::string &host, int 
       json_bool_value(response_body, "micOnly").value_or(audio_only) == audio_only;
   if (applied) {
     if (audio_only && ctx && ctx->source) {
-      obs_source_output_video(ctx->source, nullptr);
+      clear_picture(ctx);
     }
     if (trigger_renegotiate && ctx) {
       ctx->request_renegotiation();
