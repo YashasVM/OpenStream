@@ -119,6 +119,7 @@ class IsoRecorder {
 
   static constexpr size_t kMaxQueuedPackets = 512;
   static constexpr size_t kMaxQueuedBytes = 32 * 1024 * 1024;
+  static constexpr int64_t kMaxBackwardTimestampJumpUs = -1'000'000LL;
 
   mutable std::mutex mutex_;
   std::condition_variable cv_;
@@ -144,6 +145,7 @@ class IsoRecorder {
   uint64_t generation_ = 0;
   uint64_t session_id_ = 0;
   int segment_index_ = 0;
+  bool drop_until_keyframe_ = false;
 
   StreamTemplate stream_template_;
   std::deque<QueuedPacket> queue_;
@@ -161,6 +163,7 @@ class IsoRecorder {
   uint64_t prior_segments_duration_ms_ = 0;
   int64_t last_out_video_dts_ = kNoPts;
   int64_t last_out_audio_dts_ = kNoPts;
+  int64_t last_raw_video_dts_us_ = kNoPts;
   std::string active_output_path_;
   IsoTimestampRebaser rebaser_;
   VideoStreamParams local_video_params_;

@@ -1,6 +1,7 @@
 #include "iso-recorder.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -25,12 +26,6 @@ namespace {
 
 std::mutex g_active_paths_mutex;
 std::set<std::string> g_active_iso_paths;
-
-void register_active_path(const std::string &path) {
-  if (path.empty()) return;
-  std::lock_guard<std::mutex> lock(g_active_paths_mutex);
-  g_active_iso_paths.insert(path);
-}
 
 void unregister_active_path(const std::string &path) {
   if (path.empty()) return;
@@ -86,18 +81,28 @@ std::string make_unique_output_path(const std::string &output_dir,
   const std::string base_name =
       format_iso_filename(camera_label, session_stamp, container, segment_index);
   fs::path candidate = base_dir / base_name;
+  std::lock_guard<std::mutex> lock(g_active_paths_mutex);
   std::error_code ec;
-  if (!fs::exists(candidate, ec)) {
-    return candidate.string();
+  auto claim = [&](const fs::path &p) -> std::string {
+    const std::string s = p.string();
+    if (g_active_iso_paths.count(s) == 0 && !fs::exists(p, ec)) {
+      g_active_iso_paths.insert(s);
+      return s;
+    }
+    return {};
+  };
+  if (auto claimed = claim(candidate); !claimed.empty()) {
+    return claimed;
   }
   const std::string ext = "." + normalize_container(container);
   const std::string stem = candidate.stem().string();
   for (int suffix = 2; suffix <= 999; ++suffix) {
-    fs::path alt = base_dir / (stem + "_" + std::to_string(suffix) + ext);
-    if (!fs::exists(alt, ec)) {
-      return alt.string();
+    if (auto claimed = claim(base_dir / (stem + "_" + std::to_string(suffix) + ext));
+        !claimed.empty()) {
+      return claimed;
     }
   }
+  g_active_iso_paths.insert(candidate.string());
   return candidate.string();
 }
 
@@ -202,6 +207,7 @@ bool IsoRecorder::start(const OpenStreamIsoRecordConfig &config,
   camera_label_ = camera_label.empty() ? "Camera" : camera_label;
   session_stamp_ = current_timestamp_stamp();
   segment_index_ = 0;
+  drop_until_keyframe_ = false;
   last_error_.clear();
   current_file_.clear();
   clear_queue_locked();
@@ -224,6 +230,7 @@ void IsoRecorder::stop() {
     return;
   }
   waiting_for_keyframe_.store(false, std::memory_order_release);
+  drop_until_keyframe_ = false;
   config_.timeline.reset();
   ++generation_;
   cv_.notify_one();
@@ -235,6 +242,7 @@ void IsoRecorder::shutdown() {
     std::lock_guard<std::mutex> lock(mutex_);
     armed_.store(false, std::memory_order_release);
     waiting_for_keyframe_.store(false, std::memory_order_release);
+    drop_until_keyframe_ = false;
     config_.timeline.reset();
     shutdown_requested_ = true;
     ++generation_;
@@ -254,6 +262,7 @@ void IsoRecorder::shutdown() {
 void IsoRecorder::on_stream_opened(const AVStream *video_stream,
                                    const AVStream *audio_stream) {
   std::lock_guard<std::mutex> lock(mutex_);
+  drop_until_keyframe_ = false;
   stream_template_.clear();
   fallback_video_width_.store(0, std::memory_order_release);
   fallback_video_height_.store(0, std::memory_order_release);
@@ -304,6 +313,7 @@ void IsoRecorder::on_stream_opened(const AVStream *video_stream,
 void IsoRecorder::on_stream_closed() {
   std::lock_guard<std::mutex> lock(mutex_);
   stream_template_.clear();
+  drop_until_keyframe_ = false;
   fallback_video_width_.store(0, std::memory_order_release);
   fallback_video_height_.store(0, std::memory_order_release);
   fallback_audio_sample_rate_.store(0, std::memory_order_release);
@@ -331,9 +341,6 @@ void IsoRecorder::push_packet(const AVPacket *packet, bool is_video) {
   if (!packet || !armed_.load(std::memory_order_acquire)) {
     return;
   }
-  if ((packet->flags & AV_PKT_FLAG_CORRUPT) != 0) {
-    return;
-  }
   std::lock_guard<std::mutex> lock(mutex_);
   if (!armed_.load(std::memory_order_relaxed) || !stream_template_.valid) {
     return;
@@ -341,23 +348,36 @@ void IsoRecorder::push_packet(const AVPacket *packet, bool is_video) {
   if (!is_video && !config_.include_audio) {
     return;
   }
+  if ((packet->flags & AV_PKT_FLAG_CORRUPT) != 0) {
+    if (is_video) drop_until_keyframe_ = true;
+    return;
+  }
+  const bool is_key = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+  if (is_video && drop_until_keyframe_ && !is_key) {
+    dropped_packets_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
   const size_t pkt_size = packet->size > 0 ? static_cast<size_t>(packet->size) : 0;
   if (queue_.size() >= kMaxQueuedPackets ||
       queued_bytes_ + pkt_size > kMaxQueuedBytes) {
     dropped_packets_.fetch_add(1, std::memory_order_relaxed);
+    if (is_video) drop_until_keyframe_ = true;
     return;
   }
   AVPacket *cloned = av_packet_alloc();
   if (!cloned) {
     dropped_packets_.fetch_add(1, std::memory_order_relaxed);
+    if (is_video) drop_until_keyframe_ = true;
     return;
   }
   if (av_packet_ref(cloned, packet) < 0) {
     av_packet_free(&cloned);
     dropped_packets_.fetch_add(1, std::memory_order_relaxed);
+    if (is_video) drop_until_keyframe_ = true;
     return;
   }
-  const auto offset_us = config_.timeline && is_video && (packet->flags & AV_PKT_FLAG_KEY)
+  if (is_video && is_key) drop_until_keyframe_ = false;
+  const auto offset_us = config_.timeline && is_video && is_key
                              ? config_.timeline->elapsed(SessionClock::now()) : 0;
   queue_.push_back(QueuedPacket{cloned, is_video, generation_, offset_us});
   queued_bytes_ += pkt_size;
@@ -465,7 +485,7 @@ void IsoRecorder::init_writer_params_from_template(const StreamTemplate &tmpl) {
 void IsoRecorder::close_output_file_writer(bool increment_segment_if_written) {
   int trailer_result = 0;
   int close_result = 0;
-  const bool had_packets = rebaser_.is_anchored();
+  bool had_packets = rebaser_.is_anchored();
   const std::string closed_path = active_output_path_;
 
   if (aac_bsf_) {
@@ -474,8 +494,12 @@ void IsoRecorder::close_output_file_writer(bool increment_segment_if_written) {
   }
   if (out_ctx_) {
     if (had_packets) {
-      prior_segments_duration_ms_ += rebaser_.duration_ms();
       trailer_result = av_write_trailer(out_ctx_);
+      had_packets = out_video_index_ >= 0 &&
+                    out_ctx_->streams[out_video_index_]->nb_frames > 0;
+      if (had_packets) {
+        prior_segments_duration_ms_ += rebaser_.duration_ms();
+      }
     }
     if (out_ctx_->oformat && !(out_ctx_->oformat->flags & AVFMT_NOFILE) &&
         out_ctx_->pb) {
@@ -525,6 +549,7 @@ void IsoRecorder::close_output_file_writer(bool increment_segment_if_written) {
   active_generation_ = 0;
   last_out_video_dts_ = kNoPts;
   last_out_audio_dts_ = kNoPts;
+  last_raw_video_dts_us_ = kNoPts;
   rebaser_.reset();
 }
 
@@ -567,6 +592,7 @@ bool IsoRecorder::open_output_file_locked_writer(
     if (remove_output) {
       remove_file_quietly(output_path);
     }
+    unregister_active_path(output_path);
     open_backoff_.record_failure(steady_now_ns());
     out_video_index_ = -1;
     out_audio_index_ = -1;
@@ -707,12 +733,12 @@ bool IsoRecorder::open_output_file_locked_writer(
   active_width_ = dims.width;
   active_height_ = dims.height;
   active_output_path_ = output_path;
+  last_raw_video_dts_us_ = kNoPts;
   open_backoff_.reset();
   pending_resolution_split_ = false;
   pending_audio_split_ = false;
   audio_wait_start_us_ = kNoPts;
   audio_wait_start_steady_ns_ = 0;
-  register_active_path(active_output_path_);
   rebaser_.reset();
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -774,6 +800,22 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
         local_audio_params_ = parsed;
       }
     }
+  }
+
+  const AVRational in_tb =
+      is_video ? AVRational{tmpl.video_tb_num, tmpl.video_tb_den}
+               : AVRational{tmpl.audio_tb_num, tmpl.audio_tb_den};
+  const int64_t pts_us = to_microseconds(pkt->pts, in_tb);
+  const int64_t dts_us = to_microseconds(pkt->dts, in_tb);
+  const int64_t raw_dts_us = (dts_us != kNoPts) ? dts_us : pts_us;
+
+  // Video backward timestamp jump (encoder reset / 33-bit wrap): start a new
+  // segment on the next keyframe instead of clamping frames 1 us apart.
+  if (is_video && out_ctx_ && rebaser_.is_anchored() && raw_dts_us != kNoPts &&
+      last_raw_video_dts_us_ != kNoPts &&
+      (raw_dts_us - last_raw_video_dts_us_) < kMaxBackwardTimestampJumpUs) {
+    close_output_file_writer(/*increment_segment_if_written=*/true);
+    waiting_for_keyframe_.store(true, std::memory_order_release);
   }
 
   // If the current segment opened video-only while audio parameters were still
@@ -852,9 +894,10 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
   }
 
   if (!out_ctx_) {
-    // Wait for a clean video keyframe with known dimensions and complete
-    // parameter sets before creating any file on disk.
-    if (!is_keyframe || !local_video_params_.is_ready_to_open()) {
+    // Wait for a clean, timed video keyframe with known dimensions and
+    // complete parameter sets before creating any file on disk.
+    if (!is_keyframe || raw_dts_us == kNoPts ||
+        !local_video_params_.is_ready_to_open()) {
       av_packet_free(&pkt);
       return;
     }
@@ -913,11 +956,14 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
     return;
   }
 
-  const AVRational in_tb =
-      is_video ? AVRational{tmpl.video_tb_num, tmpl.video_tb_den}
-               : AVRational{tmpl.audio_tb_num, tmpl.audio_tb_den};
-  const int64_t pts_us = to_microseconds(pkt->pts, in_tb);
-  const int64_t dts_us = to_microseconds(pkt->dts, in_tb);
+  // Ignore late old audio >1 s away from the new segment's video time (e.g.
+  // packets from before a backward timestamp jump arriving after the new IDR).
+  if (!is_video && last_out_audio_dts_ == kNoPts && raw_dts_us != kNoPts &&
+      last_raw_video_dts_us_ != kNoPts &&
+      std::abs(raw_dts_us - last_raw_video_dts_us_) > 1'000'000LL) {
+    av_packet_free(&pkt);
+    return;
+  }
   const auto rebased = is_video
                            ? rebaser_.rebase_video(pts_us, dts_us, is_keyframe)
                            : rebaser_.rebase_audio(pts_us, dts_us);
@@ -995,6 +1041,9 @@ void IsoRecorder::write_packet_writer(AVPacket *pkt, int64_t offset_us,
   if (write_ret < 0) {
     handle_write_error(write_ret);
     return;
+  }
+  if (is_video && raw_dts_us != kNoPts) {
+    last_raw_video_dts_us_ = raw_dts_us;
   }
   if (is_video && active_timeline_) {
     const auto &fmt = active_timeline_->format;
