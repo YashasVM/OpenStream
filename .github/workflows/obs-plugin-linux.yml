@@ -70,7 +70,7 @@ jobs:
       - name: Run repository behavioural tests (pytest)
         run: |
           python3 -m pip install --disable-pip-version-check pytest
-          python3 -m pytest -q tests/test_repo_contract.py tests/test_obs_control_connect_contract.py tests/test_obs_reconnect_hold_contract.py tests/test_srt_contract.py tests/test_reservation_contract.py
+          python3 -m pytest -q tests/test_repo_contract.py tests/test_obs_control_connect_contract.py tests/test_obs_reconnect_hold_contract.py tests/test_srt_contract.py tests/test_reservation_contract.py tests/test_smoothness_bench.py
 
       - name: Verify Linux package tarball and installer layout
         run: |
@@ -111,7 +111,7 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src ubuntu:26.04 bash -euc '
             apt-get update
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-              ca-certificates cmake g++ make pkg-config libobs-dev obs-studio xvfb xauth util-linux \
+              ca-certificates cmake ffmpeg g++ make pkg-config libobs-dev obs-studio python3 xvfb xauth util-linux \
               libavformat-dev libavcodec-dev libavutil-dev libswscale-dev qt6-base-dev
             obs --version
             export OPENSTREAM_PLUGIN_PACKAGE_DIR=/src/artifacts
@@ -131,6 +131,9 @@ jobs:
             plugin_so="$HOME/.config/obs-studio/plugins/openstream-obs/bin/64bit/openstream-obs.so"
             test -f "$plugin_so"
             chown -R nobody "$smoke_dir"
+            # Typical Wi-Fi must play smoothly. Before the smoke test below, which leaves its OBS running.
+            runuser -u nobody -- python3 tools/bench_smoothness.py --plugin "build=$plugin_so" --media "$smoke_dir/media" \
+              --scenario wifi --seconds 20 --canvas 480 --check
             obs_status=0
             runuser -u nobody -- env HOME="$HOME" \
               timeout 20s xvfb-run -a obs --verbose > "$smoke_dir/obs.log" 2>&1 || obs_status=$?
