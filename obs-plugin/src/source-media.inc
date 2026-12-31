@@ -1410,9 +1410,9 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         av_packet_unref(packet.get());
         continue;
       }
+      if (video) ctx->iso_recorder.push_packet(packet.get(), true);
+      else ctx->iso_recorder.push_packet(packet.get(), false);
       if ((packet->flags & AV_PKT_FLAG_CORRUPT) == 0) {
-        if (video) ctx->iso_recorder.push_packet(packet.get(), true);
-        else ctx->iso_recorder.push_packet(packet.get(), false);
         if (video && ctx->clock_synced.load()) {
           const auto sei = parse_openstream_capture_sei(packet->data, static_cast<size_t>(packet->size));
           if (sei && sei->capture_time_us > 0 && sei->capture_time_us <= INT64_MAX / 1000) {
