@@ -345,7 +345,8 @@ class PhoneDiscoveryReceiver {
     const auto [port_id, proof] = heard->second;
     if (proof != compute_goodbye_proof(token, port_id)) return false;
     core.goodbyes_.erase(heard);
-    core.devices_.erase(instance_id);
+    const auto device = core.devices_.find(instance_id);
+    if (device != core.devices_.end() && device->second.port_id == port_id) core.devices_.erase(device);
     // A beacon from before the goodbye can arrive after it.
     if (core.ended_ports_.size() >= kMaxDevices) core.ended_ports_.clear();
     core.ended_ports_.insert(port_id);

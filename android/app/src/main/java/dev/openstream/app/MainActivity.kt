@@ -1315,12 +1315,13 @@ class MainActivity : Activity() {
     private fun closeObsPort() {
         val advertiser = phoneAdvertiser
         val control = controlServer
-        val goodbye = obsPort.close()?.let { goodbye(it, control) }
+        val ended = obsPort.close()
         obsStartupError = null
         stopPhoneServer(clearReservation = true)
         ObsPort.worker.execute {
+            // Signed after the server stopped, as a reservation could still have been in progress.
             control.stop()
-            advertiser.stop(goodbye)
+            advertiser.stop(ended?.let { goodbye(it, control) })
         }
     }
 
