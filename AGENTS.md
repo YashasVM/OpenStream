@@ -2,8 +2,8 @@
 
 ## Website changes
 
-- The public site at https://os.yash0.in/ is the `openstream` Cloudflare Pages project. Its production branch is `main`. The GitHub Website workflow checks the build. Cloudflare uses Direct Upload for deployment.
+- The public site at https://os.yash0.in/ is the `openstream` Cloudflare Pages project. It is connected to this repository: a push to `main` that changes `website/` builds and publishes the site. Preview deployments are off. The GitHub Website workflow checks the build.
 - Update release claims and download links in `website/src/content.js`. Check the Android stream profiles, OBS compatibility, and published GitHub release before changing supported modes or versions. Update the metadata in `website/index.html` when the public release changes.
-- From `website/`, run `npm ci` and `npm run build`. The upload directory is `website/dist/` relative to the repository root.
+- Check changes locally from `website/` with `npm ci` and `npm run build`. Cloudflare runs `npm run build` in `website/` and publishes `website/dist/`.
 - Use `cf pages get openstream` to confirm the account, project, production branch, and custom domain. Set `CLOUDFLARE_ACCOUNT_ID` to the matching account when the CLI has access to multiple accounts. Keep auth credentials out of the repository and command output.
-- The `cf pages deploy` command does not upload to legacy Pages. For an authorized production deployment, use the existing Pages project and run `npx wrangler pages deploy dist --project-name openstream --branch main` from `website/` with Cloudflare Pages credentials. Verify that https://os.yash0.in/ serves the updated build afterwards.
+- To publish `main` again without a new commit, run `cf pages deployments create openstream --branch main`. `cf pages deploy` does not work with this project. Verify that https://os.yash0.in/ serves the updated build afterwards.
