@@ -27,6 +27,7 @@
 #include "openstream-control-api.hpp"
 #include "media-clock.hpp"
 #include "smooth-playout.hpp"
+#include "video-load.hpp"
 #include "camera-sync.hpp"
 #include "playback-queue.hpp"
 #include "control-json.hpp"
@@ -708,6 +709,13 @@ obs_properties_t *openstream_properties(void *data) {
   return props;
 }
 
+void openstream_video_tick(void *, float) {
+  obs_video_info video = {};
+  if (obs_get_video_info(&video) && video.fps_num != 0) {
+    canvas_frame_period_ns = 1'000'000'000ULL * video.fps_den / video.fps_num;
+  }
+}
+
 obs_source_info openstream_source_info = {
     .id = "shin_phone_source",
     .type = OBS_SOURCE_TYPE_INPUT,
@@ -718,6 +726,7 @@ obs_source_info openstream_source_info = {
     .get_defaults = openstream_defaults,
     .get_properties = openstream_properties,
     .update = openstream_update,
+    .video_tick = openstream_video_tick,
 };
 
 }  // namespace

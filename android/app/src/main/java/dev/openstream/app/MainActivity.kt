@@ -317,6 +317,7 @@ class MainActivity : Activity() {
     @Volatile private var adaptiveFeedback = ""
     @Volatile private var adaptiveQualityWarning: String? = null
     @Volatile private var obsRouteUsesWifi: Boolean? = null
+    @Volatile private var obsCanvasFps: Int? = null
     private val adaptationWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val streamLocksLock = Any()
     private var streamWakeLock: PowerManager.WakeLock? = null
@@ -2993,6 +2994,7 @@ class MainActivity : Activity() {
             try {
                 val networks = LocalNetworks(this)
                 obsRouteUsesWifi = networks.usesWifiForHost(target.host)
+                obsCanvasFps = null
                 streamClient.networkHandle = networks.handleForHost(target.host)
                 val resolvedMime = synchronized(callerLifecycleLock) {
                     encoder.resolvedCodecMime().also { activeSessionMime = it }
@@ -3075,6 +3077,7 @@ class MainActivity : Activity() {
         localAddress: String,
         bitrateMbps: Int?,
     ): Boolean {
+        obsCanvasFps = ReceiverCapabilities.canvasFps(capabilities)
         if (!streamConfig.requiresUsb) {
             streamClient.requiredLocalAddress = null
             streamClient.requiredInterfaceName = null
@@ -3725,6 +3728,7 @@ class MainActivity : Activity() {
         wentLive = false
         controlServer.resetTally()
         controlServer.clearBitrateLimit()
+        obsCanvasFps = null
         endHiddenLive()
         if (streamConfig.requiresUsb) streamClient.disconnect()
         highRoute = null
@@ -3775,6 +3779,7 @@ class MainActivity : Activity() {
                     reservationGeneration == generation
                 ) {
                     reservationState.release(sourceInstanceId)
+                    if (reservationState.confirmedReservation == null) obsCanvasFps = null
                     renderDisconnectVisibility()
                     if (reservationState.confirmedReservation == null &&
                         reservationState.pendingSelection == null
@@ -3869,6 +3874,8 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun sessionFps() = ReceiverCapabilities.sessionFps(streamConfig.fps, obsCanvasFps)
+
     private fun updateAdaptiveBitrate() {
         if (adaptationPending || adaptationWorker.isShutdown) return
         adaptationPending = true
@@ -3893,6 +3900,11 @@ class MainActivity : Activity() {
                         else -> 380_000
                     }
                     val startBitrate = startingBitrate(enabled)
+                    val sessionFps = sessionFps()
+                    if (sessionFps < streamConfig.fps && !screenCaptureActive && !streamConfig.requiresUsb) {
+                        camera.setDynamicFps(sessionFps)
+                        dynamicScaleSurface?.maxOutputFps = sessionFps
+                    }
                     val allowDynamicRes = enabled && dynamicScaleSurface != null &&
                         !streamConfig.requiresUsb && !streamConfig.hdr && !screenCaptureActive
                     val supportedTiers = if (allowDynamicRes) {
@@ -3904,7 +3916,7 @@ class MainActivity : Activity() {
                         maxBitrate = activeStreamBitrate,
                         minBitrate = minOf(250_000, activeStreamBitrate),
                         initialBitrate = startBitrate,
-                        baseFps = streamConfig.fps,
+                        baseFps = sessionFps,
                         lowFpsBitrateThreshold = lowFpsThreshold,
                         baseWidth = if (allowDynamicRes) streamConfig.width else 0,
                         baseHeight = if (allowDynamicRes) streamConfig.height else 0,
@@ -4006,7 +4018,7 @@ class MainActivity : Activity() {
                 val resNote = controller.currentResolution?.let { (w, h) ->
                     if (w != streamConfig.width || h != streamConfig.height) " · ${h}p" else ""
                 }.orEmpty()
-                val fpsNote = if (controller.currentTargetFps < streamConfig.fps) " · ${controller.currentTargetFps}fps" else ""
+                val fpsNote = if (controller.currentTargetFps < sessionFps()) " · ${controller.currentTargetFps}fps" else ""
                 val reducedMode = resNote.isNotEmpty() || fpsNote.isNotEmpty()
                 adaptiveQualityWarning = if (reducedMode && !adaptiveFailed &&
                     !streamConfig.requiresUsb && !screenCaptureActive

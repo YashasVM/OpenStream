@@ -5,17 +5,20 @@
 #include "../src/iso-video-params.hpp"
 #include "../src/media-clock.hpp"
 #include "../src/smooth-playout.hpp"
+#include "../src/video-load.hpp"
 #include "../src/camera-sync.hpp"
 #include "../src/playback-queue.hpp"
 #include "../src/vendor-request-gate.hpp"
 #include "contract_helpers.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
 #include <memory>
+#include <vector>
 
 int main() {
   {
@@ -989,5 +992,134 @@ int main() {
     check(buffered);
     playout.restart();
     check(!playout.on_frame(now += 33 * ms, pts += 33 * ms));
+  }
+
+  // Video load: a camera faster than the canvas is thinned to an even cadence.
+  {
+    constexpr uint64_t ms = 1'000'000ULL;
+    constexpr uint64_t canvas30 = 33'333'333ULL;
+    const auto shown_per_second = [&](double fps, uint64_t canvas_ns, int jitter_ms, int64_t *longest_gap) {
+      openstream::VideoLoad load;
+      int shown = 0;
+      int64_t last = -1;
+      if (longest_gap) *longest_gap = 0;
+      const int frames = static_cast<int>(fps * 10);
+      for (int i = 0; i < frames; ++i) {
+        const int64_t pts = static_cast<int64_t>(i * 1e9 / fps) + (i * 7 % 5 - 2) * jitter_ms * int64_t(ms) / 2;
+        if (!load.show_frame(std::max<int64_t>(0, pts), 1'000 * ms + pts, 0, canvas_ns)) continue;
+        ++shown;
+        // Leave out the first second, while the camera's rate is still being learned.
+        if (longest_gap && last >= 1'000'000'000) *longest_gap = std::max(*longest_gap, pts - last);
+        last = pts;
+      }
+      return shown / 10.0;
+    };
+    int64_t gap = 0;
+    const double from60 = shown_per_second(60, canvas30, 0, &gap);
+    check(from60 >= 29.9 && from60 <= 31.5);
+    check(gap <= 34'000'000);
+    const double from60_jitter = shown_per_second(60, canvas30, 4, &gap);
+    check(from60_jitter >= 29.5 && from60_jitter <= 31.5);
+    check(gap <= 52'000'000);
+    // A camera at the canvas rate keeps every frame, whatever its jitter.
+    check(shown_per_second(30, canvas30, 8, nullptr) == 30.0);
+    check(shown_per_second(29.97, canvas30, 8, nullptr) >= 29.9);
+    check(shown_per_second(60, 16'666'667ULL, 4, nullptr) == 60.0);
+    check(shown_per_second(60, 0, 0, nullptr) == 60.0);  // No canvas known.
+  }
+
+  // Video load: OBS makes its own selection from what is left, by timestamp.
+  // Thinning must not cost any frame that OBS would have shown.
+  {
+    // libobs, ready_async_frame() and get_closest_frame() for buffered video.
+    struct ObsVideo {
+      std::vector<uint64_t> frames;
+      uint64_t last_frame_ts = 0, last_sys_time = 0;
+      bool ready(uint64_t sys_time) {
+        uint64_t next = frames[0];
+        last_frame_ts += sys_time - last_sys_time;
+        bool have = false;
+        while (last_frame_ts > next) {
+          if (have && last_frame_ts - next < 2'000'000) break;
+          if (have) frames.erase(frames.begin());
+          if (frames.size() == 1) return true;
+          have = true;
+          next = frames[1];
+        }
+        return have;
+      }
+      bool tick(uint64_t sys_time) {
+        bool shown = false;
+        if (!frames.empty() && (last_frame_ts == 0 || ready(sys_time))) {
+          if (last_frame_ts == 0) last_frame_ts = frames[0];
+          frames.erase(frames.begin());
+          shown = true;
+        }
+        last_sys_time = sys_time;
+        return shown;
+      }
+    };
+    const auto shown_per_second = [](double camera_fps, double canvas_fps, bool thin) {
+      constexpr int seconds = 20;
+      constexpr uint64_t start = 5'000'000'000ULL;
+      const uint64_t period = static_cast<uint64_t>(1e9 / canvas_fps);
+      openstream::VideoLoad load;
+      ObsVideo obs;
+      int shown = 0, sent = 0;
+      for (uint64_t tick = start + 3'000'000; tick < start + seconds * 1'000'000'000ULL; tick += period) {
+        for (;; ++sent) {
+          const uint64_t pts = start + static_cast<uint64_t>(sent * 1e9 / camera_fps);
+          const uint64_t arrives = pts + static_cast<uint64_t>(sent * 7 % 5) * 1'000'000;
+          if (arrives > tick) break;
+          if (load.show_frame(static_cast<int64_t>(pts), arrives, 0, thin ? period : 0)) obs.frames.push_back(pts);
+        }
+        shown += obs.tick(tick);
+      }
+      return shown / double(seconds);
+    };
+    for (const double canvas : {25.0, 29.97, 30.0, 50.0, 60.0}) {
+      for (const double camera : {24.0, 25.0, 30.0, 50.0, 60.0, 120.0}) {
+        check(shown_per_second(camera, canvas, true) >= shown_per_second(camera, canvas, false) - 0.5);
+      }
+    }
+    check(shown_per_second(50, 30, true) >= 29);
+    check(shown_per_second(60, 30, true) >= 29);
+    check(shown_per_second(60, 25, true) >= 24);
+  }
+
+  // Video load: while decoding is late the picture moves, but costs less.
+  {
+    constexpr uint64_t ms = 1'000'000ULL;
+    openstream::VideoLoad load;
+    uint64_t now = 1'000 * ms;
+    int64_t pts = 0;
+    check(load.show_frame(pts, now, 200 * ms, 0));  // Never hold back the first frame.
+    int shown = 0;
+    for (int i = 0; i < 100; ++i) shown += load.show_frame(pts += 33 * ms, now += 10 * ms, 200 * ms, 0);
+    check(shown == 10);
+    check(load.take_late_frames() == 90 && load.take_late_frames() == 0);
+    check(load.show_frame(pts += 33 * ms, now += 1 * ms, 10 * ms, 0));  // Caught up.
+  }
+
+  // Video load: a decoder that cannot keep up jumps ahead instead of drifting.
+  {
+    constexpr uint64_t ms = 1'000'000ULL;
+    openstream::VideoLoad load;
+    check(!load.drop_packet(0));
+    check(!load.drop_packet(400 * ms));
+    check(load.drop_packet(401 * ms));
+    check(load.drop_packet(250 * ms));  // Keeps dropping until the backlog is gone.
+    check(!load.drop_packet(100 * ms));
+    check(!load.drop_packet(250 * ms));
+    // 60 fps arriving, 45 fps decoded, for ten minutes. The delay stays bounded.
+    openstream::VideoLoad slow;
+    uint64_t now = 0, worst = 0;
+    for (uint64_t i = 0; i < 36'000; ++i) {
+      const uint64_t arrival = i * 16'666'667ULL;
+      now = std::max(now, arrival);
+      worst = std::max(worst, now - arrival);
+      now += slow.drop_packet(now - arrival) ? ms / 10 : 22'222'222ULL;
+    }
+    check(worst < 430 * ms);
   }
 }

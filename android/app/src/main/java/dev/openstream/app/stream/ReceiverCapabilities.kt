@@ -25,6 +25,18 @@ object ReceiverCapabilities {
         return (0 until array.length()).any { array.opt(it) == codecMime }
     }
 
+    /** Frames per second OBS renders, or null when this receiver does not say. */
+    fun canvasFps(json: JSONObject?): Int? =
+        (json?.opt("canvasFps") as? Int)?.takeIf { it in 10..240 }
+
+    /**
+     * Frames OBS cannot render cost Wi-Fi bandwidth and decoding time and never appear.
+     * Only whole fractions of the chosen rate stay evenly spaced, so 60 fps becomes 30 for
+     * a 30 or 25 fps canvas and stays 60 for a 50 fps one.
+     */
+    fun sessionFps(configuredFps: Int, canvasFps: Int?): Int =
+        if (canvasFps == null) configuredFps else configuredFps / maxOf(1, configuredFps / canvasFps)
+
     fun session(config: StreamConfig, resolvedCodecMime: String = config.codecPreference.advertisedMimeType()): JSONObject =
         JSONObject()
             .put("codec", resolvedCodecMime)
