@@ -117,7 +117,9 @@ class Phone:
                    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15", "-pix_fmt", "yuv420p",
-                   "-c:a", "aac", "-ac", "1", "-f", "mpegts"]
+                   # The app sends each AAC frame in its own packet. FFmpeg would collect about 15,
+                   # and the source drops sound that arrives that late.
+                   "-c:a", "aac", "-ac", "1", "-pes_payload_size", "1", "-f", "mpegts"]
         for attempt in range(5):
             self.media_port = free_udp_port()
             sender = subprocess.Popen(
