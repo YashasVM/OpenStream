@@ -23,6 +23,8 @@
     <string name="status_waiting">Choose your OBS computer</string>
     <string name="status_streaming">Live on %1$s</string>
     <string name="status_stopped">Disconnected</string>
+    <string name="status_closed">OBS can’t reach this phone. Tap Connect when you’re ready.</string>
+    <string name="status_paired">Tap Connect to use %1$s.</string>
     <string name="status_no_slots">NO OBS FOUND</string>
 
     <!-- OBS Dock Guide Note -->

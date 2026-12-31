@@ -315,7 +315,7 @@ if (BUILD_TESTING AND UNIX AND NOT APPLE)
         target_compile_definitions(openstream-phone-stream-host PRIVATE OPENSTREAM_VERSION="${OPENSTREAM_VERSION}")
         add_test(NAME openstream-phone-stream COMMAND Python3::Interpreter
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/phone_stream.py $<TARGET_FILE:openstream-phone-stream-host>)
-        set_tests_properties(openstream-phone-stream PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+        set_tests_properties(openstream-phone-stream PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
     endif()
 
     # The test provides its own cameras, so it does not link libobs.

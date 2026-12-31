@@ -16,6 +16,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import dev.openstream.app.MainActivity
+import dev.openstream.app.ObsPort
 import dev.openstream.app.R
 import dev.openstream.app.ReservationState
 import dev.openstream.app.SettingsActivity
@@ -115,6 +116,8 @@ class MicOnlyService : Service() {
             uiHandler.invoke()
             return
         }
+        // The app is gone, so remember that the person ended the stream.
+        ObsPort.get(this).close()
         clearRetainedSession(teardown = true)
     }
 

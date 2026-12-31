@@ -49,6 +49,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -121,7 +122,10 @@ constexpr int64_t kSrtIoTimeoutUs = 4'500'000;
 constexpr int64_t kSrtConnectTimeoutMs = 2'000;
 constexpr auto kControlConnectTimeout = std::chrono::milliseconds(1000);
 constexpr auto kKeyframeRequestMinInterval = std::chrono::milliseconds(300);
-constexpr auto kReconnectReservationWindow = std::chrono::seconds(45);
+#ifndef OPENSTREAM_RECONNECT_HOLD_S  // Shorter in phone_stream_host.cpp.
+#define OPENSTREAM_RECONNECT_HOLD_S 45
+#endif
+constexpr auto kReconnectReservationWindow = std::chrono::seconds(OPENSTREAM_RECONNECT_HOLD_S);
 constexpr uint64_t kReconnectRecoveryVideoFrames = 30;
 // Keep the historical source IDs below for scene compatibility, but expose the
 // installed release as V1 in the OBS UI and logs.

@@ -52,6 +52,32 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     reconnect_hold_exhausted = false;
   };
 
+  // Frees this source when the phone it holds is gone: at once after End stream
+  // on the phone, else when the reservation the phone holds for it runs out.
+  // Only called while no media arrives. Returns when to check again.
+  const auto let_go_of_gone_phone = [&]() {
+    std::string name;
+    bool ended = false;
+    {
+      std::lock_guard<std::mutex> lock(ctx->settings_mutex);
+      if (!ctx->active_phone) return std::chrono::steady_clock::time_point::max();
+      ended = PhoneDiscoveryReceiver::said_goodbye(ctx->active_phone->instance_id, ctx->reservation_token);
+      const auto now = std::chrono::steady_clock::now();
+      if (!ended && now < ctx->reservation_token_expires_at) return ctx->reservation_token_expires_at;
+      name = ctx->active_phone->name;
+      ctx->reservation_token_expires_at = now;
+    }
+    blog(LOG_INFO, "[OpenStream] %s %s; waiting until it connects again", name.c_str(),
+         ended ? "ended the stream" : "did not come back");
+    set_active_phone(ctx, std::nullopt);
+    if (ended) {
+      reset_reconnect_episode();
+      obs_source_output_video(ctx->source, nullptr);
+    }
+    set_slot_status(ctx, "Phone disconnected");
+    return std::chrono::steady_clock::time_point::max();
+  };
+
   while (!ctx->stop_requested.load()) {
     std::string srt_url = base_srt_url;
     int buffer_ms = kDefaultLatencyMs;
@@ -66,6 +92,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       std::string_view last_wait_message;
       while (!ctx->stop_requested.load()) {
         const auto selection_generation = ctx->phone_discovery.selection_generation();
+        const auto hold_ends = let_go_of_gone_phone();
         std::string effective_phone_id = selected_phone_id;
         if (auto_phone_selection && !reconnect_phone_id.empty()) {
           if (std::chrono::steady_clock::now() < reconnect_deadline) {
@@ -88,6 +115,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
         const auto attempt_now = std::chrono::steady_clock::now();
         auto deadline = !reconnect_phone_id.empty() ? reconnect_deadline
             : std::chrono::steady_clock::time_point::max();
+        deadline = std::min(deadline, hold_ends);
         if (phone.has_value()) {
           if (connection_transport == kTransportAuto && fallback_for_phone_id == phone->instance_id) {
             apply_fallback_route(*phone, attempt_now);
