@@ -73,6 +73,29 @@ class MediaClock {
     return candidate;
   }
 
+  // Starts from known delays (arrival minus source time) instead of from the
+  // first frame that happens to be mapped. The slower stream sets the pace.
+  // Returns false and changes nothing when the delays make no sense.
+  bool start(int64_t source_ns, int64_t video_latency_ns, int64_t audio_latency_ns) {
+    const int64_t latency_ns = std::max(video_latency_ns, audio_latency_ns);
+    const int64_t apart_ns = latency_ns - std::min(video_latency_ns, audio_latency_ns);
+    if (source_ns < 0 || source_ns + latency_ns <= 0 || apart_ns > static_cast<int64_t>(kMaxStreamOffsetNs)) return false;
+    reanchor(source_ns, static_cast<uint64_t>(source_ns + latency_ns));
+    gap_count_ = 0;
+    stream_lead_ns_[1] = static_cast<uint64_t>(latency_ns - video_latency_ns);
+    stream_lead_ns_[2] = static_cast<uint64_t>(latency_ns - audio_latency_ns);
+    stream_seen_.fill(true);
+    return true;
+  }
+
+  // How far behind its stream a frame is, without judging the stream by it.
+  uint64_t late_ns(int64_t source_ns, uint64_t obs_now_ns, Stream stream) const {
+    if (!source_origin_ns_) return 0;
+    const uint64_t mapped_ns = compute_mapped(source_ns).value_or(0);
+    const uint64_t expected_ns = obs_now_ns + stream_lead_ns_[static_cast<std::size_t>(stream)];
+    return expected_ns > mapped_ns ? expected_ns - mapped_ns : 0;
+  }
+
   std::optional<uint64_t> map(int64_t source_ns, uint64_t obs_now_ns,
                               bool *discontinuity_out = nullptr,
                               Stream stream = Stream::Generic) {
@@ -332,7 +355,7 @@ class MediaClock {
     const int64_t delta = source_ns - *source_origin_ns_;
     if (delta < 0) {
       const uint64_t magnitude = static_cast<uint64_t>(-(delta + 1)) + 1u;
-      if (magnitude > obs_origin_ns_) return std::nullopt;
+      if (magnitude > obs_origin_ns_) return 0;  // Camera time started over. Handled as a rewind.
       return obs_origin_ns_ - magnitude;
     }
     const uint64_t offset = static_cast<uint64_t>(delta);

@@ -61,7 +61,7 @@ def test_short_or_flapping_reconnect_attempt_cannot_inherit_old_frame_count() ->
     worker_start = source.index("void openstream_worker(", decode_start)
     decoder = source[decode_start:worker_start]
     assert "uint64_t video_frames_output = 0;" in decoder
-    assert "if (output_decoded_frame(" in decoder
+    assert "output = output_decoded_frame(" in decoder
     assert "++video_frames_output;" in decoder
     assert "return video_frames_output;" in decoder
 

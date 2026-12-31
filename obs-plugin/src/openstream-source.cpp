@@ -27,9 +27,11 @@
 #include "openstream-control-api.hpp"
 #include "media-clock.hpp"
 #include "smooth-playout.hpp"
+#include "live-latency.hpp"
 #include "video-load.hpp"
 #include "camera-sync.hpp"
 #include "playback-queue.hpp"
+#include "ts-frame-ends.hpp"
 #include "control-json.hpp"
 #include <QJsonArray>
 #include <QPromise>
@@ -56,6 +58,7 @@
 #include <optional>
 #include <random>
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -77,6 +80,8 @@ extern "C" {
 #include <libavutil/samplefmt.h>
 #include <libswscale/swscale.h>
 }
+
+#include "camera-picture.hpp"
 
 OBS_DECLARE_MODULE()
 
@@ -450,6 +455,7 @@ void openstream_destroy(void *data) {
   ctx->phone_discovery.stop();
   ctx->camera_controls->stop();
   ctx->sync_controls->stop();
+  ctx->picture.destroy();
   // owned releases here; object is deleted once concurrent lookups release.
 }
 
@@ -709,24 +715,51 @@ obs_properties_t *openstream_properties(void *data) {
   return props;
 }
 
-void openstream_video_tick(void *, float) {
+void openstream_video_tick([[maybe_unused]] void *data, float) {
   obs_video_info video = {};
   if (obs_get_video_info(&video) && video.fps_num != 0) {
     canvas_frame_period_ns = 1'000'000'000ULL * video.fps_den / video.fps_num;
   }
+#ifdef __linux__
+  auto *ctx = static_cast<OpenStreamSource *>(data);
+  ctx->picture.tick(ctx->source);
+#endif
 }
+
+#ifdef __linux__
+// See camera-picture.hpp.
+obs_source_info openstream_helper_source_info = {
+    .id = openstream::CameraPicture::kHelperId,
+    .type = OBS_SOURCE_TYPE_INPUT,
+    .output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_CAP_DISABLED,
+    .get_name = [](void *) { return "OpenStream picture"; },
+    .create = [](obs_data_t *, obs_source_t *source) -> void * { return source; },
+    .destroy = [](void *) {},
+};
+#endif
 
 obs_source_info openstream_source_info = {
     .id = "shin_phone_source",
     .type = OBS_SOURCE_TYPE_INPUT,
+#ifdef __linux__
+    .output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_SRGB,
+#else
     .output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO,
+#endif
     .get_name = openstream_get_name,
     .create = openstream_create,
     .destroy = openstream_destroy,
+#ifdef __linux__
+    .get_width = [](void *data) { return static_cast<OpenStreamSource *>(data)->picture.width(); },
+    .get_height = [](void *data) { return static_cast<OpenStreamSource *>(data)->picture.height(); },
+#endif
     .get_defaults = openstream_defaults,
     .get_properties = openstream_properties,
     .update = openstream_update,
     .video_tick = openstream_video_tick,
+#ifdef __linux__
+    .video_render = [](void *data, gs_effect_t *) { static_cast<OpenStreamSource *>(data)->picture.draw(); },
+#endif
 };
 
 }  // namespace
@@ -1080,6 +1113,9 @@ bool obs_module_load(void) {
   }
 #endif
   obs_register_source(&openstream_source_info);
+#ifdef __linux__
+  obs_register_source(&openstream_helper_source_info);
+#endif
 #if defined(__linux__) || defined(_WIN32)
   openstream_register_dock();
 #endif

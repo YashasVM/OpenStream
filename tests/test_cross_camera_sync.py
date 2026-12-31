@@ -35,7 +35,7 @@ def test_both_streams_share_mapping_before_delay():
     assert "media_clock.map(*pts, arrival_ns" in SOURCE
     assert "if (!mapped) return std::nullopt;" in SOURCE
     assert SOURCE.count("if (!timestamp) {") >= 2
-    assert "MediaClock::present(*mapped, delay_ns)" in SOURCE
+    assert "MediaClock::present(*mapped, delay_ns + cushion_ns)" in SOURCE
 
 
 def test_dock_persists_independent_settings_and_reports_delay():

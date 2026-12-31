@@ -72,7 +72,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     set_active_phone(ctx, std::nullopt);
     if (ended) {
       reset_reconnect_episode();
-      obs_source_output_video(ctx->source, nullptr);
+      clear_picture(ctx);
     }
     set_slot_status(ctx, "Phone disconnected");
     return std::chrono::steady_clock::time_point::max();
@@ -233,12 +233,23 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     av_dict_set_int(&options, "rcvbuf", 4 * 1024 * 1024, 0);
 
     ctx->renegotiate_requested = false;
+#ifdef __linux__
+    LiveInput live_input;  // Outlives format_ctx.
+#endif
     blog(LOG_INFO,
          "[OpenStream] Opening Android stream at %s",
          srt_url.c_str());
     const AVInputFormat *mpegts_input = av_find_input_format("mpegts");
+#ifdef __linux__
+    // Other senders may put several frames into one packet, which FFmpeg has to split.
+    const bool from_app = reserved_phone.has_value();
+    int result = from_app ? live_input.open(raw_format_ctx, srt_url.c_str(), &options) : 0;
+    if (result >= 0)
+      result = avformat_open_input(&raw_format_ctx, from_app ? nullptr : srt_url.c_str(), mpegts_input, &options);
+#else
     int result =
         avformat_open_input(&raw_format_ctx, srt_url.c_str(), mpegts_input, &options);
+#endif
     av_dict_free(&options);
     if (result < 0) {
       if (!ctx->stop_requested.load()) {
@@ -343,7 +354,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
            avcodec_get_name(codecpar->codec_id),
            has_audio ? " + audio" : (has_pending_audio ? " + pending audio" : ""));
     } else {
-      obs_source_output_video(ctx->source, nullptr);
+      clear_picture(ctx);
       set_slot_status(ctx, "Receiving audio");
       const AVCodecParameters *audio_par =
           format_ctx->streams[audio_stream_index]->codecpar;
