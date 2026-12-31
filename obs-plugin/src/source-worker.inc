@@ -241,9 +241,11 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
          srt_url.c_str());
     const AVInputFormat *mpegts_input = av_find_input_format("mpegts");
 #ifdef __linux__
-    int result = live_input.open(raw_format_ctx, srt_url.c_str(), &options);
+    // Other senders may put several frames into one packet, which FFmpeg has to split.
+    const bool from_app = reserved_phone.has_value();
+    int result = from_app ? live_input.open(raw_format_ctx, srt_url.c_str(), &options) : 0;
     if (result >= 0)
-      result = avformat_open_input(&raw_format_ctx, nullptr, mpegts_input, &options);
+      result = avformat_open_input(&raw_format_ctx, from_app ? nullptr : srt_url.c_str(), mpegts_input, &options);
 #else
     int result =
         avformat_open_input(&raw_format_ctx, srt_url.c_str(), mpegts_input, &options);

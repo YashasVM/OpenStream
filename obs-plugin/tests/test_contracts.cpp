@@ -1129,6 +1129,24 @@ int main() {
       check(Bytes(&out[5 * 188 - 9], &out[5 * 188]) == Bytes({0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0}));
       for (std::size_t n = 2, count = 5; n < out.size() / 188; ++n) check((out[n * 188 + 3] & 0x0f) == (++count & 0x0f));
     }
+
+    // Damaged packets, and ones that are all padding, pass through as they are.
+    for (const bool damaged : {true, false}) {
+      openstream::TsFrameEnds ends;
+      Bytes result;
+      const Bytes first = packet(true, true, 184);
+      ends.process(first.data(), first.size(), result);
+      Bytes odd = packet(true, false, damaged ? 60 : 184);
+      if (damaged) {
+        odd[1] |= 0x80;
+      } else {
+        odd[3] |= 0x30;
+        odd[4] = 183;
+        odd[5] = 0;
+      }
+      ends.process(odd.data(), odd.size(), result);
+      check(result.size() == 2 * 188 && std::equal(odd.begin(), odd.end(), result.end() - 188));
+    }
   }
 
   // Live latency: packets that piled up while the stream was opened do not count.
@@ -1149,6 +1167,10 @@ int main() {
       check(std::llabs(latency.video() - 156 * ms) <= 6 * ms);
       check(std::llabs(latency.audio() - 121 * ms) <= 2 * ms);
     }
+    // Sound alone never ends it, however long it goes on.
+    openstream::LiveLatency sound;
+    for (int n = 0; n < 10'000; ++n) check(!sound.add(false, n * ms));
+    check(sound.audio() == 9'995 * ms);  // Only the last few count.
     // A connection that never settles still starts.
     openstream::LiveLatency unsteady;
     int frames = 1;
@@ -1157,9 +1179,16 @@ int main() {
 
     // The clock then keeps the known delays, although the first packets are late.
     MediaClock clock;
-    check(!clock.peek(1'000 * ms));
-    clock.start(1'000 * ms, 9'060 * ms, 9'030 * ms);
-    check(clock.peek(700 * ms) == uint64_t(9'760 * ms));
+    check(clock.late_ns(1'000 * ms, 10'000 * ms, MediaClock::Stream::Video) == 0);
+    // Delays that make no sense leave the clock to start from the first frame.
+    check(!clock.start(1'000 * ms, -2'000 * ms, -2'000 * ms));
+    check(!clock.start(1'000 * ms, 9'060 * ms, 7'059 * ms));
+    MediaClock unset = clock;
+    check(unset.map(1'000 * ms, 5'000 * ms, nullptr, MediaClock::Stream::Video) == uint64_t(5'000 * ms));
+    check(clock.start(1'000 * ms, 9'060 * ms, 9'030 * ms));
+    check(clock.late_ns(700 * ms, 10'000 * ms, MediaClock::Stream::Video) == uint64_t(240 * ms));
+    check(clock.late_ns(700 * ms, 10'000 * ms, MediaClock::Stream::Audio) == uint64_t(270 * ms));
+    check(clock.late_ns(1'000 * ms, 10'000 * ms, MediaClock::Stream::Video) == 0);
     uint64_t farthest = 0;
     for (int n = 1; n < 3'000; ++n) {
       const int64_t pts = 1'000 * ms + n * 10 * ms;
@@ -1170,6 +1199,22 @@ int main() {
       if (n > 50) check(shown.has_value());
     }
     check(farthest < 10 * ms);
+  }
+
+  // Camera time starts over after 26.5 hours. Picture and sound carry on.
+  {
+    constexpr int64_t ms = 1'000'000;
+    constexpr int64_t wrap = 95'443'718 * ms;
+    MediaClock clock;
+    int kept[3] = {}, lost[3] = {};
+    for (int n = 0; n < 600; ++n) {
+      const auto stream = n % 3 ? MediaClock::Stream::Audio : MediaClock::Stream::Video;
+      const uint64_t now = uint64_t(60'000 + n * 10) * ms;  // This computer has only just been started.
+      const auto shown = clock.map((wrap - 2'000 * ms + n * 10 * ms) % wrap, now, nullptr, stream);
+      if (n >= 260) check(shown && std::llabs(int64_t(*shown) - int64_t(now)) < 50 * ms);
+      ++(shown ? kept : lost)[int(stream)];
+    }
+    check(lost[1] < 30 && lost[2] < 45);
   }
 
   // Frame queue: every OBS frame gets the camera frame that belongs to it.
@@ -1213,6 +1258,9 @@ int main() {
       check(half.repeats == 0 && std::abs(half.skips - 59 * 30) <= 1);
       const Result early = play(60, 30, phase, 120);
       check(early.repeats == 0 && std::abs(early.skips - 59 * 30) <= 1);
+      // Due much later than the queue can hold: shown early, but still every one.
+      const Result full = play(60, 60, phase, 300);
+      check(full.repeats == 0 && full.skips == 0);
       const Result twice = play(30, 60, phase);
       check(twice.skips == 0 && twice.longest == 2);
     }
@@ -1227,10 +1275,21 @@ int main() {
     for (int n = 0; n < 6; ++n) queue.push(n, uint64_t(1'000 + n * 33) * ms);
     check(queue.take(2'000 * ms, 33 * ms) == 5);
     check(!queue.take(2'033 * ms, 33 * ms));
+    // Frames shown in a hurry after a stall do not change the known frame rate.
+    openstream::FrameQueue<int> hurried;
+    for (int n = 0; n < 60; ++n) hurried.push(n, uint64_t(1'000 * ms + n * 16'666'667LL));
+    for (int n = 0; n < 14; ++n) hurried.push(60 + n, uint64_t((2'000 + n) * ms));
+    // 300 ms ahead at 60 fps is 133 ms more than 10 frames.
+    for (int n = 0; n < 29; ++n) check(hurried.excess_ns(uint64_t(3'300 * ms), uint64_t(3'000 * ms)) == 0);
+    check(std::llabs(int64_t(hurried.excess_ns(uint64_t(3'300 * ms), uint64_t(3'000 * ms))) - 133 * ms) <= 5 * ms);
+    // One frame that fits starts the count again.
+    for (int n = 0; n < 29; ++n) check(hurried.excess_ns(uint64_t(3'300 * ms), uint64_t(3'000 * ms)) == 0);
+    check(hurried.excess_ns(uint64_t(3'100 * ms), uint64_t(3'000 * ms)) == 0);
+    check(hurried.excess_ns(uint64_t(3'300 * ms), uint64_t(3'000 * ms)) == 0);
     // Frames far too early are shown in order rather than piling up.
     for (int n = 10; n < 30; ++n) queue.push(n, uint64_t(9'000 + n * 33) * ms);
     check(queue.take(2'066 * ms, 33 * ms) == 30 - int(queue.kMaxFrames));
-    check(!queue.take(2'100 * ms, 33 * ms));
+    check(queue.take(2'100 * ms, 33 * ms) == 31 - int(queue.kMaxFrames));
   }
 
   // Video load: while decoding is late the picture moves, but costs less.

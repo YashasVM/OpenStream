@@ -1110,7 +1110,16 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   // they are due, so that a late packet or a slow moment does not make them late.
   constexpr uint64_t kCushionNs = 100'000'000ULL;
   uint64_t cushion_ns = 0;
+  std::atomic<uint64_t> reported_cushion_ns{0};
+  uint64_t audio_clock_ns = 0;
   uint64_t audio_resume_ns = 0;
+  const auto set_cushion = [&](uint64_t value) {
+    cushion_ns = value;
+    reported_cushion_ns = value;
+    // OBS joins sound that moves by less than 70 ms to the sound before it, which
+    // would leave it out of step with the picture. A gap makes it follow.
+    if (audio_clock_ns) audio_resume_ns = audio_clock_ns + 75'000'000ULL;
+  };
   bool opening = false;  // The packet arrived before decoding started.
   std::optional<openstream::LiveLatency> live_latency;
   // Ten bits per sample means HDR, which OBS's async video handles.
@@ -1139,15 +1148,13 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     if (live_latency) {
       // The first packets waited while the stream was opened. Starting the clock
       // at their arrival would keep that wait for the whole session.
-      media_clock.start(*pts, live_latency->video(), live_latency->audio());
+      if (!media_clock.start(*pts, live_latency->video(), live_latency->audio()))
+        blog(LOG_WARNING, "[OpenStream] Camera timestamps do not fit together; starting from the first frame");
       live_latency.reset();
     }
-    if (cushion_ns && opening) {
-      // Of what piled up, use only what can still be on time. The clock would
-      // take the rest for a stream that is running late.
-      const auto due_ns = media_clock.peek(*pts);
-      if (due_ns && MediaClock::present(*due_ns, delay_ns + cushion_ns) < now_ns) return std::nullopt;
-    }
+    // Of what piled up, use only what can still be on time. The clock would take
+    // the rest for a stream that is running late.
+    if (opening && media_clock.late_ns(*pts, arrival_ns, kind) > cushion_ns) return std::nullopt;
     bool gap = false;
     const auto mapped = media_clock.map(*pts, arrival_ns, &gap, kind);
     if (gap) blog(LOG_WARNING, "[OpenStream] Media timestamp discontinuity");
@@ -1173,7 +1180,6 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   uint64_t last_video_out_ns = 0;
   uint64_t last_audio_out_ns = 0;
   int64_t keyframe_candidate_pts = AV_NOPTS_VALUE;
-  uint64_t audio_clock_ns = 0;
 
   const auto select_hw_transfer_format = [&](const AVFrame *hw_frame) -> AVPixelFormat {
     if (!hw_frame || !hw_frame->hw_frames_ctx) return AV_PIX_FMT_NONE;
@@ -1343,6 +1349,10 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       const uint64_t now_ns = os_gettime_ns();
       auto timestamp = presentation(frame.get(), video_time_base,
                                     MediaClock::Stream::Video, now_ns);
+      if (!timestamp && opening) {
+        av_frame_unref(frame.get());
+        continue;
+      }
       if (!timestamp) {
         // Late video is still the newest picture: show it at once so a stall
         // catches up visibly instead of freezing until the backlog is gone.
@@ -1362,6 +1372,10 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       if (shared) {
         output = accept_decoded_frame(ctx, video_decoder_ctx, frame_to_output, out_timestamp_ns);
         if (output) {
+          if (const uint64_t excess_ns = ctx->picture.excess_ns(out_timestamp_ns, now_ns)) {
+            // Sound that is slower than the picture already gives time enough.
+            set_cushion(cushion_ns - std::min(cushion_ns - 1, excess_ns + canvas_frame_period_ns.load()));
+          }
           ctx->picture.show(std::move(*shared), out_timestamp_ns);
           if (ctx->frames_output++ == 0)
             blog(LOG_INFO, "[OpenStream] OBS draws the decoder's pictures without copying them");
@@ -1501,11 +1515,12 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   // arrival while the decoder independently waits for the next A/V deadline.
   std::promise<std::optional<openstream::LiveLatency>> startup_result;
   auto startup_ready = startup_result.get_future();
+  const bool measure_startup = wants_cushion();
   std::thread ingress([&, packet = std::move(packet)]() mutable {
     std::optional<KeyframeMarker> keyframes;
     if (video_params && (format_ctx->flags & AVFMT_FLAG_NOPARSE)) keyframes.emplace(video_params.get());
     openstream::LiveLatency startup;
-    bool startup_done = false;
+    bool startup_done = !measure_startup;
     uint64_t last_measurement_ns = 0;
     double measured_ms = 0;
     while (!stopped()) {
@@ -1548,9 +1563,10 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         }
       }
       const bool measured = last_measurement_ns && received_ns - last_measurement_ns < 1'500'000'000;
+      const double cushion_ms = double(reported_cushion_ns.load()) / 1'000'000;
       const double transport = ctx->srt_transport_ms.load();
       const double estimate = buffer_ms + (transport > 0 ? transport : ctx->clock_rtt_ms.load() / 2);
-      const auto timing = camera_sync.update(ctx, received_ns, measured ? measured_ms : estimate,
+      const auto timing = camera_sync.update(ctx, received_ns, (measured ? measured_ms : estimate) + cushion_ms,
                                              measured, ctx->auto_sync.load(), ctx->manual_sync_ms.load());
       ctx->measured_video_latency_ns = measured ? int64_t(timing.latency_ms * 1'000'000) : 0;
       const auto bytes = static_cast<size_t>(packet->size);
@@ -1564,9 +1580,12 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     if (!startup_done) startup_result.set_value(std::nullopt);
     pending.close();
   });
-  if (wants_cushion() && startup_ready.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready)
-    live_latency = startup_ready.get();
-  const uint64_t started_ns = os_gettime_ns();
+  uint64_t started_ns = 0;
+  if (measure_startup) {
+    if (startup_ready.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready)
+      live_latency = startup_ready.get();
+    started_ns = os_gettime_ns();
+  }
 
   while (auto ready = pending.take(os_gettime_ns)) {
     packet = std::move(ready->packet);
@@ -1576,12 +1595,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     // Decoding is not behind because of packets that piled up before it started.
     deadline_ns = std::max(arrival_ns + delay_ns, started_ns);
     ctx->applied_delay_ns = delay_ns;
-    if (wants_cushion() != (cushion_ns != 0)) {
-      cushion_ns = cushion_ns ? 0 : kCushionNs;
-      // OBS joins sound that moves by less than 70 ms to the sound before it, which
-      // would leave it out of step with the picture. A gap makes it follow.
-      if (audio_clock_ns) audio_resume_ns = audio_clock_ns + 75'000'000ULL;
-    }
+    if (wants_cushion() != (cushion_ns != 0)) set_cushion(cushion_ns ? 0 : kCushionNs);
     if (video_decoder_ctx && packet->stream_index == video_stream_index) {
       const bool preview_wanted =
           os_gettime_ns() <=

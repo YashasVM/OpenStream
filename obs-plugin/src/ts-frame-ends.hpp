@@ -40,6 +40,10 @@ class TsFrameEnds {
  private:
   void packet(std::vector<uint8_t> &out) {
     const int pid = (packet_[1] & 0x1f) << 8 | packet_[2];
+    if (packet_[1] & 0x80) {  // Damaged, so nothing in it can be trusted.
+      out.insert(out.end(), packet_, packet_ + kPacket);
+      return;
+    }
     const bool adaptation = packet_[3] & 0x20, payload = packet_[3] & 0x10, start = packet_[1] & 0x40;
     const std::size_t at = 4 + (adaptation ? 1 + packet_[4] : 0);
     if (start && payload && at < kPacket) find_video(packet_ + at, kPacket - at);
@@ -63,6 +67,7 @@ class TsFrameEnds {
   bool padded() const {
     const std::size_t length = packet_[4];
     if (length == 0) return true;
+    if (length >= kPacket - 5) return false;  // No payload left.
     const uint8_t flags = packet_[5];
     if (flags & 0x03) return false;  // Private data or an extension, which may be any length.
     return length > 1u + (flags & 0x10 ? 6u : 0u) + (flags & 0x08 ? 6u : 0u) + (flags & 0x04 ? 1u : 0u);

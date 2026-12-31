@@ -73,6 +73,7 @@ class CameraPicture {
   }
 
   void show(Frame frame, uint64_t time_ns) { waiting_.push(std::move(frame), time_ns); }
+  uint64_t excess_ns(uint64_t time_ns, uint64_t now_ns) { return waiting_.excess_ns(time_ns, now_ns); }
 
   // Any thread: removes the picture until the next frame.
   void clear() {
@@ -178,6 +179,7 @@ class CameraPicture {
     void *(*create)(unsigned, unsigned) = nullptr;
     unsigned (*wait)(void *, unsigned, uint64_t) = nullptr;
     void (*destroy)(void *) = nullptr;
+    void (*finish)() = nullptr;
     Fences() {
       void *egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
       if (!egl) return;
@@ -186,8 +188,9 @@ class CameraPicture {
       create = reinterpret_cast<decltype(create)>(find("glFenceSync"));
       wait = reinterpret_cast<decltype(wait)>(find("glClientWaitSync"));
       destroy = reinterpret_cast<decltype(destroy)>(find("glDeleteSync"));
+      finish = reinterpret_cast<decltype(finish)>(find("glFinish"));
     }
-    explicit operator bool() const { return create && wait && destroy; }
+    explicit operator bool() const { return create && wait && destroy && finish; }
   };
   static const Fences &fences() {
     static const Fences instance;
@@ -260,13 +263,16 @@ class CameraPicture {
     shown_ = {};
   }
 
-  void release_retired() {
+  // Gives surfaces back that the GPU has finished with. Only waits for all of
+  // them, or when the GPU is several frames behind.
+  void release_retired(bool all = false) {
     while (!retired_.empty()) {
-      // Only waits when the GPU is several frames behind.
-      const bool full = retired_.size() > 2;
-      const unsigned result = fences().wait(retired_.front().fence, full ? 1 /* flush */ : 0, full ? 100'000'000 : 0);
-      if (result == 0x911B /* GL_TIMEOUT_EXPIRED */ && !full) return;
-      fences().destroy(retired_.front().fence);
+      const bool wait = all || retired_.size() > 2;
+      void *fence = retired_.front().fence;
+      const unsigned result = fence ? fences().wait(fence, wait ? 1 /* flush */ : 0, wait ? 100'000'000 : 0) : 0;
+      if (result == 0x911B /* GL_TIMEOUT_EXPIRED */ && !wait) return;
+      if (result != 0x911A /* GL_ALREADY_SIGNALED */ && result != 0x911C /* GL_CONDITION_SATISFIED */) fences().finish();
+      if (fence) fences().destroy(fence);
       retired_.erase(retired_.begin());
     }
   }
@@ -276,11 +282,7 @@ class CameraPicture {
     if (!shown_.luma && retired_.empty()) return;
     obs_enter_graphics();
     retire();
-    while (!retired_.empty()) {
-      fences().wait(retired_.front().fence, 1, 100'000'000);
-      fences().destroy(retired_.front().fence);
-      retired_.erase(retired_.begin());
-    }
+    release_retired(true);
     obs_leave_graphics();
   }
 
@@ -403,6 +405,7 @@ struct CameraPicture {
   bool available() const { return false; }
   std::optional<Frame> share(const AVFrame *, video_colorspace, video_range_type) { return std::nullopt; }
   void show(Frame, uint64_t) {}
+  uint64_t excess_ns(uint64_t, uint64_t) { return 0; }
   void clear() {}
   void destroy() {}
 };
