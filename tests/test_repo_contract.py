@@ -178,10 +178,10 @@ def test_android_discovery_ui_parses_and_displays_obs_slots() -> None:
     assert "renderObsSlots" in app
     assert "reserveForSlot" in app
     assert "slotAvailabilityLabel" in app
-    assert "device.busy && advertisedReservationId != device.sourceInstanceId" in app
+    assert "!obsPort.canUse(device) && advertisedReservationId != device.sourceInstanceId" in app
     assert "compareBy<DiscoveredObsDevice> { it.displayLabel }" in discovery
     assert "dev.openstream.app.deck.ControlDeck" in layout
-    assert "computers = devices.map { DeckComputer(it.sourceInstanceId, it.displayLabel" in app
+    assert "else DeckComputer(it.sourceInstanceId, it.displayLabel" in app
     assert 'name="status_waiting">Choose your OBS computer<' in strings
     assert "btnTopSettings" in app
 

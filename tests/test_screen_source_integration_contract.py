@@ -10,7 +10,7 @@ def body(name, next_name):
 
 def test_background_capture_preserves_pipeline_and_surface_destruction_does_not_disconnect():
     stopped = body('override fun onStop()', 'override fun onDestroy()')
-    assert stopped.index('if (screenCaptureActive || screenConsentPending)') < stopped.index('camera.stop()')
+    assert stopped.index('if (obsPort.isOpen && (screenCaptureActive || screenConsentPending))') < stopped.index('camera.stop()')
     destroyed = body('override fun onSurfaceTextureDestroyed', 'setupButtons()')
     assert destroyed.index('if (!screenCaptureActive && !screenConsentPending && !micOnlyMode && !hiddenLive) {') < destroyed.index('camera.stop()')
 

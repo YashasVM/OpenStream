@@ -170,6 +170,10 @@ class MainActivity : Activity() {
     // ── Control deck ──
     private var sheet = DeckSheet.None
     private var selectedComputerId: String? = null
+    /** [selectedComputerId] was chosen by the person, not by default. */
+    private var computerPicked = false
+    /** What the dial shows. Null stands for looking for a computer. */
+    private var shownComputers: List<DiscoveredObsDevice?> = emptyList()
     private var cameraParams: CameraParams? = null
     private val cameraWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
     @Volatile private var micMuted = false
@@ -268,6 +272,7 @@ class MainActivity : Activity() {
     @Volatile private var callerConnectThread: Thread? = null
     @Volatile private var callerGeneration = 0L
     @Volatile private var pendingListenerStart = false
+    private val obsPort by lazy { ObsPort.get(this) }
     @Volatile private var listenerGeneration = 0L
     @Volatile private var activityStarted = false
     /** Live while the app is hidden. The camera then draws to [hiddenPreview] instead of the screen. */
@@ -488,7 +493,9 @@ class MainActivity : Activity() {
         setupButtons()
         setupWindowInsets()
         setSystemBarsVisible(true)
-        handlePairingIntent(intent)
+        // Android repeats the last pairing link when it restarts the app. That is not a new request.
+        val newLink = savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+        if (newLink || obsPort.isOpen) handlePairingIntent(intent)
         val prefs = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
         if (!prefs.getBoolean(OnboardingActivity.KEY_ONBOARDING_COMPLETED, false)) {
             window.decorView.postDelayed({ startInteractiveTour() }, 360L)
@@ -499,7 +506,11 @@ class MainActivity : Activity() {
         context = applicationContext,
         onDevicesChanged = { devices ->
             currentDevices = devices
-            if (activityStarted) renderObsSlots(devices)
+            if (!reservationState.hasReservationToDisconnect) obsPort.seenWhileFree(devices)
+            if (activityStarted) {
+                renderObsSlots(devices)
+                connectWhenFound()
+            }
         },
     )
 
@@ -511,7 +522,9 @@ class MainActivity : Activity() {
                 previewSurfaceProvider = { throw IllegalStateException("Camera preview unavailable in background") },
             )
         }
+        val port = obsPort
         return CameraControlServer(
+            openProvider = { port.isOpen },
             srtTiming = { streamClient.telemetry()?.let { it.rttMs to it.sendBufferMs } },
             cameraProvider = { activeUiInstance?.camera ?: backgroundCameraStub },
             lensListProvider = { activeUiInstance?.availableLenses ?: emptyList() },
@@ -567,12 +580,13 @@ class MainActivity : Activity() {
                     }
                 } else {
                     val retained = MicOnlyService.peekRetainedSession()
-                    if (retained != null) {
+                    if (retained != null && port.isOpen) {
                         val effectiveSlot = slotLabel.ifBlank {
                             retained.reservationState.confirmedReservation?.slotLabel.orEmpty()
                         }
                         retained.reservationState.confirm(sourceInstanceId, effectiveSlot, bitrateMbps).also { ok ->
                             if (ok) {
+                                port.connected(sourceInstanceId)
                                 retained.activeTargetName = effectiveSlot.ifBlank { "OBS" }
                                 MicOnlyService.updateNotification(appContext, retained.activeTargetName)
                             }
@@ -674,18 +688,24 @@ class MainActivity : Activity() {
         if (screenCaptureActive || screenConsentPending) return
         if (!activityStarted || !lifecycleStartGate.canStart()) return
         if (blockedByIrlLive()) return
-        phoneAdvertiser.start()
         obsDiscoveryClient.start()
-        controlServer.start()
-        multiPathMonitor?.start()
-        if (micOnlyMode && !MicOnlyService.isRunning) {
-            val result = MicOnlyService.startAndConfirm(this, activeTargetName)
-            if (!result.started) {
-                rollbackMicOnlyPromotionFailure(result.error ?: "Could not start background mic service")
+        if (obsPort.isOpen) {
+            phoneAdvertiser.start()
+            controlServer.start()
+            multiPathMonitor?.start()
+            if (micOnlyMode && !MicOnlyService.isRunning) {
+                val result = MicOnlyService.startAndConfirm(this, activeTargetName)
+                if (!result.started) {
+                    rollbackMicOnlyPromotionFailure(result.error ?: "Could not start background mic service")
+                }
             }
+        } else {
+            statusText.text = getString(R.string.status_stopped)
+            statusDetail.text = closedStatus()
         }
         startPreviewIfAllowed()
         startPhoneServerIfAllowed()
+        finishConnect()
     }
 
     override fun onPause() {
@@ -825,11 +845,12 @@ class MainActivity : Activity() {
         showPreviewControls()
         activityStarted = false
         mainHandler.removeCallbacks(irlLiveRecheck)
-        if (screenCaptureActive || screenConsentPending) {
+        if (obsPort.isOpen && (screenCaptureActive || screenConsentPending)) {
             super.onStop()
             return
         }
-        if (micOnlyMode && !isFinishing) {
+        // While disconnected nothing may keep running in the background, not even the search for computers.
+        if (micOnlyMode && !isFinishing && obsPort.isOpen) {
             // Never promote a foreground service from onStop(): Android 12+/14+ restricts
             // background FGS starts. Only refresh the already-promoted notification.
             MicOnlyService.updateNotification(this, activeTargetName)
@@ -889,16 +910,16 @@ class MainActivity : Activity() {
     private fun stopFromLiveNotification() {
         CameraLiveService.stop(this)
         val visible = activityStarted
-        stopPhoneServer(clearReservation = true)
+        closeObsPort()
         stopStream(updateStatus = false)
         if (visible) {
             startPreviewIfAllowed()
-            pendingListenerStart = true
         }
     }
 
     private fun stopHiddenServices(after: () -> Unit = {}) {
         CameraLiveService.stop(this)
+        if (!obsPort.isOpen) MicOnlyService.stop(this)
         lifecycleStartGate.onStop()
         cancelLensRestart()
         // Never block the UI thread on network/thread joins (AGENTS.md 6).
@@ -953,6 +974,7 @@ class MainActivity : Activity() {
             val capturedAdvertiser = phoneAdvertiser
             val capturedControl = controlServer
             val capturedReservation = reservationState
+            val port = obsPort
             val retained = MicOnlyService.RetainedSession(
                 streamConfig = streamConfig,
                 currentPort = currentPort,
@@ -971,8 +993,8 @@ class MainActivity : Activity() {
                 teardownSession = {
                     runCatching { capturedClient.disconnect() }
                     runCatching { capturedAudio.stop() }
-                    runCatching { capturedAdvertiser.stop() }
                     runCatching { capturedControl.stop() }
+                    runCatching { capturedAdvertiser.stop(if (port.isOpen) null else goodbye(port.id, capturedControl)) }
                     capturedReservation.clear()
                 },
             )
@@ -1241,7 +1263,7 @@ class MainActivity : Activity() {
         override fun onMain(action: DeckMain) {
             when (action) {
                 DeckMain.Setup -> showObsSetupHelp()
-                DeckMain.Connect -> currentDevices.firstOrNull { it.sourceInstanceId == selectedComputerId }?.let(::reserveForSlot)
+                DeckMain.Connect -> connectToObs()
                 DeckMain.Cancel, DeckMain.End -> endSession()
             }
         }
@@ -1272,7 +1294,17 @@ class MainActivity : Activity() {
         }
 
         override fun onComputer(index: Int) {
-            currentDevices.getOrNull(index)?.let { selectedComputerId = it.sourceInstanceId }
+            val device = shownComputers.getOrNull(index)
+            if (device != null) {
+                selectedComputerId = device.sourceInstanceId
+                computerPicked = true
+                obsPort.savePairing(null)
+            }
+            if (obsPort.looking) {
+                // The dial passes other computers on the way, so wait until it rests.
+                obsPort.lookFor(device?.sourceInstanceId, SystemClock.elapsedRealtime() + DIAL_REST_MS)
+                mainHandler.postDelayed({ connectWhenFound() }, DIAL_REST_MS)
+            }
             refreshDeck()
         }
 
@@ -1300,13 +1332,60 @@ class MainActivity : Activity() {
 
     private fun endSession() {
         shareWhenLive = false
+        closeObsPort()
         if (micOnlyMode) {
             setMicOnlyMode(false, fromObs = false)
         }
         renegotiatingUntilMs = 0L
-        stopPhoneServer(clearReservation = true)
         startPreviewIfAllowed()
-        pendingListenerStart = true
+    }
+
+    /** Ends any stream and stops answering OBS until [connectToObs]. */
+    private fun closeObsPort() {
+        val advertiser = phoneAdvertiser
+        val control = controlServer
+        val ended = obsPort.close()
+        obsStartupError = null
+        stopPhoneServer(clearReservation = true)
+        val monitor = multiPathMonitor
+        ObsPort.worker.execute {
+            monitor?.stop()
+            // Signed after the server stopped, as a reservation could still have been in progress.
+            control.stop()
+            advertiser.stop(ended?.let { goodbye(it, control) })
+        }
+    }
+
+    /** Lets OBS reach this phone again, and asks the chosen computer for a connection. */
+    private fun connectToObs() {
+        if (obsPort.pairing == null) {
+            val shown = currentDevices.firstOrNull { it.sourceInstanceId == selectedComputerId }
+            obsPort.lookFor(shown?.takeIf { computerPicked || obsPort.canUse(it) }?.sourceInstanceId)
+        }
+        if (obsPort.open()) {
+            statusText.text = getString(R.string.status_ready)
+            statusDetail.text = getString(R.string.status_waiting)
+        }
+        refreshDeck()
+        // Waits for an earlier close to finish, so it cannot stop what starts here.
+        // If the app is hidden by then, the tap stays remembered until it is opened again.
+        ObsPort.worker.execute { mainHandler.post { startActivityServices() } }
+    }
+
+    private fun finishConnect() {
+        if (!obsPort.isOpen) return
+        val pairing = obsPort.pairing ?: return connectWhenFound()
+        obsPort.savePairing(null)
+        usePairing(Uri.parse(pairing))
+    }
+
+    /** Finishes a tap on Connect as soon as its computer shows up. */
+    private fun connectWhenFound() {
+        if (!obsPort.isOpen || !activityStarted) return
+        val device = obsPort.wanted(currentDevices, SystemClock.elapsedRealtime()) ?: return
+        obsPort.found()
+        selectedComputerId = device.sourceInstanceId
+        reserveForSlot(device)
     }
 
     private fun openSheet(next: DeckSheet) {
@@ -1478,6 +1557,7 @@ class MainActivity : Activity() {
         if (!connected && !held) wentLive = false
         val lost = wentLive && !connected && held
         val connecting = !connected && reservationState.hasReservationToDisconnect
+        val looking = obsPort.looking
         if (lost && sheet != DeckSheet.None) sheet = DeckSheet.None
         val page = deckPage(lost, connected, connecting, micOnlyMode, currentDevices.isNotEmpty(), sheet)
 
@@ -1485,7 +1565,12 @@ class MainActivity : Activity() {
             it.sourceInstanceId == if (connecting) advertisedReservationId else selectedComputerId
         }
         // While connecting there is nothing to choose, only one name to wait for.
-        val devices = if (connecting) listOfNotNull(currentDevices.getOrNull(chosen)) else currentDevices
+        // While looking, the search itself is on the dial too, so that any computer can be turned to.
+        shownComputers = when {
+            connecting -> listOfNotNull(currentDevices.getOrNull(chosen))
+            looking -> listOf(null) + currentDevices
+            else -> currentDevices
+        }
         val prefs = settings()
         val frame = camera.frameSettings
         val zone = SafeZone.fromPreference(prefs.getString(SettingsActivity.KEY_SAFE_ZONE, null))
@@ -1495,19 +1580,22 @@ class MainActivity : Activity() {
         deck.render(
             DeckState(
                 page = page,
-                main = when {
-                    connected -> DeckMain.End
-                    connecting -> DeckMain.Cancel
-                    currentDevices.isEmpty() -> DeckMain.Setup
-                    else -> DeckMain.Connect
-                },
-                mainEnabled = connected || connecting || currentDevices.isEmpty() || picked != null && !picked.busy,
+                main = mainAction(obsPort.isOpen, connected, connecting || looking, currentDevices.isNotEmpty() || obsPort.lastComputer != null),
+                mainEnabled = !obsPort.isOpen || connected || connecting || looking || picked == null || obsPort.canUse(picked),
                 source = if (micOnlyMode) 2 else if (screenCaptureActive || screenConsentPending || shareWhenLive) 1 else 0,
-                computers = devices.map { DeckComputer(it.sourceInstanceId, it.displayLabel, computerNote(it), !it.busy) },
-                computer = if (connecting) 0 else chosen.coerceAtLeast(0),
+                computers = shownComputers.map {
+                    if (it == null) DeckComputer("", getString(R.string.status_looking), "", true)
+                    else DeckComputer(it.sourceInstanceId, it.displayLabel, computerNote(it), obsPort.canUse(it))
+                },
+                computer = when {
+                    connecting -> 0
+                    looking -> shownComputers.indexOfFirst { it != null && it.sourceInstanceId == obsPort.lookingFor }.coerceAtLeast(0)
+                    else -> chosen.coerceAtLeast(0)
+                },
                 computerNote = when {
                     connecting && obsStartupError != null -> "Trying again"
                     connecting -> statusDetail.text.toString().ifBlank { "Connecting" }
+                    looking -> getString(R.string.status_looking)
                     picked != null -> computerNote(picked)
                     else -> ""
                 },
@@ -1545,7 +1633,7 @@ class MainActivity : Activity() {
         val route = if (device.isUsb) "over USB" else if (device.isHotspot) "over hotspot" else "over Wi-Fi"
         val slot = device.slotLabel.takeIf { it.isNotBlank() && it != device.displayLabel }
         return when {
-            device.busy && advertisedReservationId != device.sourceInstanceId -> "${slotAvailabilityLabel(device, false)}, used by another phone"
+            !obsPort.canUse(device) && advertisedReservationId != device.sourceInstanceId -> "${slotAvailabilityLabel(device, false)}, used by another phone"
             slot != null -> "$slot, $route"
             else -> route.replaceFirstChar { it.uppercase() }
         }
@@ -1560,7 +1648,8 @@ class MainActivity : Activity() {
             ready, looking, getString(R.string.status_stopped), getString(R.string.status_reconnecting) ->
                 statusText.show(when {
                     page == DeckPage.Lost -> getString(R.string.status_reconnecting)
-                    connecting || currentDevices.isNotEmpty() -> ready
+                    !obsPort.isOpen && !live -> getString(R.string.status_stopped)
+                    connecting || !obsPort.looking && currentDevices.isNotEmpty() -> ready
                     else -> looking
                 })
             else -> if (page == DeckPage.Lost) statusText.show(getString(R.string.status_reconnecting))
@@ -1583,6 +1672,7 @@ class MainActivity : Activity() {
             page == DeckPage.Lost -> false
             live -> audioSilencedBySystem || warning
             connecting -> obsStartupError != null
+            !obsPort.isOpen && !live -> true
             else -> !routine
         }
         statusDetail.visibility = if (worthSaying) View.VISIBLE else View.GONE
@@ -1924,11 +2014,8 @@ class MainActivity : Activity() {
             renderQualityChip()
         }
         MicOnlyService.stop(this)
-        stopPhoneServer(clearReservation = true)
-        if (activityStarted) {
-            startPreviewIfAllowed()
-            pendingListenerStart = true
-        }
+        closeObsPort()
+        if (activityStarted) startPreviewIfAllowed() else stopHiddenServices()
     }
 
     private fun updateMicOnlySubtitle() {
@@ -1998,6 +2085,7 @@ class MainActivity : Activity() {
                 "Allow camera access in Android Settings so OpenStream can start an OBS session."
             IrlStreamService.isLive ->
                 "Stop IRL Live before connecting to OBS."
+            !obsPort.isOpen -> closedStatus()
             !controlServer.isListening ->
                 "The OBS control server isn’t ready. Close any other OpenStream build running on this phone and try again."
             obsStartupError != null -> obsStartupError
@@ -2117,8 +2205,11 @@ class MainActivity : Activity() {
     // The advertiser can outlive this activity, so it must not hold a reference to it.
     private fun createPhoneAdvertiser(
         prefs: SharedPreferences = applicationContext.getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE),
+        obsPort: ObsPort = this.obsPort,
     ): PhoneDiscoveryAdvertiser = PhoneDiscoveryAdvertiser(
         context = applicationContext,
+        openProvider = { obsPort.isOpen },
+        portIdProvider = { obsPort.id },
         config = streamConfig,
         port = currentPort,
         busyProvider = {
@@ -2797,13 +2888,16 @@ class MainActivity : Activity() {
 
     private fun renderObsSlots(devices: List<DiscoveredObsDevice>) {
         if (devices.none { it.sourceInstanceId == selectedComputerId }) {
-            selectedComputerId = (devices.firstOrNull { !it.busy } ?: devices.firstOrNull())?.sourceInstanceId
+            val usable = devices.filter(obsPort::canUse).ifEmpty { devices }
+            selectedComputerId = (usable.firstOrNull { it.sourceInstanceId == obsPort.lastComputer } ?: usable.firstOrNull())
+                ?.sourceInstanceId
+            computerPicked = false
         }
         refreshDeck()
     }
 
     private fun reserveForSlot(device: DiscoveredObsDevice) {
-        if (device.busy && advertisedReservationId != device.sourceInstanceId) {
+        if (!obsPort.canUse(device) && advertisedReservationId != device.sourceInstanceId) {
             statusDetail.text = "${device.displayLabel} is in use. Choose another source or free it in OBS."
             return
         }
@@ -2842,6 +2936,23 @@ class MainActivity : Activity() {
 
     private fun handlePairingIntent(intent: Intent?) {
         val uri: Uri = intent?.data ?: return
+        if (obsPort.isOpen) return usePairing(uri)
+        // Only Connect opens the port again. Until then the link just chooses the computer.
+        val sourceInstanceId = uri.getQueryParameter("sourceInstanceId")?.trim().orEmpty()
+        if (sourceInstanceId.isBlank() && ConnectionTarget.fromPairingUri(uri) == null) return
+        obsPort.savePairing(uri.toString())
+        if (sourceInstanceId.isNotBlank()) selectedComputerId = sourceInstanceId
+        statusDetail.text = closedStatus()
+        refreshDeck()
+    }
+
+    private fun closedStatus(): String {
+        val pairing = Uri.parse(obsPort.pairing ?: return getString(R.string.status_closed))
+        val name = pairing.getQueryParameter("slotLabel")?.trim().orEmpty().ifBlank { "your OBS computer" }
+        return getString(R.string.status_paired, name)
+    }
+
+    private fun usePairing(uri: Uri) {
         val sourceInstanceId = uri.getQueryParameter("sourceInstanceId")?.trim().orEmpty()
         if (sourceInstanceId.isNotBlank()) {
             val host = uri.getQueryParameter("host")?.trim()?.ifEmpty { null }
@@ -2861,7 +2972,7 @@ class MainActivity : Activity() {
     }
 
     private fun startStream(target: ConnectionTarget) {
-        if (blockedByIrlLive()) return
+        if (!obsPort.isOpen || blockedByIrlLive()) return
         if (streamConfig.requiresUsb) {
             statusDetail.text = "USB high modes require OBS discovery and reservation. Select this phone in the updated OBS dock."
             return
@@ -3047,6 +3158,7 @@ class MainActivity : Activity() {
 
     private fun startPhoneServerIfAllowed() {
         if (!activityStarted || !lifecycleStartGate.canStart()) return
+        if (!obsPort.isOpen) return
         if (IrlStreamService.isLive) return
         if (phoneServerRunning) return
         if (listenerThread?.isAlive == true) {
@@ -3080,10 +3192,12 @@ class MainActivity : Activity() {
         val capturedAudio = audioEncoder
         val capturedPort = currentPort
         val capturedConfig = streamConfig
+        val port = obsPort
+        fun wanted() = port.isOpen && isListenerActiveOrRetained(generation)
 
         val thread = Thread({
             try {
-                while (isListenerActiveOrRetained(generation)) {
+                while (wanted()) {
                     val uiForLoop = activeUiInstance
                     val loopMicOnly = uiForLoop?.micOnlyMode ?: true
                     val loopConfig = uiForLoop?.streamConfig ?: capturedConfig
@@ -3126,11 +3240,14 @@ class MainActivity : Activity() {
                             height = loopConfig.height,
                             fps = loopConfig.fps,
                             audioOnly = loopMicOnly,
+                            // Asked once the new session is registered. An End stream before that is
+                            // seen here, and a later one cancels the session, so none stays open.
                             shouldContinue = {
-                                uiForLoop == null || uiForLoop.listenerNegotiationGeneration.get() == negotiationGen
+                                wanted() && (uiForLoop == null ||
+                                    uiForLoop.listenerNegotiationGeneration.get() == negotiationGen)
                             },
                         )
-                        if (!isListenerActiveOrRetained(generation)) {
+                        if (!wanted()) {
                             capturedClient.disconnect()
                             return@runCatching
                         }
@@ -3192,7 +3309,7 @@ class MainActivity : Activity() {
                             MicOnlyService.updateNotification(appCtx, liveTargetName)
                         }
 
-                        while (isListenerActiveOrRetained(generation) && isPhoneConnectedOrRetained()) {
+                        while (wanted() && isPhoneConnectedOrRetained()) {
                             val uiLoop = activeUiInstance
                             if (uiLoop != null && !uiLoop.micOnlyMode && uiLoop.streamConfig.requiresUsb) {
                                 val route = uiLoop.highRoute
@@ -3209,7 +3326,7 @@ class MainActivity : Activity() {
                         uiForLoop.listenerNegotiationGeneration.get() != negotiationGen
                     val startupError = listenResult.exceptionOrNull()?.takeUnless { renegotiating }
                     val uiAfter = activeUiInstance
-                    if (startupError != null && isListenerActiveOrRetained(generation)) {
+                    if (startupError != null && wanted()) {
                         Log.w("OpenStream", "OBS listener attempt failed", startupError)
                         val mediaStartupFailed = isPhoneConnectedOrRetained()
                         if (uiAfter != null) {
@@ -3354,8 +3471,10 @@ class MainActivity : Activity() {
                 audioEncoder.stop()
                 if (needsStatus) {
                     mainHandler.post {
+                        // A new connection may have started in the meantime.
+                        if (phoneServerRunning) return@post
                         statusText.text = getString(R.string.status_stopped)
-                        statusDetail.text = "Camera preview remains active"
+                        statusDetail.text = if (obsPort.isOpen) "Camera preview remains active" else closedStatus()
                     }
                 }
             }
@@ -3567,6 +3686,7 @@ class MainActivity : Activity() {
         slotLabel: String = "",
         bitrateMbps: Int? = null,
     ): Boolean {
+        if (!obsPort.isOpen) return false
         if (streamConfig.requiresUsb && pendingHighRoute == null && highRoute == null) return false
         val currentReservation = reservationState.confirmedSourceInstanceId
         if (phoneConnected && currentReservation != null && currentReservation != sourceInstanceId) return false
@@ -3574,6 +3694,7 @@ class MainActivity : Activity() {
             reservationState.confirmedReservation?.slotLabel.orEmpty()
         }
         if (!reservationState.confirm(sourceInstanceId, effectiveSlot, bitrateMbps)) return false
+        obsPort.connected(sourceInstanceId)
         useStreamBitrate(bitrateMbps)
         reservationGeneration += 1
         renderDisconnectVisibility()
@@ -4334,6 +4455,10 @@ class MainActivity : Activity() {
 
         @Volatile private var activeUiInstance: MainActivity? = null
 
+        /** Null when no computer holds this phone, as there is nobody to tell then. */
+        private fun goodbye(portId: String, control: CameraControlServer) =
+            control.goodbyeProof(portId)?.let { PhoneDiscoveryAdvertiser.Goodbye(portId, it) }
+
         private fun isListenerActiveOrRetained(generation: Long): Boolean {
             val ui = activeUiInstance
             if (ui != null) return ui.phoneServerRunning && ui.listenerGeneration == generation
@@ -4356,6 +4481,7 @@ class MainActivity : Activity() {
         private const val ABR_POLL_MS = 250L
         private const val UNIFIED_KEYFRAME_COOLDOWN_NS = 250_000_000L
         private const val LISTENER_POLL_MS = 120L
+        private const val DIAL_REST_MS = 700L
         private const val LISTENER_RETRY_MS = 350L
         private const val LISTENER_STOP_TIMEOUT_MS = 2_000L
         private const val SCREEN_FRAME_REPEAT_US = 100_000L

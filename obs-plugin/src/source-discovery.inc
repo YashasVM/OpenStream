@@ -3,6 +3,7 @@
 struct PhoneDevice {
   std::string name;
   std::string instance_id;
+  std::string port_id;  // New each time the person connects the phone. Empty from older apps.
   std::string host;
   std::string transport = "wifi";
   bool hotspot = false;  // Label only. Hotspots use the Wi-Fi transport.
@@ -198,6 +199,14 @@ void sync_discovery_multicast_interfaces(SocketHandle socket,
 }
 #endif
 
+// Matches CameraControlServer.computeGoodbyeProof in the app.
+std::string compute_goodbye_proof(const std::string &token, const std::string &port_id) {
+  return QCryptographicHash::hash(QByteArray::fromStdString(token + "|goodbye|" + port_id),
+                                  QCryptographicHash::Sha256)
+      .toHex()
+      .toStdString();
+}
+
 class PhoneDiscoveryReceiver {
  public:
   static constexpr const char *kAutoPhoneId = "auto";
@@ -326,6 +335,24 @@ class PhoneDiscoveryReceiver {
     return hosts;
   }
 
+  // True once the person ended the stream on this phone. Only the source that
+  // holds the phone knows [token], so nobody else on the network can say it.
+  static bool said_goodbye(const std::string &instance_id, const std::string &token) {
+    Core &core = shared_core();
+    std::lock_guard<std::mutex> lock(core.mutex);
+    const auto heard = core.goodbyes_.find(instance_id);
+    if (heard == core.goodbyes_.end() || token.empty()) return false;
+    const auto [port_id, proof] = heard->second;
+    if (proof != compute_goodbye_proof(token, port_id)) return false;
+    core.goodbyes_.erase(heard);
+    const auto device = core.devices_.find(instance_id);
+    if (device != core.devices_.end() && device->second.port_id == port_id) core.devices_.erase(device);
+    // A beacon from before the goodbye can arrive after it.
+    if (core.ended_ports_.size() >= kMaxDevices) core.ended_ports_.clear();
+    core.ended_ports_.insert(port_id);
+    return true;
+  }
+
   static uint64_t selection_generation() {
     Core &core = shared_core();
     std::lock_guard<std::mutex> lock(core.mutex);
@@ -372,6 +399,8 @@ class PhoneDiscoveryReceiver {
     uint64_t selection_generation = 0;
     int refcount = 0;
     std::map<std::string, PhoneDevice> devices_;
+    std::map<std::string, std::pair<std::string, std::string>> goodbyes_;  // Phone: port id, proof.
+    std::set<std::string> ended_ports_;
   };
 
   static Core &shared_core() {
@@ -489,6 +518,20 @@ class PhoneDiscoveryReceiver {
         continue;
       }
       device.host = packet_host;
+      device.port_id = json_string_value(json, "portId").value_or("");
+      if (device.port_id.size() > 64) continue;
+      if (json_bool_value(json, "closed").value_or(false)) {
+        const std::string proof = json_string_value(json, "proof").value_or("");
+        if (device.port_id.empty() || proof.size() != 64) continue;
+        {
+          std::lock_guard<std::mutex> lock(core->mutex);
+          if (core->goodbyes_.size() >= kMaxDevices) core->goodbyes_.clear();
+          core->goodbyes_.insert_or_assign(device.instance_id, std::pair{device.port_id, proof});
+          ++core->selection_generation;
+        }
+        core->changed.notify_all();
+        continue;
+      }
       const std::string advertised_transport = json_string_value(json, "transport").value_or("wifi");
       device.transport = advertised_transport == "usb" ? "usb" : "wifi";
       device.hotspot = !is_usb_phone(device) && json_string_value(json, "link").value_or("") == "hotspot";
@@ -518,6 +561,7 @@ class PhoneDiscoveryReceiver {
       {
         std::lock_guard<std::mutex> lock(core->mutex);
         pruneExpiredLocked(*core);
+        if (core->ended_ports_.contains(device.port_id)) continue;
         const auto existing = core->devices_.find(device.instance_id);
         PhoneDevice *existing_ptr =
             existing != core->devices_.end() ? &existing->second : nullptr;
