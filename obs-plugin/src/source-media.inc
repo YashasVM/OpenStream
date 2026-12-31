@@ -1218,7 +1218,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       const uint64_t now_ns = os_gettime_ns();
       auto timestamp = presentation(frame.get(), video_time_base,
                                     MediaClock::Stream::Video, now_ns);
-      if (media_clock.take_step(MediaClock::Stream::Video)) {
+      if (media_clock.take_step()) {
         // Buffered OBS video would turn a step into lasting delay.
         smooth_playout.restart();
         last_video_out_ns = 0;
@@ -1305,17 +1305,14 @@ uint64_t decode_packets(OpenStreamSource *ctx,
       const auto timestamp = presentation(audio_frame.get(), audio_time_base,
                                           MediaClock::Stream::Audio, fallback_ns);
       if (!timestamp) {
+        audio_join.left_out();
         av_frame_unref(audio_frame.get());
         continue;
       }
       const uint64_t out_audio_ns = *timestamp;
-      if (last_audio_out_ns != 0 && out_audio_ns <= last_audio_out_ns) {
-        av_frame_unref(audio_frame.get());
-        continue;
-      }
       const bool planar_float = sample_format == AV_SAMPLE_FMT_FLTP && channels <= openstream::AudioJoin::kMaxChannels;
-      if (media_clock.take_step(MediaClock::Stream::Audio) && planar_float) audio_join.follow_clock();
-      if (!audio_join.keep(out_audio_ns, frame_duration_ns)) {
+      if (!(planar_float ? audio_join.keep(out_audio_ns, frame_duration_ns, now_ns)
+                         : out_audio_ns > last_audio_out_ns)) {
         av_frame_unref(audio_frame.get());
         continue;
       }

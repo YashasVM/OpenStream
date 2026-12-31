@@ -3658,6 +3658,7 @@ class MainActivity : Activity() {
                     reservationGeneration == generation
                 ) {
                     reservationState.release(sourceInstanceId)
+                    if (reservationState.confirmedReservation == null) obsCanvasFps = null
                     renderDisconnectVisibility()
                     if (reservationState.confirmedReservation == null &&
                         reservationState.pendingSelection == null
