@@ -147,7 +147,7 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
                 setPadding(dp(4), 0, dp(4), 0)
                 addView(LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                    addView(db); addView(peak)
+                    addView(db, MATCH_PARENT, WRAP_CONTENT); addView(peak, MATCH_PARENT, WRAP_CONTENT)
                 }, LinearLayout.LayoutParams(dp(122), WRAP_CONTENT))
                 addView(wave(36, 3f, R.color.deck_ink), LinearLayout.LayoutParams(0, dp(56), 1f).apply { marginStart = dp(10) })
             }
@@ -428,6 +428,7 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
         val body = ((open - 0.25f) / 0.75f).coerceIn(0f, 1f)
         pages.getValue(state.page).let { it.slide(tuck); if (tuck > 0f || it.alpha == 1f || pullingOrTucking) it.alpha = body }
         listOf(bar, confirmBar).forEach { it.slide(tuck); if (it.visibility == VISIBLE && (tuck > 0f || pullingOrTucking)) it.alpha = body }
+        if (bar.visibility != VISIBLE || bar.alpha <= 0.01f) levelBars.pause()
         invalidate()
     }
 
@@ -780,16 +781,25 @@ internal class ControlDeck @JvmOverloads constructor(context: Context, attrs: At
 
     // ── Sound ──
 
+    fun setMetersPaused(paused: Boolean) {
+        dial.ambientPaused = paused
+        if (paused) { levelBars.pause(); waves.forEach { it.pause() } }
+    }
+
     fun level(rmsDb: Double?, peakDb: Double) {
         val level = if (rmsDb == null) 0f else ((60 + rmsDb) / 60).toFloat().coerceIn(0f, 1f)
-        levelBars.level(level)
+        if (bar.visibility == VISIBLE && bar.alpha > 0.01f) levelBars.level(level) else levelBars.pause()
         // Room noise stays still. Speech fills most of the range.
-        dial.level(if (rmsDb == null || state.muted) 0f else ((rmsDb + 50) / 38).toFloat().coerceIn(0f, 1f))
+        if (dial.visibility == VISIBLE && dial.alpha > 0.01f) {
+            dial.level(if (rmsDb == null || state.muted) 0f else ((rmsDb + 50) / 38).toFloat().coerceIn(0f, 1f))
+        }
         if (state.page != DeckPage.Sound) return
         val top = if (rmsDb == null) 0f else ((60 + peakDb) / 60).toFloat().coerceIn(0f, 1f)
         waves.forEach { it.push(top) }
-        db.text = levelText(rmsDb)
-        peak.text = if (rmsDb == null) "No sound yet" else "Peak ${levelText(peakDb)}"
+        val nextDb = levelText(rmsDb)
+        if (!android.text.TextUtils.equals(db.text, nextDb)) db.text = nextDb
+        val nextPeak = if (rmsDb == null) "No sound yet" else "Peak ${levelText(peakDb)}"
+        if (!android.text.TextUtils.equals(peak.text, nextPeak)) peak.text = nextPeak
     }
 
     companion object {

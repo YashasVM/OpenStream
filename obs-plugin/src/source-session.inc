@@ -283,6 +283,31 @@ void set_slot_status(OpenStreamSource *ctx, std::string status) {
   ctx->slot_status = std::move(status);
 }
 
+std::optional<size_t> control_content_length(std::string_view headers) {
+  constexpr std::string_view name = "content-length:";
+  size_t line_end = headers.find("\r\n");  // Skip the HTTP status line.
+  while (line_end != std::string_view::npos) {
+    headers.remove_prefix(line_end + 2);
+    line_end = headers.find("\r\n");
+    const auto line = headers.substr(0, line_end);
+    if (line.size() < name.size() ||
+        !std::equal(name.begin(), name.end(), line.begin(), [](char expected, unsigned char actual) {
+          return expected == std::tolower(actual);
+        })) {
+      continue;
+    }
+    const auto value = line.substr(name.size());
+    const auto first = value.find_first_not_of(" \t");
+    if (first == std::string_view::npos) return std::nullopt;
+    const char *end = value.data() + value.find_last_not_of(" \t") + 1;
+    size_t length = 0;
+    const auto parsed = std::from_chars(value.data() + first, end, length);
+    if (parsed.ec == std::errc{} && parsed.ptr == end) return length;
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 bool send_control_request(const std::string &host, int port,
                           const std::string &method, const std::string &path,
                           const std::string &body,
@@ -366,6 +391,9 @@ bool send_control_request(const std::string &host, int port,
   std::string response;
   response.reserve(1024);
   char response_chunk[512];
+  size_t body_start = 0;
+  size_t content_length = 0;
+  bool complete = false;
   const auto response_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
   while (response.size() < kMaxResponseBytes) {
     if (std::chrono::steady_clock::now() >= response_deadline) break;
@@ -380,57 +408,25 @@ bool send_control_request(const std::string &host, int port,
       break;
     }
     response.append(response_chunk, static_cast<size_t>(received));
+    if (body_start == 0) {
+      const size_t header_end = response.find("\r\n\r\n");
+      if (header_end == std::string::npos) continue;
+      body_start = header_end + 4;
+      const auto length = control_content_length(std::string_view(response).substr(0, header_end + 2));
+      if (!length || *length > kMaxResponseBytes - body_start) break;
+      content_length = *length;
+    }
+    // Content-Length frames the reply even when the peer delays TCP close.
+    if (response.size() - body_start >= content_length) {
+      complete = true;
+      break;
+    }
   }
   close_socket(sock);
 
-  const size_t header_end = response.find("\r\n\r\n");
-  if (header_end == std::string::npos) {
-    return false;
-  }
+  if (!complete) return false;
   const bool status_ok =
       response.rfind("HTTP/1.1 200 ", 0) == 0 || response.rfind("HTTP/1.0 200 ", 0) == 0;
-
-  // Control-channel hardening: HTTP header names are case-insensitive
-  // (RFC 9110). Phones may send "content-length", "Content-length", etc.
-  size_t length_header = std::string::npos;
-  {
-    static constexpr char kNeedle[] = "content-length:";
-    constexpr size_t kNeedleLen = sizeof(kNeedle) - 1;
-    for (size_t i = 0; i + kNeedleLen <= header_end; ++i) {
-      bool match = true;
-      for (size_t j = 0; j < kNeedleLen; ++j) {
-        if (std::tolower(static_cast<unsigned char>(response[i + j])) != kNeedle[j]) {
-          match = false;
-          break;
-        }
-      }
-      if (match) {
-        length_header = i;
-        break;
-      }
-    }
-  }
-  if (length_header == std::string::npos || length_header > header_end) {
-    return false;
-  }
-  const size_t length_start = response.find_first_of("0123456789", length_header + 15);
-  if (length_start == std::string::npos || length_start > header_end) {
-    return false;
-  }
-  const size_t length_end = response.find_first_not_of("0123456789", length_start);
-  size_t content_length = 0;
-  const char *length_begin_ptr = response.data() + length_start;
-  const char *length_end_ptr = response.data() +
-      (length_end == std::string::npos ? response.size() : length_end);
-  const auto parsed_length = std::from_chars(length_begin_ptr, length_end_ptr, content_length);
-  if (parsed_length.ec != std::errc{} || parsed_length.ptr != length_end_ptr ||
-      content_length > kMaxResponseBytes) {
-    return false;
-  }
-  const size_t body_start = header_end + 4;
-  if (body_start > response.size() || response.size() - body_start < content_length) {
-    return false;
-  }
   if (!status_ok && !error_body_out) return false;
   auto response_body = parse_control_json(std::string_view(response).substr(body_start, content_length));
   if (!status_ok || (method != "GET" && !json_bool_value(response_body, "ok").value_or(false))) {

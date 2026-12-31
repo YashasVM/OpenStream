@@ -152,6 +152,7 @@ class MainActivity : Activity() {
     private lateinit var screenOffOverlay: View
     private lateinit var identifyOverlay: TextView
     private lateinit var topControls: View
+    private var lastDotScale = 1f
     private var lastBackLens: CameraLens = CameraLens.Back
     @Volatile private var micOnlyMode = false
     private var hudToastHideRunnable: Runnable? = null
@@ -192,20 +193,25 @@ class MainActivity : Activity() {
     private val deckTicker = object : Runnable {
         private var beat = 0
         override fun run() {
+            if (displayOff || !activityStarted) return
             val meter = audioEncoder.meter ?: checkedMeter()
             if (meter != null) meter.pollLevels()
             deck.level(meter?.rmsDb, meter?.peakDb ?: 0.0)
             if (micOnlyMode) {
-                micOnlyLevel.text = ControlDeck.levelText(meter?.rmsDb)
+                val next = ControlDeck.levelText(meter?.rmsDb)
+                if (!TextUtils.equals(micOnlyLevel.text, next)) micOnlyLevel.text = next
                 micOnlyWave.push(if (meter == null) 0f else ((60 + meter.peakDb) / 60).toFloat())
             }
             // The live mark breathes with the voice.
-            val loud = if (meter == null || liveSinceMs == 0L || micMuted || !DeckStyle.motion) 0f else ((meter.rmsDb + 50) / 38).toFloat().coerceIn(0f, 1f)
-            statusDot.animate().scaleX(1f + 0.35f * loud).scaleY(1f + 0.35f * loud).setDuration(WaveView.LEVEL_MS).start()
-            if (beat++ % 3 == 0) {
-                renderDeck()
-                refreshCameraParams()
+            val loud = if (meter == null || liveSinceMs == 0L || micMuted || !DeckStyle.motion || statusDot.visibility != View.VISIBLE) 0f else ((meter.rmsDb + 50) / 38).toFloat().coerceIn(0f, 1f)
+            val dotScale = 1f + 0.35f * loud
+            if (kotlin.math.abs(dotScale - lastDotScale) >= 0.01f) {
+                lastDotScale = dotScale
+                statusDot.animate().scaleX(dotScale).scaleY(dotScale).setDuration(WaveView.LEVEL_MS).start()
             }
+            val tick = beat++
+            if (tick % 12 == 0) renderDeck()
+            if (tick % 3 == 0 && deck.page == DeckPage.Live) refreshCameraParams()
             mainHandler.postDelayed(this, WaveView.LEVEL_MS)
         }
     }
@@ -216,11 +222,12 @@ class MainActivity : Activity() {
     /** Before the stream, the meter runs on its own so the microphone can be checked. */
     private fun checkedMeter(): dev.openstream.app.audio.PcmProcessor? {
         val prefs = settings()
-        val allowed = resumed && !phoneConnected && activeTargetName == null && !micMuted && !displayOff && !IrlStreamService.isLive &&
+        val allowed = resumed && !phoneConnected && activeTargetName == null && callerConnectThread == null && !micMuted && !displayOff && !IrlStreamService.isLive &&
             prefs.getBoolean(SettingsActivity.KEY_MICROPHONE_ENABLED, true) &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (allowed == monitorAllowed && (micMonitor.meter != null) == allowed) return micMonitor.meter
         monitorAllowed = allowed
+        if (!allowed) micMonitor.requestStop()
         val key = prefs.getString(SettingsActivity.KEY_AUDIO_INPUT, null)
         // The microphone can take a moment to open, which must not hold up the screen.
         runCatching {
@@ -654,8 +661,10 @@ class MainActivity : Activity() {
         getSystemService(android.hardware.display.DisplayManager::class.java).registerDisplayListener(turnListener, mainHandler)
         followDisplay()
         mainHandler.removeCallbacks(deckTicker)
-        mainHandler.post(deckTicker)
         activityStarted = true
+        deck.setMetersPaused(displayOff)
+        renderDeck()
+        if (!displayOff) mainHandler.post(deckTicker)
         showLivePreviewAgain()
         if (!lifecycleStartGate.onStart()) return
         startActivityServices()
@@ -682,6 +691,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         resumed = false
         monitorAllowed = false
+        micMonitor.requestStop()
         runCatching { cameraWorker.execute { micMonitor.stop() } }
         super.onPause()
     }
@@ -810,6 +820,8 @@ class MainActivity : Activity() {
     override fun onStop() {
         getSystemService(android.hardware.display.DisplayManager::class.java).unregisterDisplayListener(turnListener)
         mainHandler.removeCallbacks(deckTicker)
+        statusDot.animate().cancel(); statusDot.scaleX = 1f; statusDot.scaleY = 1f; lastDotScale = 1f
+        deck.setMetersPaused(true); micOnlyWave.pause()
         showPreviewControls()
         activityStarted = false
         mainHandler.removeCallbacks(irlLiveRecheck)
@@ -917,6 +929,8 @@ class MainActivity : Activity() {
         CameraLiveService.stop(this)
         hiddenLive = false
         saturationAnimator?.cancel()
+        monitorAllowed = false
+        micMonitor.requestStop()
         cameraWorker.shutdownNow()
         screenCapture.stop()
         if (screenCaptureActive) stopStream(updateStatus = false)
@@ -1096,10 +1110,13 @@ class MainActivity : Activity() {
                         }
                     }
                 }, "OpenStreamScreenCaptureStart").apply { isDaemon = true; start() }
-            } else if (!activityStarted) {
-                phoneServerRunning = false
-                listenerGeneration += 1
-                stopStream()
+            } else {
+                if (!activityStarted) {
+                    phoneServerRunning = false
+                    listenerGeneration += 1
+                    stopStream()
+                }
+                refreshDeck()
             }
             return
         }
@@ -1519,6 +1536,7 @@ class MainActivity : Activity() {
             deck.haptics.play(Haptics.Effect.Warn)
             window.decorView.announceForAccessibility(getString(R.string.deck_lost, lostName))
         }
+        if (page == DeckPage.Live && previousPage != DeckPage.Live) refreshCameraParams()
         fadePreview(if (page == DeckPage.Lost) 0.2f else 1f)
         renderTopBar(page, connecting)
     }
@@ -1917,13 +1935,14 @@ class MainActivity : Activity() {
         if (!::micOnlySubtitle.isInitialized) return
         val notificationsBlocked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        micOnlySubtitle.text = when {
+        val next = when {
             audioSilencedBySystem ->
                 "Microphone silenced by Android privacy switch or another app"
             notificationsBlocked ->
                 "The camera is off. Allow notifications to end the stream while the screen is locked."
             else -> getString(R.string.mic_only_note)
         }
+        if (!TextUtils.equals(micOnlySubtitle.text, next)) micOnlySubtitle.text = next
     }
 
     private fun renderMicOnlyUi() = refreshDeck()
@@ -2073,14 +2092,15 @@ class MainActivity : Activity() {
     private fun renderSafety(state: SafetyStatus) {
         val badge = findViewById<TextView>(R.id.safetyBadge)
         val hidden = (displayOff && !state.autoDimmed) || (state.tier == ThermalTier.NOMINAL && !state.capRejected)
-        badge.visibility = if (hidden) View.GONE else View.VISIBLE
+        if (hidden) { if (badge.visibility != View.GONE) badge.visibility = View.GONE; return }
+        if (badge.visibility != View.VISIBLE) badge.visibility = View.VISIBLE
         badge.setTextColor(when (state.tier) {
             ThermalTier.NOMINAL -> getColor(R.color.os_success)
             ThermalTier.WARM -> getColor(R.color.os_warning)
             ThermalTier.HOT -> getColor(R.color.os_live_red)
             ThermalTier.CRITICAL -> 0xffff5252.toInt()
         })
-        badge.text = buildList {
+        val next = buildList {
             add(state.tier.name)
             state.batteryTemperatureC?.let { add("$it°C") }
             state.batteryPercent?.let { add("$it%") }
@@ -2091,6 +2111,7 @@ class MainActivity : Activity() {
             else state.bitrateCapBps?.let { add("Limit ${it / 1000} kbps") }
             state.warning?.let { add(it) }
         }.joinToString(" · ")
+        if (!TextUtils.equals(badge.text, next)) badge.text = next
     }
 
     // The advertiser can outlive this activity, so it must not hold a reference to it.
@@ -2764,6 +2785,7 @@ class MainActivity : Activity() {
     }
 
     private fun setStatusDotColor(colorRes: Int) {
+        if (statusTone == colorRes) return
         statusTone = colorRes
         refreshDeck()
     }
@@ -3935,33 +3957,34 @@ class MainActivity : Activity() {
         val stats = streamClient.stats
         val megabits = stats.bytesSent * 8.0 / 1_000_000.0
         val qualityWarning = adaptiveQualityWarning.takeUnless { micOnlyMode || screenCaptureActive }
+        fun TextView.show(value: String) { if (!TextUtils.equals(text, value)) text = value }
 
         if (forceFailure || stats.sendFailures > 0) {
-            statusText.text = "Send issue"
+            statusText.show("Send issue")
             statusText.setTextColor(getColor(R.color.os_warning))
             setStatusDotColor(R.color.os_warning)
         } else if (micOnlyMode) {
             if (stats.audioAccessUnitsSent == 0L) {
-                statusText.text = "Waiting for audio…"
+                statusText.show("Waiting for audio…")
                 statusText.setTextColor(getColor(R.color.os_text_primary))
                 setStatusDotColor(R.color.os_warning)
             } else {
-                statusText.text = getString(R.string.status_live)
+                statusText.show(getString(R.string.status_live))
                 statusText.setTextColor(getColor(R.color.os_text_primary))
                 setStatusDotColor(if (audioSilencedBySystem) R.color.os_warning else R.color.os_live_red)
             }
             updateMicOnlySubtitle()
         } else if (stats.accessUnitsSent == 0L) {
-            statusText.text = "Waiting for frames…"
+            statusText.show("Waiting for frames…")
             statusText.setTextColor(getColor(R.color.os_text_primary))
             setStatusDotColor(R.color.os_warning)
         } else {
-            statusText.text = getString(R.string.status_live)
+            statusText.show(getString(R.string.status_live))
             statusText.setTextColor(getColor(R.color.os_text_primary))
             setStatusDotColor(if (qualityWarning != null) R.color.os_warning else R.color.os_live_red)
         }
 
-        statusDetail.text = when {
+        statusDetail.show(when {
             audioSilencedBySystem -> "Microphone silenced by Android privacy switch or another app"
             qualityWarning != null && !forceFailure && stats.sendFailures == 0L -> qualityWarning
             else -> String.format(
@@ -3975,7 +3998,7 @@ class MainActivity : Activity() {
                 },
                 adaptiveFeedback.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty(),
             )
-        }
+        })
     }
 
     // ─────────────────────────── Utilities ───────────────────────────
@@ -4034,6 +4057,12 @@ class MainActivity : Activity() {
         findViewById<TextView>(R.id.safetyBadge).visibility = View.GONE
         updateFramingVisibility()
         if (displayOff) {
+            mainHandler.removeCallbacks(deckTicker)
+            monitorAllowed = false
+            micMonitor.requestStop()
+            runCatching { cameraWorker.execute { micMonitor.stop() } }
+            statusDot.animate().cancel(); statusDot.scaleX = 1f; statusDot.scaleY = 1f; lastDotScale = 1f
+            deck.setMetersPaused(true); micOnlyWave.pause()
             // Save current brightness and dim to minimum
             originalBrightness = window.attributes.screenBrightness
             val params = window.attributes
@@ -4059,6 +4088,9 @@ class MainActivity : Activity() {
             if (!keepScreenOn) {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
+            deck.setMetersPaused(false)
+            refreshDeck()
+            if (activityStarted) { mainHandler.removeCallbacks(deckTicker); mainHandler.post(deckTicker) }
         }
     }
 
