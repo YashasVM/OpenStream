@@ -324,6 +324,17 @@ if (BUILD_TESTING AND UNIX AND NOT APPLE)
     target_link_libraries(openstream-camera-overview-tests PRIVATE Qt6::Widgets)
     add_test(NAME openstream-camera-overview-tests COMMAND openstream-camera-overview-tests)
     set_tests_properties(openstream-camera-overview-tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    add_executable(openstream-dock-tests
+        tests/test_openstream_dock.cpp
+        src/openstream-dock.cpp
+        src/camera-overview.cpp
+        src/update-notice.cpp)
+    target_include_directories(openstream-dock-tests PRIVATE src ${_plugin_includes})
+    target_link_libraries(openstream-dock-tests PRIVATE Qt6::Widgets)
+    target_compile_definitions(openstream-dock-tests PRIVATE OPENSTREAM_VERSION="${OPENSTREAM_VERSION}")
+    add_test(NAME openstream-dock-tests COMMAND openstream-dock-tests)
+    set_tests_properties(openstream-dock-tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
 target_compile_definitions(openstream-obs PRIVATE

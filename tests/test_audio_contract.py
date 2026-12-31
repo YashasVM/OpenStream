@@ -47,7 +47,8 @@ def test_audio_capture_generation_serializes_invalidation_with_delivery():
     assert "onEncodedAccessUnit(accessUnit)" in callback_delivery
 
     assert "while (captureGeneration == generation)" in start
-    assert "drainEncoder(encoder, generation)" in start
+    assert "val outputInfo = MediaCodec.BufferInfo()" in start
+    assert "drainEncoder(encoder, generation, outputInfo)" in start
 
     # Every encoded callback path is forced through the serialized helper, so stop()
     # cannot invalidate the old generation and return while a stale callback is
