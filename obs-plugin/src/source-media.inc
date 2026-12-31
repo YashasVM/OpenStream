@@ -1120,7 +1120,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     // would leave it out of step with the picture. A gap makes it follow.
     if (audio_clock_ns) audio_resume_ns = audio_clock_ns + 75'000'000ULL;
   };
-  bool opening = false;  // The packet arrived before decoding started.
+  bool opening = false;  // Still working through what piled up before decoding started.
   std::optional<openstream::LiveLatency> live_latency;
   // Ten bits per sample means HDR, which OBS's async video handles.
   bool can_share = video_params && (video_params->format == AV_PIX_FMT_NONE ||
@@ -1580,20 +1580,24 @@ uint64_t decode_packets(OpenStreamSource *ctx,
     if (!startup_done) startup_result.set_value(std::nullopt);
     pending.close();
   });
-  uint64_t started_ns = 0;
   if (measure_startup) {
     if (startup_ready.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready)
       live_latency = startup_ready.get();
-    started_ns = os_gettime_ns();
+    opening = true;
   }
+  const uint64_t opening_until_ns = os_gettime_ns() + 2'000'000'000ULL;
 
   while (auto ready = pending.take(os_gettime_ns)) {
     packet = std::move(ready->packet);
     arrival_ns = ready->arrival_ns;
     delay_ns = ready->delay_ns;
-    opening = arrival_ns < started_ns;
-    // Decoding is not behind because of packets that piled up before it started.
-    deadline_ns = std::max(arrival_ns + delay_ns, started_ns);
+    deadline_ns = arrival_ns + delay_ns;
+    if (opening) {
+      const uint64_t now_ns = os_gettime_ns();
+      opening = now_ns > deadline_ns + 30'000'000ULL && now_ns < opening_until_ns;
+      // That does not mean that this computer is too slow.
+      if (opening) deadline_ns = now_ns;
+    }
     ctx->applied_delay_ns = delay_ns;
     if (wants_cushion() != (cushion_ns != 0)) set_cushion(cushion_ns ? 0 : kCushionNs);
     if (video_decoder_ctx && packet->stream_index == video_stream_index) {
