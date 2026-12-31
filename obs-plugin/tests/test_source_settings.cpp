@@ -49,7 +49,8 @@ struct ReleaseProbe {
 
 void start_control_probe(ReleaseProbe &probe,
                          std::function<std::string(const std::string &)> response_builder,
-                         int expected_requests = 1) {
+                         int expected_requests = 1,
+                         bool keep_response_open = false) {
   probe.listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   require(probe.listener >= 0, "could not create release probe socket");
 
@@ -79,7 +80,8 @@ void start_control_probe(ReleaseProbe &probe,
   require(::listen(probe.listener, 4) == 0, "could not listen for release probe");
 
   const int listener = probe.listener;
-  probe.worker = std::thread([listener, expected_requests, &probe, builder = std::move(response_builder)] {
+  probe.worker = std::thread([listener, expected_requests, keep_response_open, &probe,
+                              builder = std::move(response_builder)] {
     auto &requests = probe.requests;
     for (int i = 0; i < expected_requests; ++i) {
       sockaddr_in peer = {};
@@ -116,15 +118,38 @@ void start_control_probe(ReleaseProbe &probe,
       const std::string response =
           "HTTP/1.1 " + status + "\r\n"
           "Content-Type: application/json\r\n"
-          "Content-Length: " + std::to_string(body.size()) + "\r\n"
-          "Connection: close\r\n"
-          "\r\n" + body;
-      ::send(client, response.data(), response.size(), 0);
+          "content-length: " + std::to_string(body.size()) + "\r\n"
+          "\r\n";
+      if (keep_response_open) {
+        ::send(client, response.data(), response.size(), 0);
+        ::send(client, body.data(), body.size() - 1, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        ::send(client, body.data() + body.size() - 1, 1, MSG_NOSIGNAL);
+        // The client should close first even though the server is waiting.
+        pollfd peer{client, POLLIN, 0};
+        poll(&peer, 1, 1500);
+      } else {
+        const auto message = response + body;
+        ::send(client, message.data(), message.size(), 0);
+      }
       ::close(client);
       requests.push_back(std::move(received));
     }
     probe.request.set_value(requests.front());
   });
+}
+
+void test_control_reply_completes_before_peer_closes() {
+  ReleaseProbe probe;
+  start_control_probe(probe, [](const std::string &) { return R"({"ok":true})"; }, 1, true);
+  const auto start = std::chrono::steady_clock::now();
+  const bool ok = send_control_command("127.0.0.1", probe.port, "/release", "{}");
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  probe.worker.join();
+  ::close(probe.listener);
+  require(ok, "fragmented control reply was not accepted");
+  require(elapsed < std::chrono::milliseconds(750),
+          "control client waited for the peer to close a complete reply");
 }
 
 void start_release_probe(ReleaseProbe &probe, int expected_requests = 1) {
@@ -608,6 +633,7 @@ void test_reservation_retry_survives_discovery_changes() {
 }
 
 int main() {
+  test_control_reply_completes_before_peer_closes();
   test_renegotiation_cancels_the_current_queue();
   test_reservation_retry_survives_discovery_changes();
   test_usb_route_preference_and_labeling();

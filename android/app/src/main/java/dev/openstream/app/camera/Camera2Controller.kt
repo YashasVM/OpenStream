@@ -910,8 +910,10 @@ class Camera2Controller(
                 CaptureRequest.STATISTICS_FACE_DETECT_MODE_FULL
             else -> CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
         }
+        val hadFace = lastDispatchedFace != null
         lastDispatchedFace = null
         lastFaceDispatchNs = 0L
+        if (hadFace) handler?.post { onHeroFaceDetected?.invoke(null) }
         availableFpsRanges = chars
             .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             .orEmpty()

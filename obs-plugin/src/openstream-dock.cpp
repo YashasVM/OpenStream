@@ -56,6 +56,7 @@
 #include <QStyle>
 #include <QStringList>
 #include <QTabWidget>
+#include <QThread>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -64,6 +65,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -331,6 +333,7 @@ class OpenStreamDock final : public QWidget {
     connect(tabs_, &QTabWidget::currentChanged, this, [this] { updatePreviewTimer(); });
 
     obs_frontend_add_event_callback(&OpenStreamDock::onObsFrontendEvent, this);
+    frontend_callback_registered_ = true;
 
     feedback_timer_ = new QTimer(this);
     feedback_timer_->setSingleShot(true);
@@ -345,6 +348,7 @@ class OpenStreamDock final : public QWidget {
   }
 
   void runAction(automation::Action action) {
+    if (exiting_) return;
     using automation::Action;
     if (action == Action::ToggleIso || action == Action::StartIso || action == Action::StopIso) {
       refreshSources();
@@ -368,13 +372,23 @@ class OpenStreamDock final : public QWidget {
     });
   }
 
-  ~OpenStreamDock() override {
-    obs_frontend_remove_event_callback(&OpenStreamDock::onObsFrontendEvent, this);
+  ~OpenStreamDock() override { handleFrontendExit(); }
+
+ private:
+  void handleFrontendExit() {
+    exiting_ = true;
+    if (refresh_) refresh_->stop();
+    if (preview_timer_) preview_timer_->stop();
+    if (zoom_send_timer_) zoom_send_timer_->stop();
+    if (feedback_timer_) feedback_timer_->stop();
+    if (frontend_callback_registered_) {
+      frontend_callback_registered_ = false;
+      obs_frontend_remove_event_callback(&OpenStreamDock::onObsFrontendEvent, this);
+    }
     openstream_stop_all_iso_recordings();
     releaseSources();
   }
 
- private:
   void showEvent(QShowEvent *event) override {
     QWidget::showEvent(event);
     widget_shown_ = true;
@@ -387,7 +401,7 @@ class OpenStreamDock final : public QWidget {
     QWidget::hideEvent(event);
   }
 
-  bool dockVisible() const { return widget_shown_ && dock_exposed_; }
+  bool dockVisible() const { return !exiting_ && widget_shown_ && dock_exposed_; }
 
   void updateDockVisibility() {
     if (dockVisible()) refreshSources();
@@ -1142,7 +1156,6 @@ class OpenStreamDock final : public QWidget {
 
     connect(select_all_btn, &QToolButton::clicked, this, [this] {
       iso_unchecked_uuids_.clear();
-      iso_source_list_key_.clear();
       refreshIsoStatus();
     });
     connect(select_none_btn, &QToolButton::clicked, this, [this] {
@@ -1150,7 +1163,6 @@ class OpenStreamDock final : public QWidget {
         const char *uuid = obs_source_get_uuid(source);
         if (uuid && uuid[0]) iso_unchecked_uuids_.insert(QString::fromUtf8(uuid));
       }
-      iso_source_list_key_.clear();
       refreshIsoStatus();
     });
 
@@ -1268,8 +1280,14 @@ class OpenStreamDock final : public QWidget {
             }
           },
           Qt::QueuedConnection);
+    } else if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP) {
+      if (QThread::currentThread() == self->thread()) self->releaseSources();
+      else QMetaObject::invokeMethod(self, [self] { self->releaseSources(); }, Qt::BlockingQueuedConnection);
+    } else if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED) {
+      QMetaObject::invokeMethod(self, [self] { self->refreshSources(); }, Qt::QueuedConnection);
     } else if (event == OBS_FRONTEND_EVENT_EXIT) {
-      openstream_stop_all_iso_recordings();
+      if (QThread::currentThread() == self->thread()) self->handleFrontendExit();
+      else openstream_stop_all_iso_recordings();
     }
   }
 
@@ -1323,12 +1341,17 @@ class OpenStreamDock final : public QWidget {
     refreshIsoStatus();
   }
 
+  void setIsoPreviewPlaceholder(const QString &text) {
+    if (!iso_preview_showing_pixmap_ && iso_preview_label_->text() == text) return;
+    iso_preview_showing_pixmap_ = false;
+    iso_preview_label_->setText(text);
+  }
+
   void refreshIsoPreview() {
     if (!dockVisible() || tabs_->currentIndex() != 1) return;
     obs_source_t *source = previewedIsoSource();
     if (!source) {
-      iso_preview_label_->setPixmap(QPixmap());
-      iso_preview_label_->setText("Add an OpenStream camera source to preview");
+      setIsoPreviewPlaceholder(QStringLiteral("Add an OpenStream camera source to preview"));
       iso_preview_caption_->setText("No camera selected");
       return;
     }
@@ -1347,8 +1370,7 @@ class OpenStreamDock final : public QWidget {
     iso_preview_caption_->setText(caption);
 
     if (!conn.receiving) {
-      iso_preview_label_->setPixmap(QPixmap());
-      iso_preview_label_->setText(name + "\n(Not connected)");
+      setIsoPreviewPlaceholder(name + "\n(Not connected)");
       iso_preview_generation_ = 0;
       return;
     }
@@ -1360,18 +1382,17 @@ class OpenStreamDock final : public QWidget {
                                         &iso_preview_generation_) &&
         w > 0 && h > 0 &&
         iso_preview_rgba_.size() >= static_cast<size_t>(w) * static_cast<size_t>(h) * 4) {
-      if (iso_preview_generation_ != prev_gen || iso_preview_label_->pixmap().isNull()) {
+      if (iso_preview_generation_ != prev_gen || !iso_preview_showing_pixmap_) {
         QImage img(iso_preview_rgba_.data(), w, h, w * 4, QImage::Format_RGBA8888);
         const QSize target = iso_preview_label_->size().boundedTo(QSize(320, 180));
         QPixmap pix = QPixmap::fromImage(img).scaled(
             target.width() > 16 ? target : QSize(240, 135),
             Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        iso_preview_label_->setText(QString());
         iso_preview_label_->setPixmap(pix);
+        iso_preview_showing_pixmap_ = true;
       }
     } else {
-      iso_preview_label_->setPixmap(QPixmap());
-      iso_preview_label_->setText("Waiting for video frame...");
+      setIsoPreviewPlaceholder(QStringLiteral("Waiting for video frame..."));
     }
   }
 
@@ -1531,18 +1552,63 @@ class OpenStreamDock final : public QWidget {
       iso_preview_uuid_.clear();
     }
 
-    // Rebuild checkable source rows only when source list, selection, or states change.
-    QStringList row_keys;
+    // Rebuild rows only when the source list changes; update labels in place.
+    QStringList uuids;
+    for (obs_source_t *source : sources_) {
+      const char *raw_uuid = obs_source_get_uuid(source);
+      uuids << (raw_uuid ? QString::fromUtf8(raw_uuid) : QString());
+    }
+    if (uuids != iso_row_uuids_) {
+      iso_row_uuids_ = uuids;
+      iso_rows_.clear();
+      while (QLayoutItem *item = iso_sources_layout_->takeAt(0)) {
+        if (QWidget *w = item->widget()) {
+          w->hide();
+          w->deleteLater();
+        }
+        delete item;
+      }
+      for (const QString &uuid : uuids) {
+        auto *row = new QFrame(iso_sources_box_);
+        row->setFrameShape(QFrame::StyledPanel);
+        auto *hbox = new QHBoxLayout(row);
+        hbox->setContentsMargins(6, 4, 6, 4);
+        hbox->setSpacing(6);
+        auto *cb = new QCheckBox(row);
+        connect(cb, &QCheckBox::toggled, this, [this, uuid](bool on) {
+          if (on) iso_unchecked_uuids_.erase(uuid);
+          else iso_unchecked_uuids_.insert(uuid);
+          refreshIsoStatus();
+        });
+        hbox->addWidget(cb);
+        auto *preview_btn = new QToolButton(row);
+        preview_btn->setCheckable(true);
+        preview_btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        preview_btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        connect(preview_btn, &QToolButton::clicked, this, [this, uuid] {
+          iso_preview_uuid_ = uuid;
+          iso_preview_generation_ = 0;
+          refreshIsoStatus();
+          refreshIsoPreview();
+        });
+        hbox->addWidget(preview_btn, 1);
+        auto *badge = new QLabel(row);
+        makeSecondary(badge);
+        hbox->addWidget(badge);
+        iso_sources_layout_->addWidget(row);
+        iso_rows_.push_back({cb, preview_btn, badge});
+      }
+    }
+
     int selected_count = 0;
     int recording_count = 0;
     int waiting_count = 0;
     uint64_t total_bytes = 0;
     uint64_t max_duration_ms = 0;
     QString first_error;
-    for (obs_source_t *source : sources_) {
-      const char *raw_uuid = obs_source_get_uuid(source);
+    for (size_t i = 0; i < sources_.size(); ++i) {
+      obs_source_t *source = sources_[i];
       const char *raw_name = obs_source_get_name(source);
-      const QString uuid = raw_uuid ? QString::fromUtf8(raw_uuid) : QString();
       const QString name =
           raw_name && raw_name[0] ? QString::fromUtf8(raw_name) : QStringLiteral("OpenStream Camera");
       const bool checked = isSourceSelectedForIso(source);
@@ -1562,94 +1628,38 @@ class OpenStreamDock final : public QWidget {
                                 ? QStringLiteral("REC \u00b7 %1").arg(formatCompactBytes(st.bytes_written))
                                 : conn.receiving ? QStringLiteral("Live")
                                                  : QStringLiteral("Offline");
-      row_keys << (uuid + "|" + name + "|" + (checked ? "1" : "0") + "|" +
-                   (uuid == iso_preview_uuid_ ? "P" : "-") + "|" + badge);
-    }
-
-    const QString joined_key = row_keys.join('\n');
-    if (joined_key != iso_source_list_key_) {
-      iso_source_list_key_ = joined_key;
-      while (QLayoutItem *item = iso_sources_layout_->takeAt(0)) {
-        if (QWidget *w = item->widget()) {
-          w->hide();
-          w->deleteLater();
-        }
-        delete item;
+      auto &row = iso_rows_[i];
+      {
+        QSignalBlocker block(row.check);
+        row.check->setChecked(checked);
       }
-      for (obs_source_t *source : sources_) {
-        const char *raw_uuid = obs_source_get_uuid(source);
-        const char *raw_name = obs_source_get_name(source);
-        const QString uuid = raw_uuid ? QString::fromUtf8(raw_uuid) : QString();
-        const QString name = raw_name && raw_name[0] ? QString::fromUtf8(raw_name)
-                                                     : QStringLiteral("OpenStream Camera");
-        const bool checked = isSourceSelectedForIso(source);
-        const bool is_previewed = (uuid == iso_preview_uuid_);
-        const auto conn = openstream_camera_connection_status(source);
-        const auto st = openstream_iso_recording_status(source);
-
-        auto *row = new QFrame(iso_sources_box_);
-        row->setFrameShape(QFrame::StyledPanel);
-        auto *hbox = new QHBoxLayout(row);
-        hbox->setContentsMargins(6, 4, 6, 4);
-        hbox->setSpacing(6);
-
-        auto *cb = new QCheckBox(row);
-        cb->setChecked(checked);
-        cb->setToolTip("Include " + name + " when clicking Record Selected");
-        connect(cb, &QCheckBox::toggled, this, [this, uuid](bool on) {
-          if (on) {
-            iso_unchecked_uuids_.erase(uuid);
-          } else {
-            iso_unchecked_uuids_.insert(uuid);
-          }
-          iso_source_list_key_.clear();
-          refreshIsoStatus();
-        });
-        hbox->addWidget(cb);
-
-        auto *preview_btn = new QToolButton(row);
-        preview_btn->setText(name);
-        preview_btn->setCheckable(true);
-        preview_btn->setChecked(is_previewed);
-        preview_btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
-        preview_btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        preview_btn->setToolTip("Preview " + name);
-        connect(preview_btn, &QToolButton::clicked, this, [this, uuid] {
-          iso_preview_uuid_ = uuid;
-          iso_preview_generation_ = 0;
-          iso_source_list_key_.clear();
-          refreshIsoStatus();
-          refreshIsoPreview();
-        });
-        hbox->addWidget(preview_btn, 1);
-
-        const QString badge_text =
-            st.recording ? QStringLiteral("REC \u00b7 %1").arg(formatCompactBytes(st.bytes_written))
-                         : conn.receiving ? QStringLiteral("Live")
-                                          : QStringLiteral("Offline");
-        auto *badge = new QLabel(badge_text, row);
-        makeSecondary(badge);
-        hbox->addWidget(badge);
-
-        iso_sources_layout_->addWidget(row);
-      }
+      row.check->setToolTip("Include " + name + " when clicking Record Selected");
+      if (row.preview_btn->text() != name) row.preview_btn->setText(name);
+      row.preview_btn->setChecked(source == preview_src);
+      row.preview_btn->setToolTip("Preview " + name);
+      row.badge->setText(badge);
     }
 
     const bool any_rec = recording_count > 0;
     iso_export_->setEnabled(!any_rec);
     iso_record_all_btn_->setEnabled(!sources_.empty() && (any_rec || selected_count > 0));
-    iso_record_all_btn_->setText(
+    const QString record_all_text =
         any_rec ? QStringLiteral("\u25a0 Stop All ISO")
-                : QStringLiteral("\u25cf Record Selected (%1)").arg(selected_count));
-    iso_record_all_btn_->setStyleSheet(
-        any_rec ? QStringLiteral(
-                      "QPushButton { background-color: #d73a49; color: #ffffff; font-weight: bold; }")
-                : QString());
+                : QStringLiteral("\u25cf Record Selected (%1)").arg(selected_count);
+    if (iso_record_all_btn_->text() != record_all_text) iso_record_all_btn_->setText(record_all_text);
+    if (iso_record_all_styled_ != any_rec) {
+      iso_record_all_styled_ = any_rec;
+      iso_record_all_btn_->setStyleSheet(
+          any_rec ? QStringLiteral(
+                        "QPushButton { background-color: #d73a49; color: #ffffff; font-weight: bold; }")
+                  : QString());
+    }
 
     const bool preview_rec =
         preview_src && openstream_iso_recording_status(preview_src).recording;
     iso_record_one_btn_->setEnabled(preview_src != nullptr);
-    iso_record_one_btn_->setText(preview_rec ? "Stop Previewed" : "Record Previewed");
+    const QString record_one_text = preview_rec ? "Stop Previewed" : "Record Previewed";
+    if (iso_record_one_btn_->text() != record_one_text) iso_record_one_btn_->setText(record_one_text);
 
     if (any_rec) {
       QString text = QStringLiteral("REC \u00b7 %1/%2 cam(s) \u00b7 %3 \u00b7 %4")
@@ -1880,7 +1890,10 @@ class OpenStreamDock final : public QWidget {
                           state.tier == "hot" ? "#ff9147" :
                           state.tier == "warm" ? "#eeb843" :
                           state.tier == "nominal" ? "#46c97d" : "#aab3bd";
-    safety_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(color));
+    if (safety_color_ != color) {
+      safety_color_ = color;
+      safety_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(color));
+    }
     safety_->setText(parts.join(QStringLiteral(" \u00b7 ")));
     safety_->setVisible(!parts.isEmpty());
   }
@@ -1905,7 +1918,9 @@ class OpenStreamDock final : public QWidget {
       QSignalBlocker block_auto(auto_sync_);
       QSignalBlocker block_manual(manual_sync_);
       auto_sync_->setChecked(sync.automatic);
-      if (replace_name || !manual_sync_->hasFocus()) manual_sync_->setValue(sync.manual_ms);
+      if ((replace_name || !manual_sync_->hasFocus()) && manual_sync_->value() != sync.manual_ms) {
+        manual_sync_->setValue(sync.manual_ms);
+      }
       timing_->setText(sync.latency_ms > 0
           ? QStringLiteral("%1 latency %2 ms · Sync delay %3 ms")
                 .arg(sync.measured ? "Measured" : "Estimated")
@@ -1927,8 +1942,11 @@ class OpenStreamDock final : public QWidget {
     }
 
     if (replace_name || !name_->hasFocus()) {
-      QSignalBlocker blocker(name_);
-      name_->setText(QString::fromUtf8(obs_source_get_name(source)));
+      const QString source_name = QString::fromUtf8(obs_source_get_name(source));
+      if (name_->text() != source_name) {
+        QSignalBlocker blocker(name_);
+        name_->setText(source_name);
+      }
     }
     const auto status = openstream_camera_connection_status(source);
     if (!status.receiving || status.manual) safety_->hide();
@@ -2178,10 +2196,15 @@ class OpenStreamDock final : public QWidget {
     mirror_->setChecked(can_transform && state.value("mirror").toBool());
     {
       QSignalBlocker block(exposure_);
-      exposure_->setRange(state.value("exposureMin").toInt(), state.value("exposureMax").toInt());
+      const int exp_min = state.value("exposureMin").toInt();
+      const int exp_max = state.value("exposureMax").toInt();
+      if (exposure_->minimum() != exp_min || exposure_->maximum() != exp_max) {
+        exposure_->setRange(exp_min, exp_max);
+      }
       exposure_->setEnabled(exposure_->minimum() < exposure_->maximum());
-      if (!exposure_->hasFocus()) {
-        exposure_->setValue(state.value("exposureCompensation").toInt());
+      const int exp_val = state.value("exposureCompensation").toInt();
+      if (!exposure_->hasFocus() && exposure_->value() != exp_val) {
+        exposure_->setValue(exp_val);
       }
       exposure_->setToolTip("One step = " +
                             QString::number(state.value("exposureStep").toDouble()) + " EV");
@@ -2225,23 +2248,33 @@ class OpenStreamDock final : public QWidget {
         }
       }
       const int selected = state.value("whiteBalanceMode").toInt(-1);
-      white_balance_group_->setExclusive(false);
-      for (auto *button : white_balance_group_->buttons()) {
-        button->setChecked(white_balance_group_->id(button) == selected);
+      if (white_balance_group_->checkedId() != selected) {
+        white_balance_group_->setExclusive(false);
+        for (auto *button : white_balance_group_->buttons()) {
+          button->setChecked(white_balance_group_->id(button) == selected);
+        }
+        white_balance_group_->setExclusive(true);
       }
-      white_balance_group_->setExclusive(true);
     }
     focus_at_->setEnabled(state.value("tapFocus").toBool());
     focus_x_->setEnabled(focus_at_->isEnabled());
     focus_y_->setEnabled(focus_at_->isEnabled());
     const double max_focus = state.value("focusMaxDiopters").toDouble();
-    manual_focus_->setRange(0, max_focus);
+    if (manual_focus_->minimum() != 0.0 || manual_focus_->maximum() != max_focus) {
+      manual_focus_->setRange(0, max_focus);
+    }
     manual_focus_->setEnabled(max_focus > 0);
     manual_focus_apply_->setEnabled(max_focus > 0);
     const double min_time = state.value("exposureTimeMinNs").toDouble() / 1000000;
     const double max_time = state.value("exposureTimeMaxNs").toDouble() / 1000000;
-    shutter_->setRange(min_time, max_time);
-    iso_->setRange(state.value("isoMin").toInt(), state.value("isoMax").toInt());
+    if (shutter_->minimum() != min_time || shutter_->maximum() != max_time) {
+      shutter_->setRange(min_time, max_time);
+    }
+    const int iso_min = state.value("isoMin").toInt();
+    const int iso_max = state.value("isoMax").toInt();
+    if (iso_->minimum() != iso_min || iso_->maximum() != iso_max) {
+      iso_->setRange(iso_min, iso_max);
+    }
     // Refresh recalled values once, preserving edits between typing and Set.
     auto refreshManual = [&](const char *key, auto *widget, double scale) {
       const auto value = state.value(key);
@@ -2270,6 +2303,7 @@ class OpenStreamDock final : public QWidget {
   }
 
   void refreshSources() {
+    if (exiting_) return;
     const auto *selected = currentSource();
     const QString selected_uuid = selected ? QString::fromUtf8(obs_source_get_uuid(selected)) : QString();
 
@@ -2278,7 +2312,7 @@ class OpenStreamDock final : public QWidget {
         [](void *opaque, obs_source_t *source) {
           auto *self = static_cast<OpenStreamDock *>(opaque);
           if (!openstream_is_camera_source(source)) return true;
-          self->sources_.push_back(obs_source_get_ref(source));
+          if (obs_source_t *ref = obs_source_get_ref(source)) self->sources_.push_back(ref);
           return true;
         },
         this);
@@ -2343,7 +2377,7 @@ class OpenStreamDock final : public QWidget {
                      .arg(sync.measured ? "" : "~")
                      .arg(qRound(sync.latency_ms)).arg(qRound(sync.delay_ms));
       }
-      choice->setText(label);
+      if (choice->text() != label) choice->setText(label);
     }
     updateSelectedSource(false);
     refreshExternalAudioSources();
@@ -2404,10 +2438,13 @@ class OpenStreamDock final : public QWidget {
     }
     if (obs_source_t *source = currentSource(); source && sync_status_) {
       const OpenStreamConnectionStatus conn = openstream_camera_connection_status(source);
+      auto hideSyncStatus = [this] {
+        if (!sync_status_->text().isEmpty()) sync_status_->clear();
+        sync_status_->hide();
+      };
       if (!conn.receiving) {
         if (sync_mic_btn_) sync_mic_btn_->setEnabled(false);
-        sync_status_->clear();
-        sync_status_->hide();
+        hideSyncStatus();
         return;
       }
       const QJsonDocument doc = QJsonDocument::fromJson(
@@ -2426,13 +2463,11 @@ class OpenStreamDock final : public QWidget {
               QStringLiteral("Live glass-to-OBS delay: %1 ms").arg(qRound(lat_ms)));
           sync_status_->show();
         } else {
-          sync_status_->clear();
-          sync_status_->hide();
+          hideSyncStatus();
         }
       } else {
         if (sync_mic_btn_) sync_mic_btn_->setEnabled(true);
-        sync_status_->clear();
-        sync_status_->hide();
+        hideSyncStatus();
       }
     }
   }
@@ -2442,6 +2477,7 @@ class OpenStreamDock final : public QWidget {
   QLabel *status_title_ = nullptr;
   QLabel *status_detail_ = nullptr;
   QLabel *safety_ = nullptr;
+  QString safety_color_;
   QPushButton *disconnect_ = nullptr;
   QWidget *source_picker_ = nullptr;
   QVBoxLayout *source_options_ = nullptr;
@@ -2524,8 +2560,14 @@ class OpenStreamDock final : public QWidget {
   QVBoxLayout *iso_sources_layout_ = nullptr;
   QLabel *iso_empty_label_ = nullptr;
   QLabel *iso_status_label_ = nullptr;
+  struct IsoSourceRow {
+    QCheckBox *check = nullptr;
+    QToolButton *preview_btn = nullptr;
+    QLabel *badge = nullptr;
+  };
   QPushButton *iso_record_all_btn_ = nullptr;
   QPushButton *iso_record_one_btn_ = nullptr;
+  std::optional<bool> iso_record_all_styled_;
   std::atomic<bool> capturing_cuts_{false};
   std::shared_ptr<TimelineExport> timeline_;
   std::future<QString> export_result_;
@@ -2540,10 +2582,12 @@ class OpenStreamDock final : public QWidget {
   QCheckBox *iso_skip_hidden_decode_ = nullptr;
   QCheckBox *iso_include_audio_ = nullptr;
   QString iso_preview_uuid_;
-  QString iso_source_list_key_;
+  QStringList iso_row_uuids_;
+  std::vector<IsoSourceRow> iso_rows_;
   std::set<QString> iso_unchecked_uuids_;
   std::vector<uint8_t> iso_preview_rgba_;
   uint64_t iso_preview_generation_ = 0;
+  bool iso_preview_showing_pixmap_ = false;
 
   // Settings
   QWidget *settings_ = nullptr;
@@ -2552,6 +2596,8 @@ class OpenStreamDock final : public QWidget {
   QTimer *refresh_ = nullptr;
   bool widget_shown_ = false;
   bool dock_exposed_ = true;
+  bool frontend_callback_registered_ = false;
+  bool exiting_ = false;
   QStringList source_entries_;
   std::vector<AudioEntry> audio_entries_;
   std::vector<obs_source_t *> sources_;
