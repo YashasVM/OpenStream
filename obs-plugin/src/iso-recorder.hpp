@@ -92,20 +92,9 @@ class IsoRecorder {
     bool valid = false;
 
     void clear();
-    bool copy_from(const StreamTemplate &src);
-  };
-
-  struct DrainSnapshot {
-    OpenStreamIsoRecordConfig config;
-    std::string camera_label, session_stamp;
-    uint64_t generation = 0, session_id = 0;
-    StreamTemplate tmpl;
-    bool active = false;
-    void clear() { config = {}; tmpl.clear(); active = false; }
   };
 
   void ensure_writer_started_locked();
-  void snapshot_drain_locked(bool move_template);
   void writer_loop();
   bool open_output_file_locked_writer(const OpenStreamIsoRecordConfig &cfg,
                                       const std::string &camera_label,
@@ -131,7 +120,6 @@ class IsoRecorder {
   static constexpr size_t kMaxQueuedPackets = 512;
   static constexpr size_t kMaxQueuedBytes = 32 * 1024 * 1024;
   static constexpr int64_t kMaxBackwardTimestampJumpUs = -1'000'000LL;
-  static constexpr int64_t kShutdownDrainTimeoutNs = 3'000'000'000LL;
 
   mutable std::mutex mutex_;
   std::condition_variable cv_;
@@ -160,7 +148,6 @@ class IsoRecorder {
   bool drop_until_keyframe_ = false;
 
   StreamTemplate stream_template_;
-  DrainSnapshot drain_;
   std::deque<QueuedPacket> queue_;
   size_t queued_bytes_ = 0;
 
@@ -173,12 +160,10 @@ class IsoRecorder {
   int active_height_ = 0;
   uint64_t active_generation_ = 0;
   uint64_t active_session_id_ = 0;
-  uint64_t active_video_packets_written_ = 0;
   uint64_t prior_segments_duration_ms_ = 0;
   int64_t last_out_video_dts_ = kNoPts;
   int64_t last_out_audio_dts_ = kNoPts;
   int64_t last_raw_video_dts_us_ = kNoPts;
-  int64_t last_raw_audio_dts_us_ = kNoPts;
   std::string active_output_path_;
   IsoTimestampRebaser rebaser_;
   VideoStreamParams local_video_params_;

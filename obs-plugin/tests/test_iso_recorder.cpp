@@ -1162,86 +1162,103 @@ void test_mpegts_large_keyframe_and_audio_first_probing() {
   }
 }
 
-void test_disconnect_and_stop_drain_queued_tail() {
-  EncodedSegment seg;
-  check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 60, 15, 90000, &seg));
-  for (const char *container : {"mkv", "mp4"}) {
-    TempDir dir(std::string("drain_tail_") + container);
+void test_backward_jump_audio_only_and_late_old_audio() {
+  EncodedSegment seg1, seg_fwd, seg_bwd;
+  check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 30, 15, 90000, &seg1));
+  // +4 s forward gap stays in seg1; -5 s backward reset splits to seg2.
+  check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 30, 15, 90000 + 5 * 90000, &seg_fwd));
+  check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 30, 15, 90000, &seg_bwd));
+
+  // 1. Forward gap stays in seg1; video backward jump splits to seg2; late old
+  // audio arriving right after seg2's opening keyframe is ignored.
+  {
+    TempDir dir("bwd_jump_late_audio");
     AVStream *vs = nullptr, *as = nullptr;
     AVFormatContext *tmpl_ctx = make_unprobed_template(AV_CODEC_ID_H264, true, &vs, &as);
     IsoRecorder rec;
     OpenStreamIsoRecordConfig cfg;
     cfg.output_dir = dir.path.string();
-    cfg.container = container;
     cfg.timeline = std::make_shared<IsoTimeline>();
     rec.on_stream_opened(vs, as);
-    check(rec.start(cfg, "DrainCam"));
-    push_interleaved(rec, seg, 0);
-    rec.on_stream_closed();
+    check(rec.start(cfg, "JumpCam"));
+    push_interleaved(rec, seg1, 0);
+    push_interleaved(rec, seg_fwd, 0);
+    wait_for_writer_drain(rec);
+    const uint64_t after_seg1 = rec.status().bytes_written;
+
+    // Push seg_bwd's opening IDR BEFORE a late old audio packet from seg_fwd,
+    // then the rest of seg_bwd.
+    rec.push_packet(seg_bwd.video_packets[0], true);
+    rec.push_packet(seg_fwd.audio_packets.back(), false);
+    push_interleaved(rec, seg_bwd, 1);
+    wait_for_writer_drain(rec, after_seg1 + 1);
     rec.stop();
     rec.shutdown();
     avformat_free_context(tmpl_ctx);
 
-    check(rec.status().last_error.empty() && rec.status().dropped_packets == 0);
+    const auto files = list_files(dir.path);
+    check(files.size() == 2 && cfg.timeline->clips.size() == 2);
+    check(verify_playable_file(files[0]).decoded_video_frames == 60);
+    const auto p2 = verify_playable_file(files[1]);
+    check(p2.decoded_video_frames == 30 && p2.decoded_audio_frames > 0);
+
+    AVFormatContext *fmt = nullptr;
+    check(avformat_open_input(&fmt, files[1].c_str(), nullptr, nullptr) == 0);
+    check(avformat_find_stream_info(fmt, nullptr) >= 0);
+    const int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    const int aidx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    AVPacket *pkt = av_packet_alloc();
+    int64_t prev_v_ms = INT64_MIN, max_a_ms = 0;
+    while (av_read_frame(fmt, pkt) >= 0) {
+      if (pkt->stream_index == vidx && pkt->pts != AV_NOPTS_VALUE) {
+        const int64_t ms = av_rescale_q(pkt->pts, fmt->streams[vidx]->time_base, AVRational{1, 1000});
+        if (prev_v_ms != INT64_MIN) check(ms - prev_v_ms > 5);
+        prev_v_ms = ms;
+      } else if (pkt->stream_index == aidx && pkt->pts != AV_NOPTS_VALUE) {
+        const int64_t ms = av_rescale_q(pkt->pts, fmt->streams[aidx]->time_base, AVRational{1, 1000});
+        max_a_ms = std::max(max_a_ms, ms);
+      }
+      av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+    avformat_close_input(&fmt);
+    check(max_a_ms < 2000);  // Late old +5 s audio must not enter seg2.
+  }
+
+  // 2. Audio-only backward jump must NOT close the file or drop video.
+  {
+    EncodedSegment cont_v;
+    check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 30, 15, 90000 + 30 * 3000, &cont_v));
+    TempDir dir("audio_only_bwd");
+    AVStream *vs = nullptr, *as = nullptr;
+    AVFormatContext *tmpl_ctx = make_unprobed_template(AV_CODEC_ID_H264, true, &vs, &as);
+    IsoRecorder rec;
+    OpenStreamIsoRecordConfig cfg;
+    cfg.output_dir = dir.path.string();
+    rec.on_stream_opened(vs, as);
+    check(rec.start(cfg, "AudJump"));
+    push_interleaved(rec, seg1, 0);
+    // Rewind audio by -3 s while video continues monotonically.
+    for (size_t i = 0; i < cont_v.video_packets.size(); ++i) {
+      rec.push_packet(cont_v.video_packets[i], true);
+      if (i < cont_v.audio_packets.size()) {
+        AVPacket *ap = av_packet_clone(cont_v.audio_packets[i]);
+        ap->pts -= 3 * 90000;
+        ap->dts -= 3 * 90000;
+        rec.push_packet(ap, false);
+        av_packet_free(&ap);
+      }
+    }
+    wait_for_writer_drain(rec);
+    rec.stop();
+    rec.shutdown();
+    avformat_free_context(tmpl_ctx);
+
     const auto files = list_files(dir.path);
     check(files.size() == 1);
-    const auto p = verify_playable_file(files[0]);
-    check(p.decoded_video_frames == static_cast<int>(seg.video_packets.size()));
-    check(p.decoded_audio_frames > 0 && cfg.timeline->clips.size() == 1);
-    std::cout << "PASS drain_tail " << container << ": " << p.decoded_video_frames << "v/"
-              << p.decoded_audio_frames << "a\n";
+    check(verify_playable_file(files[0]).decoded_video_frames == 60);
   }
-}
-
-void test_backward_timestamp_jump_splits_and_forward_gap_stays() {
-  EncodedSegment seg1, seg_fwd, seg_bwd;
-  check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 30, 15, 90000, &seg1));
-  // +4 s forward Wi-Fi gap: must stay in the same segment (in step with OBS).
-  check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 30, 15, 90000 + 5 * 90000, &seg_fwd));
-  // -5 s backward reset: must start a new segment instead of crushing frames.
-  check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 30, 15, 90000, &seg_bwd));
-
-  TempDir dir("ts_jumps");
-  AVStream *vs = nullptr, *as = nullptr;
-  AVFormatContext *tmpl_ctx = make_unprobed_template(AV_CODEC_ID_H264, true, &vs, &as);
-  IsoRecorder rec;
-  OpenStreamIsoRecordConfig cfg;
-  cfg.output_dir = dir.path.string();
-  cfg.container = "mkv";
-  cfg.timeline = std::make_shared<IsoTimeline>();
-  rec.on_stream_opened(vs, as);
-  check(rec.start(cfg, "JumpCam"));
-  push_interleaved(rec, seg1, 0);
-  push_interleaved(rec, seg_fwd, 0);
-  push_interleaved(rec, seg_bwd, 0);
-  rec.stop();
-  rec.shutdown();
-  avformat_free_context(tmpl_ctx);
-
-  const auto files = list_files(dir.path);
-  check(files.size() == 2 && cfg.timeline->clips.size() == 2);
-  const auto p1 = verify_playable_file(files[0]);
-  const auto p2 = verify_playable_file(files[1]);
-  check(p1.decoded_video_frames == 60 && p2.decoded_video_frames == 30);
-
-  // Verify seg2 has normal ~33 ms cadence (no 1 ms crushed timestamps).
-  AVFormatContext *fmt = nullptr;
-  check(avformat_open_input(&fmt, files[1].c_str(), nullptr, nullptr) == 0);
-  check(avformat_find_stream_info(fmt, nullptr) >= 0);
-  const int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-  AVPacket *pkt = av_packet_alloc();
-  int64_t prev_ms = INT64_MIN;
-  while (av_read_frame(fmt, pkt) >= 0) {
-    if (pkt->stream_index == vidx && pkt->pts != AV_NOPTS_VALUE) {
-      const int64_t ms = av_rescale_q(pkt->pts, fmt->streams[vidx]->time_base, AVRational{1, 1000});
-      if (prev_ms != INT64_MIN) check(ms - prev_ms > 5);
-      prev_ms = ms;
-    }
-    av_packet_unref(pkt);
-  }
-  av_packet_free(&pkt);
-  avformat_close_input(&fmt);
-  std::cout << "PASS backward_jump_splits_forward_gap_stays: seg1=60v, seg2=30v\n";
+  std::cout << "PASS backward_jump_audio_only_and_late_old_audio\n";
 }
 
 void test_corrupt_and_overflow_wait_for_keyframe() {
@@ -1266,6 +1283,7 @@ void test_corrupt_and_overflow_wait_for_keyframe() {
     rec.push_packet(bad, true);
     av_packet_free(&bad);
     for (size_t i = 6; i < seg.video_packets.size(); ++i) rec.push_packet(seg.video_packets[i], true);
+    wait_for_writer_drain(rec);
     rec.stop();
     rec.shutdown();
     avformat_free_context(tmpl_ctx);
@@ -1274,7 +1292,7 @@ void test_corrupt_and_overflow_wait_for_keyframe() {
     check(files.size() == 1 && verify_playable_file(files[0]).decoded_video_frames == 20);
   }
 
-  // 2. Queue-byte overflow drops subsequent P-frames until the next keyframe.
+  // 2. Queue-byte overflow drops subsequent P-frames until next keyframe.
   {
     TempDir dir("overflow_kf");
     AVStream *vs = nullptr, *as = nullptr;
@@ -1290,9 +1308,10 @@ void test_corrupt_and_overflow_wait_for_keyframe() {
     check(av_new_packet(huge, 33 * 1024 * 1024) == 0);
     huge->pts = seg.video_packets[5]->pts;
     huge->dts = seg.video_packets[5]->dts;
-    rec.push_packet(huge, true);  // Exceeds kMaxQueuedBytes -> triggers overflow
+    rec.push_packet(huge, true);
     av_packet_free(&huge);
     for (size_t i = 6; i < seg.video_packets.size(); ++i) rec.push_packet(seg.video_packets[i], true);
+    wait_for_writer_drain(rec);
     rec.stop();
     rec.shutdown();
     avformat_free_context(tmpl_ctx);
@@ -1320,6 +1339,8 @@ void test_same_label_untimed_kf_and_failed_first_write() {
     check(r1.start(cfg, "SameCam") && r2.start(cfg, "SameCam"));
     push_interleaved(r1, seg, 0);
     push_interleaved(r2, seg, 0);
+    wait_for_writer_drain(r1);
+    wait_for_writer_drain(r2);
     r1.stop(); r2.stop();
     r1.shutdown(); r2.shutdown();
     avformat_free_context(tmpl_ctx);
@@ -1352,9 +1373,10 @@ void test_same_label_untimed_kf_and_failed_first_write() {
     avformat_free_context(tmpl_ctx);
   }
 
-  // 3. Failed first write deletes the empty file instead of leaving it behind.
-  {
-    TempDir dir("failed_first_write");
+  // 3. Failed first write (both video-only and with audio enabled, where
+  // av_interleaved_write_frame holds packet #1) leaves no empty file behind.
+  for (bool with_audio : {false, true}) {
+    TempDir dir(with_audio ? "failed_first_av" : "failed_first_v");
     AVFormatContext *tmpl_ctx = avformat_alloc_context();
     AVStream *vs = avformat_new_stream(tmpl_ctx, nullptr);
     vs->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
@@ -1362,13 +1384,21 @@ void test_same_label_untimed_kf_and_failed_first_write() {
     vs->codecpar->width = 640;
     vs->codecpar->height = 360;
     vs->time_base = AVRational{1, 90000};
+    AVStream *as = nullptr;
+    if (with_audio) {
+      as = avformat_new_stream(tmpl_ctx, nullptr);
+      as->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+      as->codecpar->codec_id = AV_CODEC_ID_AAC;
+      as->codecpar->sample_rate = 48000;
+      av_channel_layout_default(&as->codecpar->ch_layout, 1);
+      as->time_base = AVRational{1, 90000};
+    }
 
     IsoRecorder rec;
     OpenStreamIsoRecordConfig cfg;
     cfg.output_dir = dir.path.string();
-    cfg.container = "mkv";
-    cfg.include_audio = false;
-    rec.on_stream_opened(vs, nullptr);
+    cfg.include_audio = with_audio;
+    rec.on_stream_opened(vs, as);
     check(rec.start(cfg, "FailWrite"));
     AVPacket *bad = av_packet_alloc();
     check(av_new_packet(bad, 4) == 0);
@@ -1378,6 +1408,12 @@ void test_same_label_untimed_kf_and_failed_first_write() {
     bad->flags = AV_PKT_FLAG_KEY;
     rec.push_packet(bad, true);
     av_packet_free(&bad);
+    if (with_audio && !seg.audio_packets.empty()) {
+      rec.push_packet(seg.audio_packets[0], false);
+    }
+    for (int i = 0; i < 50 && rec.status().last_error.empty(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     rec.stop();
     rec.shutdown();
     avformat_free_context(tmpl_ctx);
@@ -1415,8 +1451,7 @@ int main() {
   test_deferred_audio_wait_and_late_audio_segment_split();
   test_quick_stop_and_start_resets_session_state();
   test_mpegts_large_keyframe_and_audio_first_probing();
-  test_disconnect_and_stop_drain_queued_tail();
-  test_backward_timestamp_jump_splits_and_forward_gap_stays();
+  test_backward_jump_audio_only_and_late_old_audio();
   test_corrupt_and_overflow_wait_for_keyframe();
   test_same_label_untimed_kf_and_failed_first_write();
   test_annexb_memchr_scanner_edge_cases();
