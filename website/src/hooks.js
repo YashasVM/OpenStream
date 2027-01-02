@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import Lenis from "lenis";
+import { play } from "./sound.js";
 
 export const reducedMotion = () =>
   typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -35,16 +36,6 @@ export function useSmoothScroll() {
         offset: -76,
         duration,
         easing: easeInOutQuart,
-        onComplete: () => {
-          if (id === "#download") {
-            const hub = document.querySelector(".dl-hub");
-            if (hub) {
-              hub.classList.remove("dl-arrived");
-              void hub.offsetWidth;
-              hub.classList.add("dl-arrived");
-            }
-          }
-        },
       });
       history.replaceState(null, "", id);
     };
@@ -112,14 +103,15 @@ export function useScrolled(px = 12) {
   return scrolled;
 }
 
+function detectPlatform() {
+  const ua = navigator.userAgent || "";
+  if (/android/i.test(ua)) return "android";
+  if (/linux/i.test(ua) && !/cros/i.test(ua)) return "linux";
+  return "windows";
+}
+
 export function usePlatform() {
-  const [platform, setPlatform] = useState("windows");
-  useEffect(() => {
-    const ua = navigator.userAgent || "";
-    if (/android/i.test(ua)) setPlatform("android");
-    else if (/linux/i.test(ua) && !/cros/i.test(ua)) setPlatform("linux");
-  }, []);
-  return [platform, setPlatform];
+  return useState(detectPlatform);
 }
 
 export function useCopy() {
@@ -134,36 +126,6 @@ export function useCopy() {
     }
   };
   return [copied, copy];
-}
-
-function playShutterClick() {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const now = ctx.currentTime;
-    const len = Math.floor(ctx.sampleRate * 0.045);
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) {
-      const env = Math.exp(-i / (ctx.sampleRate * 0.008));
-      data[i] = (Math.random() * 2 - 1) * env;
-    }
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    const hp = ctx.createBiquadFilter();
-    hp.type = "bandpass";
-    hp.frequency.setValueAtTime(2400, now);
-    hp.Q.setValueAtTime(1.2, now);
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.18, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
-    src.connect(hp).connect(gain).connect(ctx.destination);
-    src.start(now);
-    setTimeout(() => ctx.close().catch(() => {}), 200);
-  } catch {
-    /* audio blocked or unsupported */
-  }
 }
 
 /** Pull down past the top edge (wheel or touch) to reveal a random HQ iOS emoji. */
@@ -195,7 +157,7 @@ export function usePullEmoji(count) {
 
       if (pull >= threshold && !triggered) {
         triggered = true;
-        playShutterClick();
+        play("shutter");
         const next = pickNext();
         clearTimeout(popResetTimer);
         setState({ pull, popped: true, idx: next });
