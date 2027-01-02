@@ -48,6 +48,6 @@ def test_optional_vendor_registration_and_documented_schema():
     assert "obs_get_source_by_uuid" in API and "obs_source_release(source)" in API
     docs = Path("docs/obs-automation.md").read_text(encoding="utf8")
     requests = re.findall(r'\{"(\w+)", Action::\w+\}', SCHEMA)
-    assert len(set(requests)) == 9
+    assert len(set(requests)) == 21
     for name in requests:
         assert f"`{name}`" in docs

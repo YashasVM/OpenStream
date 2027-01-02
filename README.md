@@ -114,7 +114,8 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 - [x] Continuous live zoom slider in OBS without queued stale commands
 - [x] Remote lens switching (ultrawide, wide, telephoto, front), torch toggle, and phone identify
 - [x] Live battery temperature and connection status in the OBS dock
-- [x] **All cameras** tab: state, connection, bitrate, round trip, loss, battery, and temperature for every phone, with Connect all and Disconnect all
+- [x] **All cameras** tab: state, connection, bitrate, round trip, loss, battery, and temperature for every phone, with Connect all, Disconnect all, and one-click **Match WB & Exposure** from an identifiable reference camera (copies settings within each phone's reported ranges and FPS shutter ceiling; does not calibrate colour across lenses or sensors)
+- [x] **Scene-bound camera presets & obs-websocket 5.x control:** Save, apply, and link per-camera presets to OBS scenes with rename/delete tracking, offline pending recall, and manual-override preservation, plus `openstream` vendor requests for presets, exposure, white balance, orientation, connect/disconnect, lens, zoom, torch, and ISO recording ([docs/obs-automation.md](docs/obs-automation.md))
 - [x] Shared Wi-Fi limit split between wireless phones. USB phones are exempt
 - [x] Update notice in the dock and the app. It asks GitHub once a day, sends nothing about you or your devices, and can be turned off
 - [x] Native FFmpeg decode directly in OBS (no virtual webcam)
@@ -159,7 +160,6 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 - [x] Automated test suite: OBS CTest, Android JVM unit tests, and 120+ Python native/pipeline contract tests
 
 ### In Progress
-- [ ] **Batch controls:** White balance and exposure matching across all cameras at once
 - [ ] **SRT encryption & multi-USB hardening:** End-to-end AES passphrase support (`SRTO_PASSPHRASE`) across OBS, Android, and IRL SRT, plus multi-USB tethering isolation
 
 ### Planned

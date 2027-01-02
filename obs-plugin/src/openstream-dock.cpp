@@ -1,9 +1,11 @@
 #include "obs-automation.hpp"
 #include "openstream-control-api.hpp"
+#include "camera-match.hpp"
 #include "camera-sync.hpp"
 #include "control-json.hpp"
 #include "iso-timeline.hpp"
 #include "camera-overview.hpp"
+#include "scene-presets.hpp"
 #include "update-notice.hpp"
 
 #include <QDateTime>
@@ -65,6 +67,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <optional>
 #include <set>
 #include <vector>
@@ -322,6 +325,7 @@ class OpenStreamDock final : public QWidget {
     auto *all_layout = new QVBoxLayout(all_content);
     all_layout->setContentsMargins(10, 12, 10, 12);
     overview_ = new CameraOverview(all_content);
+    overview_->setMatchHandler([this](const QString &uuid) { captureSettings({}, true, uuid); });
     all_layout->addWidget(overview_);
     all_layout->addStretch();
     all_scroll->setWidget(all_content);
@@ -361,6 +365,36 @@ class OpenStreamDock final : public QWidget {
     }
   }
 
+  void runRequest(automation::Action action, const QJsonObject &args) {
+    if (exiting_) return;
+    using automation::Action;
+    const QString preset = args.value("preset").toString().trimmed();
+    const QString uuid = args.value("sourceUuid").toString();
+    const QString scene = args.value("scene").toString();
+    if (action == Action::SavePreset) {
+      captureSettings(preset, false, uuid);
+    } else if (action == Action::MatchCameras) {
+      captureSettings({}, true, uuid);
+    } else if (action == Action::DeletePreset && library_.presets.contains(preset)) {
+      auto next = library_;
+      next.remove(preset);
+      persist(next, {}, "Preset and its scene links deleted.");
+    } else if (action == Action::LinkScenePreset && library_.presets.contains(preset)) {
+      auto next = library_;
+      next.scenes[scene][uuid] = preset;
+      const auto live = liveScenesByUuid();
+      for (auto it = live.cbegin(); it != live.cend(); ++it)
+        if (it.value() == scene) next.track_scene(it.key(), scene);
+      persist(next, preset, "Preset linked to scene.");
+    } else if (action == Action::UnlinkScenePreset && !library_.lookup(scene, uuid).isEmpty()) {
+      auto next = library_;
+      next.scenes[scene].remove(uuid);
+      if (next.scenes[scene].isEmpty()) next.scenes.remove(scene);
+      scene_presets::shared_preset_store().coordinator().clear_pending_for(uuid);
+      persist(next, {}, "Scene link removed.");
+    }
+  }
+
   void watchDockVisibility() {
     auto *dock = qobject_cast<QDockWidget *>(parentWidget());
     if (!dock) return;
@@ -377,6 +411,7 @@ class OpenStreamDock final : public QWidget {
  private:
   void handleFrontendExit() {
     exiting_ = true;
+    scene_presets::shared_preset_store().coordinator().begin_exit();
     if (refresh_) refresh_->stop();
     if (preview_timer_) preview_timer_->stop();
     if (zoom_send_timer_) zoom_send_timer_->stop();
@@ -386,6 +421,7 @@ class OpenStreamDock final : public QWidget {
       obs_frontend_remove_event_callback(&OpenStreamDock::onObsFrontendEvent, this);
     }
     openstream_stop_all_iso_recordings();
+    scene_presets::shared_preset_store().reset();
     releaseSources();
   }
 
@@ -702,11 +738,63 @@ class OpenStreamDock final : public QWidget {
     return name;
   }
 
+  static QString currentSceneUuid() {
+    auto *scene = obs_frontend_get_current_scene();
+    if (!scene) return {};
+    const auto uuid = QString::fromUtf8(obs_source_get_uuid(scene));
+    obs_source_release(scene);
+    return uuid;
+  }
+
+  static QMap<QString, QString> liveScenesByUuid() {
+    QMap<QString, QString> scenes;
+    obs_frontend_source_list list = {};
+    obs_frontend_get_scenes(&list);
+    for (size_t i = 0; i < list.sources.num; ++i) {
+      obs_source_t *s = list.sources.array[i];
+      if (!s) continue;
+      const char *uuid = obs_source_get_uuid(s);
+      const char *name = obs_source_get_name(s);
+      if (uuid && uuid[0] && name && name[0])
+        scenes.insert(QString::fromUtf8(uuid), QString::fromUtf8(name));
+    }
+    obs_frontend_source_list_free(&list);
+    return scenes;
+  }
+
+  static QString currentSceneCollection() {
+    char *raw = obs_frontend_get_current_scene_collection();
+    if (!raw) return {};
+    const QString name = QString::fromUtf8(raw);
+    bfree(raw);
+    return name;
+  }
+
   void updateSceneLink() {
     const auto scene = currentScene();
     const auto name = library_.lookup(scene, displayed_source_uuid_);
-    scene_link_->setText(scene.isEmpty() ? "No active scene" :
-        QString("%1: %2").arg(scene, name.isEmpty() ? "No preset linked" : name));
+    const bool waiting = !name.isEmpty() &&
+        scene_presets::shared_preset_store().coordinator().has_pending(displayed_source_uuid_, scene);
+    const auto linked_scenes = library_.scenes_for_source(displayed_source_uuid_);
+    const int other_count = static_cast<int>(linked_scenes.size()) - (name.isEmpty() ? 0 : 1);
+    QString text;
+    if (scene.isEmpty()) {
+      text = QStringLiteral("No active scene");
+    } else {
+      text = QString("%1: %2").arg(scene, name.isEmpty() ? "No preset linked" : name);
+      if (waiting) text += QStringLiteral(" (waiting for camera)");
+      if (other_count > 0)
+        text += QStringLiteral(" (+%1 other scene%2)").arg(other_count).arg(other_count == 1 ? "" : "s");
+    }
+    if (scene_link_->text() != text) scene_link_->setText(text);
+    QString tip;
+    if (!linked_scenes.isEmpty()) {
+      QStringList lines;
+      for (const QString &s : linked_scenes)
+        lines << QStringLiteral("%1: %2").arg(s, library_.lookup(s, displayed_source_uuid_));
+      tip = lines.join(QChar('\n'));
+    }
+    if (scene_link_->toolTip() != tip) scene_link_->setToolTip(tip);
   }
 
   camera_presets::Generation scene_generation_;
@@ -730,17 +818,57 @@ class OpenStreamDock final : public QWidget {
     return true;
   }
 
-  void recallScene(camera_presets::Generation::Ticket ticket) {
-    if (!ticket.current()) return;
+  void recallScene(camera_presets::Generation::Ticket scene_ticket) {
+    if (exiting_ || !scene_ticket.current()) return;
     const auto scene = currentScene();
-    updateSceneLink();
     const auto links = library_.scenes.value(scene);
-    for (auto it = links.begin(); it != links.end(); ++it) {
-      auto *source = obs_get_source_by_uuid(it.key().toUtf8().constData());
+    const auto actions = scene_presets::shared_preset_store().coordinator().plan_scene_recall(
+        scene, links, library_.presets, scene_ticket, [](const QString &uuid) {
+          auto *source = obs_get_source_by_uuid(uuid.toUtf8().constData());
+          if (!source) return false;
+          const auto status = openstream_camera_connection_status(source);
+          const bool ready = openstream_is_camera_source(source) && status.receiving && !status.manual;
+          obs_source_release(source);
+          return ready;
+        });
+    updateSceneLink();
+    for (const auto &action : actions) {
+      auto *source = obs_get_source_by_uuid(action.source_uuid.toUtf8().constData());
       if (!source) continue;
+      const auto ticket = action.ticket;
       if (openstream_is_camera_source(source) && openstream_camera_connection_status(source).receiving)
-        queuePreset(source, library_.presets.value(it.value()), camera_presets::Scope::Full, ticket);
+        queuePreset(source, library_.presets.value(action.preset_name), camera_presets::Scope::Full, ticket);
       obs_source_release(source);
+    }
+  }
+
+  void flushPendingSceneRecalls() {
+    if (exiting_) return;
+    const auto scene = currentScene();
+    if (scene.isEmpty()) return;
+    auto &coordinator = scene_presets::shared_preset_store().coordinator();
+    bool recalled = false;
+    for (obs_source_t *source : sources_) {
+      const auto status = openstream_camera_connection_status(source);
+      if (!status.receiving || status.manual) continue;
+      const QString uuid = QString::fromUtf8(obs_source_get_uuid(source));
+      if (const auto pending = coordinator.consume_pending_online(uuid, scene, library_)) {
+        queuePreset(source, library_.presets.value(pending->preset_name),
+                    camera_presets::Scope::Full, pending->ticket);
+        recalled = true;
+      }
+    }
+    if (recalled) updateSceneLink();
+  }
+
+  void reconcileScenes() {
+    if (exiting_) return;
+    auto next = library_;
+    if (scene_presets::shared_preset_store().coordinator().reconcile_scenes(
+            currentSceneCollection(), liveScenesByUuid(), next)) {
+      persist(std::move(next), {}, {});
+    } else {
+      updateSceneLink();
     }
   }
 
@@ -749,46 +877,113 @@ class OpenStreamDock final : public QWidget {
     const auto bytes = next.serialize();
     if (preset_path_.isEmpty() || !QDir().mkpath(QFileInfo(preset_path_).absolutePath()) ||
         !file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
-      flash("Could not save the camera preset file.");
+      if (!message.isEmpty()) flash("Could not save the camera preset file.");
       return;
     }
     for (auto it = library_.presets.cbegin(); it != library_.presets.cend(); ++it)
       if (!next.presets.contains(it.key())) save_generations_.remove(it.key());
     library_ = std::move(next);
+    scene_presets::shared_preset_store().publish(library_);
+    const QString prev_text = name.isEmpty() ? preset_names_->currentText() : name;
     preset_names_->clear();
     preset_names_->addItems(library_.presets.keys());
-    if (!name.isEmpty()) preset_names_->setCurrentText(name);
+    if (!prev_text.isEmpty() && library_.presets.contains(prev_text))
+      preset_names_->setCurrentText(prev_text);
     updateSceneLink();
-    flash(message);
+    if (!message.isEmpty()) flash(message);
   }
 
-  void captureSettings(const QString &name, bool match) {
-    auto *source = currentSource();
+  obs_source_t *findSourceByUuid(const QString &uuid) const {
+    if (uuid.isEmpty()) return currentSource();
+    for (obs_source_t *source : sources_) {
+      const char *raw = obs_source_get_uuid(source);
+      if (raw && QString::fromUtf8(raw) == uuid) return source;
+    }
+    return nullptr;
+  }
+
+  void captureSettings(const QString &name, bool match, const QString &reference_uuid = {}) {
+    auto *source = findSourceByUuid(reference_uuid);
     if (!source) return showNoSource();
     if (!match && name.isEmpty()) return flash("Enter a preset name first.");
-    const auto uuid = displayed_source_uuid_;
+    const QString uuid = QString::fromUtf8(obs_source_get_uuid(source));
+    const QString ref_name = QString::fromUtf8(obs_source_get_name(source));
     const auto generation = match ? camera_presets::Generation::Ticket{} : save_generations_[name].advance();
     auto *watcher = new QFutureWatcher<QJsonObject>(this);
-    connect(watcher, &QFutureWatcher<QJsonObject>::finished, this, [this, watcher, uuid, name, match, generation] {
+    connect(watcher, &QFutureWatcher<QJsonObject>::finished, this, [this, watcher, uuid, ref_name, name, match, generation] {
       watcher->deleteLater();
       if (!generation.current()) return;
-      if (watcher->future().resultCount() == 0 || !camera_presets::valid(watcher->result()))
+      if (watcher->future().resultCount() == 0 || !camera_presets::valid(watcher->result())) {
+        if (match && overview_) overview_->showMatchSummary("Could not read settings from " + ref_name + ".");
         return flash("Could not read camera settings.");
+      }
       const auto settings = watcher->result();
       if (!match) {
         auto next = library_;
         next.presets.insert(name, settings);
         return persist(next, name, "Camera preset saved.");
       }
+      struct BatchState {
+        QString ref_name;
+        QJsonObject ref_preset;
+        std::vector<camera_match::CameraReport> reports;
+        int pending = 0;
+      };
+      auto batch = std::make_shared<BatchState>();
+      batch->ref_name = ref_name;
+      batch->ref_preset = settings;
       int connected = 0, queued = 0;
       for (auto *target : sources_) {
+        const QString target_uuid = QString::fromUtf8(obs_source_get_uuid(target));
         if (QString::fromUtf8(obs_source_get_uuid(target)) == uuid) continue;
+        const QString target_name = QString::fromUtf8(obs_source_get_name(target));
         const auto status = openstream_camera_connection_status(target);
-        if (!status.receiving || status.manual) continue;
+        if (!status.receiving || status.manual) {
+          batch->reports.push_back(camera_match::make_skipped_report(
+              target_name, target_uuid,
+              status.manual ? QStringLiteral("manual SRT source") : QStringLiteral("not connected")));
+          continue;
+        }
         ++connected;
-        if (queuePreset(target, settings, camera_presets::Scope::Match)) ++queued;
+        const auto ticket =
+            scene_presets::shared_preset_store().coordinator().record_manual_change(target_uuid);
+        auto future = openstream_apply_preset_detailed(target, settings, camera_presets::Scope::Match, ticket);
+        if (!future) {
+          camera_match::CameraReport failed{target_name, target_uuid, {}};
+          failed.report.outcome = camera_presets::CameraOutcome::Failed;
+          failed.report.reason = QStringLiteral("control queue full");
+          batch->reports.push_back(std::move(failed));
+          continue;
+        }
+        ++queued;
+        const size_t slot = batch->reports.size();
+        batch->reports.push_back({target_name, target_uuid, {}});
+        ++batch->pending;
+        auto *apply_watcher = new QFutureWatcher<camera_presets::ApplyReport>(this);
+        connect(apply_watcher, &QFutureWatcher<camera_presets::ApplyReport>::finished, this,
+                [this, apply_watcher, batch, slot] {
+                  apply_watcher->deleteLater();
+                  if (apply_watcher->future().resultCount() > 0) {
+                    batch->reports[slot].report = apply_watcher->result();
+                  } else {
+                    batch->reports[slot].report.outcome = camera_presets::CameraOutcome::Failed;
+                    batch->reports[slot].report.reason = QStringLiteral("camera did not respond");
+                  }
+                  if (--batch->pending == 0) {
+                    const QString summary = camera_match::format_batch_summary(
+                        batch->ref_name, batch->ref_preset, batch->reports);
+                    if (overview_) overview_->showMatchSummary(summary);
+                    flash(summary.section(QChar('\n'), 0, 0));
+                  }
+                });
+        apply_watcher->setFuture(*future);
       }
-      flash(connected ? QString("Match All queued for %1 of %2 cameras.").arg(queued).arg(connected)
+      if (batch->pending == 0) {
+        const QString summary = camera_match::format_batch_summary(
+            batch->ref_name, batch->ref_preset, batch->reports);
+        if (overview_) overview_->showMatchSummary(summary);
+      }
+      flash(connected ? QString("Match WB & Exposure queued for %1 of %2 cameras.").arg(queued).arg(connected)
                       : "No other connected cameras.");
     });
     watcher->setFuture(openstream_capture_preset(source));
@@ -810,7 +1005,7 @@ class OpenStreamDock final : public QWidget {
     auto *apply = new QPushButton("Apply", section);
     auto *remove = new QPushButton("Delete", section);
     auto *match = new QPushButton("Match All", section);
-    match->setToolTip("Copy white balance and exposure to all other connected cameras");
+    match->setToolTip(QString::fromUtf8(camera_match::kNoColorCalibrationNotice));
     grid->addWidget(save, 1, 0);
     grid->addWidget(apply, 1, 1);
     grid->addWidget(remove, 2, 0);
@@ -820,7 +1015,8 @@ class OpenStreamDock final : public QWidget {
     scene_link_->setTextFormat(Qt::PlainText);
     grid->addWidget(scene_link_, 3, 0, 1, 2);
     auto *link = new QPushButton("Link scene", section);
-    link->setToolTip("Apply this preset to this camera when the current program scene goes live");
+    link->setToolTip("Apply this preset to this camera when the current program scene goes live. "
+                     "Manual changes made afterwards stay in effect until you switch scenes.");
     auto *unlink = new QPushButton("Unlink", section);
     grid->addWidget(link, 4, 0);
     grid->addWidget(unlink, 4, 1);
@@ -835,13 +1031,17 @@ class OpenStreamDock final : public QWidget {
         blog(LOG_WARNING, "[OpenStream] Cannot load camera-presets.json");
       }
     }
+    scene_presets::shared_preset_store().publish(library_);
+    reconcileScenes();
     preset_names_->addItems(library_.presets.keys());
     auto name = [this] { return preset_names_->currentText().trimmed(); };
     connect(save, &QPushButton::clicked, this, [this, name] { captureSettings(name(), false); });
     connect(match, &QPushButton::clicked, this, [this] { captureSettings({}, true); });
     connect(apply, &QPushButton::clicked, this, [this, name] {
       if (!library_.presets.contains(name())) return flash("Select a saved preset first.");
-      flash(queuePreset(currentSource(), library_.presets.value(name()), camera_presets::Scope::Full)
+      const auto ticket =
+          scene_presets::shared_preset_store().coordinator().record_manual_change(displayed_source_uuid_);
+      flash(queuePreset(currentSource(), library_.presets.value(name()), camera_presets::Scope::Full, ticket)
                 ? "Camera preset queued." : "Could not queue camera preset.");
     });
     connect(remove, &QPushButton::clicked, this, [this, name] {
@@ -856,6 +1056,7 @@ class OpenStreamDock final : public QWidget {
       if (!library_.presets.contains(name())) return flash("Select a saved preset first.");
       auto next = library_;
       next.scenes[scene][displayed_source_uuid_] = name();
+      next.track_scene(currentSceneUuid(), scene);
       persist(next, name(), "Preset linked to current scene.");
     });
     connect(unlink, &QPushButton::clicked, this, [this, name] {
@@ -864,6 +1065,7 @@ class OpenStreamDock final : public QWidget {
       auto next = library_;
       next.scenes[scene].remove(displayed_source_uuid_);
       if (next.scenes[scene].isEmpty()) next.scenes.remove(scene);
+      scene_presets::shared_preset_store().coordinator().clear_pending_for(displayed_source_uuid_);
       persist(next, name(), "Scene link removed.");
     });
     return section;
@@ -1280,12 +1482,25 @@ class OpenStreamDock final : public QWidget {
             }
           },
           Qt::QueuedConnection);
+    } else if (event == OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED) {
+      QMetaObject::invokeMethod(self, [self] {
+        if (!self->exiting_) self->reconcileScenes();
+      }, Qt::QueuedConnection);
+    } else if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING) {
+      scene_presets::shared_preset_store().coordinator().suspend_reconcile();
     } else if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP) {
+      scene_presets::shared_preset_store().coordinator().suspend_reconcile();
       if (QThread::currentThread() == self->thread()) self->releaseSources();
       else QMetaObject::invokeMethod(self, [self] { self->releaseSources(); }, Qt::BlockingQueuedConnection);
     } else if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED) {
-      QMetaObject::invokeMethod(self, [self] { self->refreshSources(); }, Qt::QueuedConnection);
+      QMetaObject::invokeMethod(self, [self] {
+        if (self->exiting_) return;
+        scene_presets::shared_preset_store().coordinator().resume_reconcile();
+        self->reconcileScenes();
+        self->refreshSources();
+      }, Qt::QueuedConnection);
     } else if (event == OBS_FRONTEND_EVENT_EXIT) {
+      scene_presets::shared_preset_store().coordinator().begin_exit();
       if (QThread::currentThread() == self->thread()) self->handleFrontendExit();
       else openstream_stop_all_iso_recordings();
     }
@@ -1825,6 +2040,8 @@ class OpenStreamDock final : public QWidget {
     }
     const bool queued = openstream_post_camera_command(source, path, body);
     if (queued) {
+      if (std::strcmp(path, "/identify") != 0)
+        scene_presets::shared_preset_store().coordinator().record_manual_change(displayed_source_uuid_);
       openstream_request_camera_status(source);
     } else {
       flash("Camera is not connected.");
@@ -2319,6 +2536,7 @@ class OpenStreamDock final : public QWidget {
 
     // Also reconcile visibility edits and newly added sources on the existing timer.
     refreshTally();
+    flushPendingSceneRecalls();
     source_index_ = sources_.empty() ? -1 : 0;
     if (!selected_uuid.isEmpty()) {
       for (size_t i = 0; i < sources_.size(); ++i) {
@@ -2608,6 +2826,10 @@ QPointer<OpenStreamDock> g_dock;
 
 void openstream_dock_action(automation::Action action) {
   if (g_dock) g_dock->runAction(action);
+}
+
+void openstream_dock_request(automation::Action action, const QJsonObject &args) {
+  if (g_dock) g_dock->runRequest(action, args);
 }
 
 void openstream_register_dock() {

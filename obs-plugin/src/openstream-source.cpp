@@ -854,10 +854,30 @@ std::optional<QFuture<camera_presets::ApplyResult>> openstream_apply_preset(
   if (!queue_preset(source, [preset, scope, ticket, promise](const PresetTarget &target) {
         const auto result = camera_presets::apply(target, preset, scope, ticket, [] {
           std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        });
+        }, target.phone.fps);
         if (result == camera_presets::ApplyResult::Partial || result == camera_presets::ApplyResult::Failed)
           blog(LOG_WARNING, "[OpenStream] Could not apply all camera settings to %s", target.phone.name.c_str());
         promise->addResult(result);
+        promise->finish();
+      })) return std::nullopt;
+  return future;
+}
+
+std::optional<QFuture<camera_presets::ApplyReport>> openstream_apply_preset_detailed(
+    obs_source_t *source, const QJsonObject &preset, camera_presets::Scope scope,
+    camera_presets::Generation::Ticket ticket) {
+  if (!camera_presets::valid(preset)) return std::nullopt;
+  auto promise = std::make_shared<QPromise<camera_presets::ApplyReport>>();
+  promise->start();
+  auto future = promise->future();
+  if (!queue_preset(source, [preset, scope, ticket, promise](const PresetTarget &target) {
+        const auto report = camera_presets::apply_detailed(target, preset, scope, ticket, [] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }, target.phone.fps);
+        if (report.status == camera_presets::ApplyResult::Partial ||
+            report.status == camera_presets::ApplyResult::Failed)
+          blog(LOG_WARNING, "[OpenStream] Could not apply all camera settings to %s", target.phone.name.c_str());
+        promise->addResult(report);
         promise->finish();
       })) return std::nullopt;
   return future;
@@ -1095,6 +1115,7 @@ OpenStreamConnectionStatus openstream_camera_connection_status(obs_source_t *sou
     status.message = owned->slot_status;
     status.transport = owned->connection_transport;
     if (owned->active_phone) {
+      status.fps = owned->active_phone->fps;
       status.phone = owned->active_phone->name;
       status.phone_transport =
           owned->active_phone->hotspot ? "hotspot" : owned->active_phone->transport;
