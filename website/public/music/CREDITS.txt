@@ -1,8 +1,10 @@
 Music on os.yash0.in. All three tracks are CC0 (public domain dedication):
 https://creativecommons.org/publicdomain/zero/1.0/
 
-a-cup-of-tea.m4a   "A cup of tea" by TAD       https://opengameart.org/content/lofi-compilation
-morning-rain.m4a   "Morning rain" by TAD       https://opengameart.org/content/lofi-compilation
-chill-lofi.m4a     "Chill lofi inspired" by omfgdude   https://opengameart.org/content/chill-lofi-inspired
+a-cup-of-tea.mp3   "A cup of tea" by TAD       https://opengameart.org/content/lofi-compilation
+morning-rain.mp3   "Morning rain" by TAD       https://opengameart.org/content/lofi-compilation
+chill-lofi.mp3     "Chill lofi inspired" by omfgdude   https://opengameart.org/content/chill-lofi-inspired
 
-Trimmed, levelled to -20 LUFS and re-encoded as AAC.
+Trimmed, levelled to -20 LUFS and re-encoded as MP3. Keep them as .mp3: Cloudflare
+answers range requests only for file types it caches, and .m4a is not one, so
+seeking fails and Safari may not play the file.
