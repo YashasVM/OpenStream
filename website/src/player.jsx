@@ -13,20 +13,15 @@ const store = {
   set: (k, v) => { try { localStorage.setItem(`openstream-music-${k}`, v); } catch { /* storage blocked */ } },
 };
 const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-const savedVolume = () => {
-  const v = parseFloat(store.get("volume"));
-  return v >= 0 && v <= 1 ? v : 0.4;
-};
+const VOLUME = 0.4;
 
 const icons = {
   play: "M3 1h2v1h2v1h2v1h2v1h2v2h-2v1H9v1H7v1H5v1H3z",
   pause: "M2 1h3v10H2zM7 1h3v10H7z",
   next: "M1 1h2v1h2v1h2v2h1V1h3v10H8V7H7v2H5v1H3v1H1z",
   prev: "M11 1H9v1H7v1H5v2H4V1H1v10h3V7h1v2h2v1h2v1h2z",
-  hide: "M1 4h2v1h2v1h2V5h2V4h2v2H9v1H7v1H5V7H3V6H1z",
-  show: "M1 8h2V7h2V6h2v1h2v1h2V6H9V5H7V4H5v1H3v1H1z",
 };
-const Icon = ({ name }) => <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><path d={icons[name]} /></svg>;
+const Icon = ({ name }) => <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><path d={icons[name]} /></svg>;
 
 export function Player() {
   const audio = useRef(null);
@@ -36,13 +31,8 @@ export function Player() {
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
   const [length, setLength] = useState(tracks[0].length);
-  const [volume, setVolume] = useState(savedVolume);
-  const [open, setOpen] = useState(() => (store.get("open") ? store.get("open") === "yes" : window.innerWidth > 680));
   const sound = useSound();
   const track = tracks[i];
-
-  const volumeRef = useRef(volume);
-  volumeRef.current = volume;
 
   const fadeTo = (target, ms) => {
     cancelAnimationFrame(fade.current);
@@ -63,7 +53,7 @@ export function Player() {
     if (el.paused) el.volume = 0;
     try {
       await el.play();
-      fadeTo(volumeRef.current, 1200);
+      fadeTo(VOLUME, 1200);
       return true;
     } catch {
       wanted.current = false;
@@ -129,8 +119,8 @@ export function Player() {
     let back = 0;
     const off = onDemo((ms) => {
       clearTimeout(back);
-      fadeTo(volumeRef.current * 0.12, 200);
-      back = setTimeout(() => fadeTo(volumeRef.current, 900), ms);
+      fadeTo(VOLUME * 0.12, 200);
+      back = setTimeout(() => fadeTo(VOLUME, 900), ms);
     });
     return () => { off(); clearTimeout(back); cancelAnimationFrame(fade.current); };
   }, []);
@@ -153,14 +143,12 @@ export function Player() {
     set("previoustrack", () => go(-1));
   });
 
-  const show = (next) => { setOpen(next); store.set("open", next ? "yes" : "no"); };
-  const control = (name, label, onClick, className = "") => (
-    <button type="button" className={`pl-btn ${className}`} aria-label={label} title={label} data-snd="none" onClick={onClick}><Icon name={name} /></button>
+  const control = (name, label, onClick) => (
+    <button type="button" aria-label={label} title={label} data-snd="none" onClick={onClick}><Icon name={name} /></button>
   );
-  const main = control(playing ? "pause" : "play", playing ? "Pause music" : "Play music", toggle, "pl-main");
 
   return (
-    <aside className={`player${open ? " open" : ""}${playing ? " playing" : ""}`} aria-label="Music player">
+    <aside className="player" aria-label="Music player">
       <audio
         ref={audio}
         src={`/music/${track.file}.m4a`}
@@ -171,45 +159,18 @@ export function Player() {
         onLoadedMetadata={(e) => setLength(e.currentTarget.duration)}
         onEnded={() => { wanted.current = true; setI((n) => (n + 1) % tracks.length); }}
       />
-      <div className="pl-top">
-        {!open && main}
-        <span className="pl-bars" aria-hidden="true"><i /><i /><i /><i /></span>
-        <div className="pl-meta">
-          <strong>{track.title}</strong>
-          {open && <span>{track.artist} · <a href={track.url} target="_blank" rel="noreferrer" data-snd="none">CC0</a> · {i + 1} of {tracks.length}</span>}
-        </div>
-        {control(open ? "hide" : "show", open ? "Minimize player" : "Open player", () => show(!open))}
-      </div>
-      {open && (
-        <>
-          <div className="pl-seek">
-            <span>{clock(time)}</span>
-            <input
-              type="range" min="0" max={length} step="1" value={Math.min(time, length)}
-              style={{ "--p": `${(Math.min(time, length) / length) * 100}%` }}
-              aria-label="Seek" aria-valuetext={`${clock(time)} of ${clock(length)}`}
-              onChange={(e) => { const t = Number(e.target.value); audio.current.currentTime = t; setTime(t); }}
-            />
-            <span>{clock(length)}</span>
-          </div>
-          <div className="pl-controls">
-            {control("prev", "Previous track", () => go(-1))}
-            {main}
-            {control("next", "Next track", () => go(1))}
-            <input
-              className="pl-volume" type="range" min="0" max="1" step="0.05" value={volume}
-              style={{ "--p": `${volume * 100}%` }} aria-label="Music volume" aria-valuetext={`${Math.round(volume * 100)}%`}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                cancelAnimationFrame(fade.current);
-                audio.current.volume = v;
-                setVolume(v);
-                store.set("volume", String(v));
-              }}
-            />
-          </div>
-        </>
-      )}
+      {control("prev", "Previous track", () => go(-1))}
+      {control(playing ? "pause" : "play", playing ? "Pause music" : "Play music", toggle)}
+      {control("next", "Next track", () => go(1))}
+      <p>
+        {track.title} <a href={track.url} target="_blank" rel="noreferrer" data-snd="none" title="Public domain (CC0). Open the source.">{track.artist}</a>
+      </p>
+      <input
+        type="range" min="0" max={length} step="1" value={Math.min(time, length)}
+        style={{ "--p": `${(Math.min(time, length) / length) * 100}%` }}
+        aria-label="Seek" aria-valuetext={`${clock(time)} of ${clock(length)}`}
+        onChange={(e) => { const t = Number(e.target.value); audio.current.currentTime = t; setTime(t); }}
+      />
     </aside>
   );
 }
