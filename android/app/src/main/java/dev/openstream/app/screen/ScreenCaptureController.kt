@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.IBinder
 import android.view.Surface
@@ -15,29 +16,63 @@ class ScreenCaptureController(context: Context) {
     private var connection: ServiceConnection? = null
     private var binder: ScreenCaptureService.LocalBinder? = null
 
-    fun consentIntent(): Intent = context.getSystemService(MediaProjectionManager::class.java)
-        .createScreenCaptureIntent()
+    fun consentIntent(): Intent {
+        val manager = context.getSystemService(MediaProjectionManager::class.java)
+        return ScreenCaptureSdk.createConsentIntent(manager)
+    }
 
-    fun start(resultCode: Int, data: Intent, surface: Surface, width: Int, height: Int,
-              densityDpi: Int, microphone: Boolean, onStopped: (String) -> Unit) {
+    fun start(
+        resultCode: Int,
+        data: Intent,
+        surface: Surface,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        microphone: Boolean,
+        notificationText: String? = null,
+        onProjectionReady: ((MediaProjection) -> Unit)? = null,
+        onBeforeProjectionStop: (() -> Unit)? = null,
+        onContentVisibilityChanged: ((Boolean) -> Unit)? = null,
+        onStopped: (String) -> Unit,
+    ) {
         require(resultCode == Activity.RESULT_OK) { "Screen sharing consent is required" }
         check(connection == null) { "Screen sharing is already starting or active" }
-        val intent = Intent(context, ScreenCaptureService::class.java).putExtra("microphone", microphone)
+        val intent = Intent(context, ScreenCaptureService::class.java)
+            .putExtra(ScreenCaptureService.EXTRA_MICROPHONE, microphone)
+            .apply {
+                if (notificationText != null) {
+                    putExtra(ScreenCaptureService.EXTRA_NOTIFICATION_TEXT, notificationText)
+                }
+            }
         val serviceConnection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, service: IBinder) {
                 if (connection !== this) return
                 val local = service as ScreenCaptureService.LocalBinder
                 binder = local
-                local.capture(resultCode, data, surface, width, height, densityDpi, microphone) { reason ->
+                local.capture(
+                    resultCode = resultCode,
+                    data = data,
+                    surface = surface,
+                    width = width,
+                    height = height,
+                    densityDpi = densityDpi,
+                    microphone = microphone,
+                    notificationText = notificationText,
+                    onProjectionReady = onProjectionReady,
+                    onBeforeProjectionStop = onBeforeProjectionStop,
+                    onContentVisibilityChanged = onContentVisibilityChanged,
+                ) { reason ->
                     stop()
                     onStopped(reason)
                 }
             }
+
             override fun onServiceDisconnected(name: ComponentName) {
                 if (connection !== this) return
                 stop()
                 onStopped("Screen sharing service disconnected")
             }
+
             override fun onNullBinding(name: ComponentName) = onServiceDisconnected(name)
             override fun onBindingDied(name: ComponentName) = onServiceDisconnected(name)
         }
@@ -51,6 +86,10 @@ class ScreenCaptureController(context: Context) {
             stop()
             throw error
         }
+    }
+
+    fun updateNotification(text: String, includeMicrophone: Boolean) {
+        binder?.updateNotification(text, includeMicrophone)
     }
 
     fun stop() {

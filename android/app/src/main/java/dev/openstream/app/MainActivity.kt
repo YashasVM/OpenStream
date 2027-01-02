@@ -90,6 +90,8 @@ import dev.openstream.app.encoder.MediaCodecVideoEncoder
 import dev.openstream.app.encoder.advertisedMimeType
 import dev.openstream.app.irl.IrlStreamService
 import dev.openstream.app.screen.ScreenCaptureController
+import dev.openstream.app.screen.ScreenShareDialogs
+import dev.openstream.app.screen.ScreenShareSession
 import dev.openstream.app.stream.AdaptiveBitrateController
 import dev.openstream.app.stream.SafetyStatus
 import dev.openstream.app.stream.ThermalSafety
@@ -198,7 +200,8 @@ class MainActivity : Activity() {
         private var beat = 0
         override fun run() {
             if (displayOff || !activityStarted) return
-            val meter = audioEncoder.meter ?: checkedMeter()
+            val activeMuted = if (screenCaptureActive) screenShareSession.isMuted else micMuted
+            val meter = (if (screenCaptureActive) screenShareSession.activeMeter else null) ?: audioEncoder.meter ?: checkedMeter()
             if (meter != null) meter.pollLevels()
             deck.level(meter?.rmsDb, meter?.peakDb ?: 0.0)
             if (micOnlyMode) {
@@ -207,7 +210,7 @@ class MainActivity : Activity() {
                 micOnlyWave.push(if (meter == null) 0f else ((60 + meter.peakDb) / 60).toFloat())
             }
             // The live mark breathes with the voice.
-            val loud = if (meter == null || liveSinceMs == 0L || micMuted || !DeckStyle.motion || statusDot.visibility != View.VISIBLE) 0f else ((meter.rmsDb + 50) / 38).toFloat().coerceIn(0f, 1f)
+            val loud = if (meter == null || liveSinceMs == 0L || activeMuted || !DeckStyle.motion || statusDot.visibility != View.VISIBLE) 0f else ((meter.rmsDb + 50) / 38).toFloat().coerceIn(0f, 1f)
             val dotScale = 1f + 0.35f * loud
             if (kotlin.math.abs(dotScale - lastDotScale) >= 0.01f) {
                 lastDotScale = dotScale
@@ -297,6 +300,7 @@ class MainActivity : Activity() {
     private var activeStreamBitrate: Int = streamConfig.bitrate
     private val callerLifecycleLock = Any()
     private lateinit var screenCapture: ScreenCaptureController
+    private lateinit var screenShareSession: ScreenShareSession
     @Volatile private var screenCaptureActive = false
     @Volatile private var highRoute: UsbStreamRoute.Verified? = null
     private var pendingHighRoute: UsbStreamRoute.Verified? = null
@@ -366,6 +370,29 @@ class MainActivity : Activity() {
         activeUiInstance = this
         enableEdgeToEdge()
         screenCapture = ScreenCaptureController(this)
+        screenShareSession = ScreenShareSession(
+            context = this,
+            screenCapture = screenCapture,
+            onUiStateChanged = {
+                if (screenCaptureActive && !isDestroyed) {
+                    statusDetail.text = screenShareSession.statusDetail()
+                    refreshDeck()
+                }
+            },
+            onAudioSilenceChanged = { silenced ->
+                audioSilencedBySystem = silenced
+                mainHandler.post {
+                    if (silenced && isLiveSessionActive()) {
+                        statusDetail.text = "Microphone silenced by Android privacy switch or another app"
+                    } else if (screenCaptureActive && !isDestroyed) {
+                        statusDetail.text = screenShareSession.statusDetail()
+                    }
+                }
+            },
+            onNoticeToast = { message ->
+                if (!isDestroyed) showHudToast(message, isWarn = true)
+            },
+        )
         requestRuntimePermissions()
         setContentView(R.layout.activity_main)
         bindViews()
@@ -953,6 +980,7 @@ class MainActivity : Activity() {
         monitorAllowed = false
         micMonitor.requestStop()
         cameraWorker.shutdownNow()
+        screenShareSession.reset()
         screenCapture.stop()
         if (screenCaptureActive) stopStream(updateStatus = false)
         runCatching { multiPathMonitor?.stop() }
@@ -1064,9 +1092,8 @@ class MainActivity : Activity() {
                 val expectedListenerGen = listenerGeneration
                 val expectedCallerGen = callerGeneration
                 val densityDpi = resources.displayMetrics.densityDpi
-                val microphone = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
-                    getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
-                        .getBoolean(SettingsActivity.KEY_MICROPHONE_ENABLED, true)
+                val capturedClient = streamClient
+                val capturedConfig = streamConfig
                 screenCaptureActive = true
                 camera.onFrameSettingsChanged?.invoke()
                 renderStreamSourceButton()
@@ -1082,6 +1109,7 @@ class MainActivity : Activity() {
                                 callerGeneration == expectedCallerGen &&
                                 activeTargetName != null) { "Screen sharing session ended" }
                             camera.stop()
+                            audioEncoder.stop()
                             releaseDynamicScalerLocked()
                             adaptiveSession = -1L
                             encoder.stop()
@@ -1111,8 +1139,28 @@ class MainActivity : Activity() {
                         }
                         try {
                             screenCapture.start(
-                                resultCode, data, surface, streamConfig.width,
-                                streamConfig.height, densityDpi, microphone,
+                                resultCode = resultCode,
+                                data = data,
+                                surface = surface,
+                                width = capturedConfig.width,
+                                height = capturedConfig.height,
+                                densityDpi = densityDpi,
+                                microphone = screenShareSession.shouldRequestMicrophoneFgs(),
+                                notificationText = screenShareSession.initialNotificationText(),
+                                onProjectionReady = { projection ->
+                                    screenShareSession.onProjectionReady(projection, capturedConfig) { accessUnit ->
+                                        val result = capturedClient.sendAudioAccessUnit(accessUnit)
+                                        if (result.recoveryRequired &&
+                                            capturedClient.isCurrentSessionGeneration(result.sessionGeneration)
+                                        ) {
+                                            activeUiInstance?.handleMediaTransportFailure(result.sessionGeneration)
+                                        }
+                                    }
+                                },
+                                onBeforeProjectionStop = { screenShareSession.releaseAudio() },
+                                onContentVisibilityChanged = { visible ->
+                                    screenShareSession.onContentVisibilityChanged(visible)
+                                },
                             ) { reason ->
                                 mainHandler.post {
                                     stopScreenCapture()
@@ -1121,7 +1169,7 @@ class MainActivity : Activity() {
                                     startPreviewIfAllowed()
                                 }
                             }
-                            statusDetail.text = "Sharing screen · microphone or muted; app audio is not captured"
+                            statusDetail.text = screenShareSession.statusDetail()
                         } catch (error: Exception) {
                             Log.e("OpenStream", "Screen capture failed to start", error)
                             stopScreenCapture()
@@ -1133,6 +1181,7 @@ class MainActivity : Activity() {
                     }
                 }, "OpenStreamScreenCaptureStart").apply { isDaemon = true; start() }
             } else {
+                screenShareSession.reset()
                 if (!activityStarted) {
                     phoneServerRunning = false
                     listenerGeneration += 1
@@ -1309,9 +1358,14 @@ class MainActivity : Activity() {
         }
 
         override fun onTool(tool: DeckTool) = useTool(tool)
-        override fun onInput() = chooseMicrophone()
+        override fun onInput() = if (screenCaptureActive) chooseScreenAudio() else chooseMicrophone()
 
         override fun onMute(on: Boolean) {
+            if (screenCaptureActive) {
+                screenShareSession.setMuted(on)
+                refreshDeck()
+                return
+            }
             micMuted = on
             audioEncoder.muted = on
             refreshDeck()
@@ -1516,6 +1570,23 @@ class MainActivity : Activity() {
             .show().dress()
     }
 
+    private fun chooseScreenAudio() {
+        ScreenShareDialogs.showLiveAudioPicker(
+            activity = this,
+            currentMode = screenShareSession.requestedMode,
+            hasAudioPermission = screenShareSession.hasRecordAudioPermission(),
+            onSelectMode = { mode ->
+                deck.haptics.play(Haptics.Effect.Press)
+                screenShareSession.setModeLive(mode)
+                if (mode.usesAppAudio && screenShareSession.hasRecordAudioPermission()) {
+                    showHudToast("App audio on · some apps block capture")
+                }
+                refreshDeck()
+            },
+            onChooseMicDevice = { chooseMicrophone() },
+        )
+    }
+
     private fun toggleScreenShare() {
         if (micOnlyMode) {
             showHudToast("Turn the camera back on before sharing the screen", isWarn = true)
@@ -1530,16 +1601,22 @@ class MainActivity : Activity() {
         } else if (activeTargetName == null || streamConfig.requiresUsb) {
             showScreenShareUnavailable()
         } else {
-            android.app.AlertDialog.Builder(this).setTitle("Share screen with OBS?")
-                .setMessage("Everything you share is sent to the connected OBS computer. Audio uses the microphone when enabled. Other apps' playback audio is not captured. Stop from the notification or by choosing Camera.")
-                .setNegativeButton("Cancel", null).setPositiveButton("Choose screen") { _, _ ->
-                    screenConsentPending = true
-                    screenConsentListenerGen = listenerGeneration
-                    screenConsentCallerGen = callerGeneration
-                    screenConsentEncoder = encoder
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(screenCapture.consentIntent(), 402)
-                }.show().dress()
+            ScreenShareDialogs.showStartDialog(
+                activity = this,
+                defaultMode = screenShareSession.defaultStartMode(
+                    micEnabledInSettings = settings().getBoolean(SettingsActivity.KEY_MICROPHONE_ENABLED, true),
+                    micMuted = micMuted,
+                ),
+                hasAudioPermission = screenShareSession.hasRecordAudioPermission(),
+            ) { chosenMode ->
+                screenShareSession.prepareStart(chosenMode)
+                screenConsentPending = true
+                screenConsentListenerGen = listenerGeneration
+                screenConsentCallerGen = callerGeneration
+                screenConsentEncoder = encoder
+                @Suppress("DEPRECATION")
+                startActivityForResult(screenCapture.consentIntent(), 402)
+            }
         }
     }
 
@@ -1576,7 +1653,9 @@ class MainActivity : Activity() {
         val zone = SafeZone.fromPreference(prefs.getString(SettingsActivity.KEY_SAFE_ZONE, null))
         val picked = currentDevices.getOrNull(chosen)
         val previousPage = deck.page
-        deck.haptics.quiet = audioEncoder.meter != null && !micMuted
+        val activeMuted = if (screenCaptureActive) screenShareSession.isMuted else micMuted
+        val activeMeter = (if (screenCaptureActive) screenShareSession.activeMeter else null) ?: audioEncoder.meter
+        deck.haptics.quiet = activeMeter != null && !activeMuted
         deck.render(
             DeckState(
                 page = page,
@@ -1614,10 +1693,12 @@ class MainActivity : Activity() {
                 aeLock = camera.controlStateNow.aeLocked,
                 aeLockAvailable = camera.controlCapabilitiesNow.aeLock,
                 cameraOn = !micOnlyMode && !screenCaptureActive,
-                muted = micMuted,
+                muted = activeMuted,
                 rumbleCut = prefs.getBoolean(SettingsActivity.KEY_HIGH_PASS, false),
                 limiter = prefs.getBoolean(SettingsActivity.KEY_LIMITER, false),
-                input = if (page == DeckPage.Sound) microphoneLabel() else "",
+                input = if (page == DeckPage.Sound) {
+                    if (screenCaptureActive) screenShareSession.audioInputLabel() else microphoneLabel()
+                } else "",
             ),
         )
         if (page == DeckPage.Lost && previousPage != DeckPage.Lost) {
@@ -3862,6 +3943,7 @@ class MainActivity : Activity() {
         if (screenCaptureActive) {
             screenCaptureActive = false
             camera.onFrameSettingsChanged?.invoke()
+            screenShareSession.reset()
             screenCapture.stop()
             // A projection token cannot be reused on reconnect, and camera capture needs a visible activity.
             phoneServerRunning = false
@@ -4109,6 +4191,7 @@ class MainActivity : Activity() {
         statusDetail.show(when {
             audioSilencedBySystem -> "Microphone silenced by Android privacy switch or another app"
             qualityWarning != null && !forceFailure && stats.sendFailures == 0L -> qualityWarning
+            screenCaptureActive -> screenShareSession.liveStatusDetail(megabits, stats.sendFailures, adaptiveFeedback)
             else -> String.format(
                 "%.1f Mb sent, %d errors, %s%s",
                 megabits,
