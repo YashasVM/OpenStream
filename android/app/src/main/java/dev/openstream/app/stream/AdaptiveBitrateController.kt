@@ -392,22 +392,36 @@ class AdaptiveBitrateController(
             baseHeight: Int,
             supportedResolutions: List<Pair<Int, Int>>? = null,
         ): List<ResolutionTier> {
-            if (baseWidth < 640 || baseHeight < 360) return emptyList()
+            val longEdge = maxOf(baseWidth, baseHeight)
+            val shortEdge = minOf(baseWidth, baseHeight)
+            if (longEdge < 640 || shortEdge < 360) return emptyList()
+            val portrait = baseHeight > baseWidth
             val allowed = supportedResolutions?.toSet()
-            val candidates = listOf(
-                ResolutionTier(1920, 1080, 3_200_000),
-                ResolutionTier(1280, 720, 1_400_000),
-                ResolutionTier(848, 480, 650_000),
-                ResolutionTier(640, 360, 0),
-            )
+            val candidates = if (portrait) {
+                listOf(
+                    ResolutionTier(1080, 1920, 3_200_000),
+                    ResolutionTier(720, 1280, 1_400_000),
+                    ResolutionTier(480, 848, 650_000),
+                    ResolutionTier(360, 640, 0),
+                )
+            } else {
+                listOf(
+                    ResolutionTier(1920, 1080, 3_200_000),
+                    ResolutionTier(1280, 720, 1_400_000),
+                    ResolutionTier(848, 480, 650_000),
+                    ResolutionTier(640, 360, 0),
+                )
+            }
             val ladder = mutableListOf(ResolutionTier(baseWidth, baseHeight, when {
-                baseHeight >= 1080 -> 3_200_000
-                baseHeight >= 720 -> 1_400_000
-                baseHeight >= 480 -> 650_000
+                shortEdge >= 1080 -> 3_200_000
+                shortEdge >= 720 -> 1_400_000
+                shortEdge >= 480 -> 650_000
                 else -> 0
             }))
             for (tier in candidates) {
-                if (tier.height < baseHeight && tier.width <= baseWidth &&
+                val tierLong = maxOf(tier.width, tier.height)
+                val tierShort = minOf(tier.width, tier.height)
+                if (tierShort < shortEdge && tierLong <= longEdge &&
                     (allowed == null || (tier.width to tier.height) in allowed)
                 ) {
                     ladder.add(tier)

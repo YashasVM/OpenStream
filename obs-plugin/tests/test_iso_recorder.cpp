@@ -1438,6 +1438,71 @@ void test_annexb_memchr_scanner_edge_cases() {
   std::cout << "PASS annexb_memchr_scanner_edge_cases\n";
 }
 
+void test_mid_stream_portrait_orientation_segment_split() {
+  for (const std::string container : {"mkv", "mp4"}) {
+    TempDir dir("iso_portrait_split_" + container);
+    EncodedSegment seg_land;
+    EncodedSegment seg_port;
+    EncodedSegment seg_land2;
+    check(encode_segment(AV_CODEC_ID_H264, 640, 360, 20, 0, &seg_land));
+    check(encode_segment(AV_CODEC_ID_H264, 360, 640, 20, 60000, &seg_port));
+    check(encode_segment(AV_CODEC_ID_H264, 640, 360, 20, 120000, &seg_land2));
+
+    AVFormatContext *tmpl_ctx = avformat_alloc_context();
+    AVStream *vs = avformat_new_stream(tmpl_ctx, nullptr);
+    vs->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    vs->codecpar->codec_id = AV_CODEC_ID_H264;
+    vs->codecpar->width = 640;
+    vs->codecpar->height = 360;
+    vs->time_base = AVRational{1, 90000};
+    AVStream *as = avformat_new_stream(tmpl_ctx, nullptr);
+    as->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+    as->codecpar->codec_id = AV_CODEC_ID_AAC;
+    as->codecpar->sample_rate = 48000;
+    av_channel_layout_default(&as->codecpar->ch_layout, 1);
+    as->time_base = AVRational{1, 90000};
+
+    IsoRecorder rec;
+    OpenStreamIsoRecordConfig cfg;
+    cfg.output_dir = dir.path.string();
+    cfg.container = container;
+    cfg.include_audio = true;
+    rec.on_stream_opened(vs, as);
+    check(rec.start(cfg, "PortraitCam"));
+
+    auto push_all = [&](const EncodedSegment &seg) {
+      size_t ai = 0;
+      for (size_t vi = 0; vi < seg.video_packets.size(); ++vi) {
+        rec.push_packet(seg.video_packets[vi], true);
+        if (ai < seg.audio_packets.size()) {
+          rec.push_packet(seg.audio_packets[ai++], false);
+        }
+      }
+      while (ai < seg.audio_packets.size()) {
+        rec.push_packet(seg.audio_packets[ai++], false);
+      }
+    };
+    push_all(seg_land);
+    push_all(seg_port);
+    push_all(seg_land2);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    rec.stop();
+    rec.shutdown();
+    avformat_free_context(tmpl_ctx);
+
+    const auto files = list_files(dir.path);
+    check(files.size() == 3);
+    const ProbedFile p0 = verify_playable_file(files[0]);
+    const ProbedFile p1 = verify_playable_file(files[1]);
+    const ProbedFile p2 = verify_playable_file(files[2]);
+    check(p0.width == 640 && p0.height == 360 && p0.decoded_video_frames > 0);
+    check(p1.width == 360 && p1.height == 640 && p1.decoded_video_frames > 0);
+    check(p2.width == 640 && p2.height == 360 && p2.decoded_video_frames > 0);
+  }
+  std::cout << "PASS mid_stream_portrait_orientation_segment_split\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1455,5 +1520,6 @@ int main() {
   test_corrupt_and_overflow_wait_for_keyframe();
   test_same_label_untimed_kf_and_failed_first_write();
   test_annexb_memchr_scanner_edge_cases();
+  test_mid_stream_portrait_orientation_segment_split();
   return 0;
 }

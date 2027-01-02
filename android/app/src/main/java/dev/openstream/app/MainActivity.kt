@@ -82,6 +82,8 @@ import dev.openstream.app.discovery.DiscoveredObsDevice
 import dev.openstream.app.discovery.ObsDiscoveryClient
 import dev.openstream.app.discovery.PhoneDiscoveryAdvertiser
 import dev.openstream.app.encoder.DynamicScaleSurface
+import dev.openstream.app.encoder.portraitAwareResolutionCandidates
+import dev.openstream.app.encoder.resolvePortraitOutput
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -312,6 +314,9 @@ class MainActivity : Activity() {
     @Volatile private var lastLearnedBitrate: Int? = null
     @Volatile private var lastUnifiedKeyframeNs: Long = 0L
     @Volatile private var forceAvcForPeer = false
+    @Volatile private var receiverSupportsPortrait = false
+    @Volatile private var activeBaseEncodeWidth = 0
+    @Volatile private var activeBaseEncodeHeight = 0
     private val listenerNegotiationGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile private var adaptationPending = false
     @Volatile private var adaptiveFeedback = ""
@@ -2299,6 +2304,7 @@ class MainActivity : Activity() {
                 adjustPreviewAspectRatio()
                 refreshDeck()
             }
+            syncLiveOrientationOutput()
         }
         // Feature #7: Feed hardware face detections into MediaCodec API 35+ ROI QP priority.
         onHeroFaceDetected = { face ->
@@ -3078,6 +3084,7 @@ class MainActivity : Activity() {
         bitrateMbps: Int?,
     ): Boolean {
         obsCanvasFps = ReceiverCapabilities.canvasFps(capabilities)
+        receiverSupportsPortrait = ReceiverCapabilities.supportsPortrait(capabilities)
         if (!streamConfig.requiresUsb) {
             streamClient.requiredLocalAddress = null
             streamClient.requiredInterfaceName = null
@@ -3525,13 +3532,130 @@ class MainActivity : Activity() {
         if (enabled) lastLearnedBitrate?.coerceIn(250_000, activeStreamBitrate) ?: activeStreamBitrate
         else activeStreamBitrate
 
+    private fun resolveDesiredOutput(
+        transformsAvailable: Boolean,
+        usePinnedMime: Boolean,
+    ) = resolvePortraitOutput(
+        captureWidth = streamConfig.width,
+        captureHeight = streamConfig.height,
+        fps = streamConfig.fps,
+        bitrate = activeStreamBitrate,
+        orientation = camera.frameSettings.orientation,
+        screenCaptureActive = screenCaptureActive,
+        micOnlyMode = micOnlyMode,
+        hdr = streamConfig.hdr,
+        transformsAvailable = transformsAvailable,
+        receiverSupportsPortrait = receiverSupportsPortrait,
+        supportsEncodedSize = { w, h, f, b ->
+            encoder.supportsSizeAndRate(w, h, f, b, usePinnedMime = usePinnedMime)
+        },
+    )
+
+    private fun syncLiveOrientationOutput() {
+        if (!phoneConnected || micOnlyMode || screenCaptureActive || adaptationWorker.isShutdown) return
+        try {
+            adaptationWorker.execute {
+                val sampleGen = streamClient.telemetry()?.sessionGeneration
+                synchronized(callerLifecycleLock) {
+                    if (!phoneConnected || micOnlyMode || screenCaptureActive) return@synchronized
+                    val scaler = dynamicScaleSurface ?: return@synchronized
+                    val decision = resolveDesiredOutput(transformsAvailable = true, usePinnedMime = true)
+                    val targetW = decision.encodeWidth
+                    val targetH = decision.encodeHeight
+                    val previousReason = camera.portraitFallbackReason
+                    if (decision.fallbackReason != null) {
+                        camera.portraitFallbackReason = decision.fallbackReason
+                        if (decision.fallbackReason != previousReason) {
+                            mainHandler.post { showHudToast(decision.fallbackReason) }
+                        }
+                    }
+                    if (targetW == activeBaseEncodeWidth && targetH == activeBaseEncodeHeight) {
+                        camera.nativePortraitOutput = decision.nativePortrait
+                        if (decision.fallbackReason == null) camera.portraitFallbackReason = null
+                        return@synchronized
+                    }
+                    val prevW = encoder.currentWidth
+                    val prevH = encoder.currentHeight
+                    val targetBitrate = adaptiveController?.currentBitrate ?: activeStreamBitrate
+                    if (!encoder.canReconfigureResolution(targetW, targetH, targetBitrate)) {
+                        val reason = "Hardware encoder does not support ${targetW}×${targetH}@${streamConfig.fps}fps; using letterboxed output"
+                        camera.portraitFallbackReason = reason
+                        if (reason != previousReason) {
+                            mainHandler.post { showHudToast(reason) }
+                        }
+                        return@synchronized
+                    }
+                    val detached = scaler.pauseAndDetachOutput()
+                    if (!detached) {
+                        if (sampleGen != null) handleMediaTransportFailure(sampleGen)
+                        return@synchronized
+                    }
+                    var rollbackFailed = false
+                    val switched = runCatching {
+                        val newSurface = encoder.reconfigureResolution(targetW, targetH, targetBitrate)
+                        check(scaler.swapOutputSurface(newSurface, targetW, targetH)) {
+                            "EGL swapOutputSurface failed"
+                        }
+                        encoder.requestKeyframe()
+                        true
+                    }.getOrElse { err ->
+                        Log.w("OpenStream", "Live orientation switch to ${targetW}×${targetH} failed; restoring ${prevW}×${prevH}", err)
+                        val restored = runCatching {
+                            val fallbackSurface = encoder.reconfigureResolution(prevW, prevH, targetBitrate)
+                            scaler.swapOutputSurface(fallbackSurface, prevW, prevH)
+                        }.getOrDefault(false)
+                        if (!restored) rollbackFailed = true
+                        false
+                    }
+                    if (switched) {
+                        activeBaseEncodeWidth = targetW
+                        activeBaseEncodeHeight = targetH
+                        camera.encodedAspectRatio = targetW.toFloat() / targetH.coerceAtLeast(1)
+                        camera.nativePortraitOutput = decision.nativePortrait
+                        camera.portraitFallbackReason = decision.fallbackReason
+                        lastLearnedBitrate = targetBitrate
+                        adaptiveController = null
+                        Log.i("OpenStream", "Live orientation output switched -> ${targetW}×${targetH}")
+                        mainHandler.post {
+                            if (phoneConnected && !micOnlyMode) {
+                                showLiveState(activeTargetName ?: "OBS")
+                            }
+                        }
+                    } else if (rollbackFailed) {
+                        Log.e("OpenStream", "Live orientation rollback failed; recovering session")
+                        if (sampleGen != null) handleMediaTransportFailure(sampleGen)
+                    } else {
+                        val reason = "Could not switch encoder to ${targetW}×${targetH}; using letterboxed output"
+                        camera.nativePortraitOutput = prevH > prevW
+                        camera.portraitFallbackReason = reason
+                        mainHandler.post { showHudToast(reason) }
+                    }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Activity teardown shut down the worker.
+        }
+    }
+
     private fun startCameraAndEncoderLocked(startAudio: Boolean = true) {
         if (activityStarted && getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
                 .getBoolean(SettingsActivity.KEY_STREAM_WHEN_HIDDEN, true)
         ) CameraLiveService.start(this, activeTargetName)
         releaseDynamicScalerLocked()
         encoder.pinSessionMime(activeSessionMime)
-        encoder.start()
+        val initialDecision = resolveDesiredOutput(
+            transformsAvailable = !streamConfig.hdr && !screenCaptureActive,
+            usePinnedMime = false,
+        )
+        var encodeW = initialDecision.encodeWidth
+        var encodeH = initialDecision.encodeHeight
+        if (initialDecision.nativePortrait) {
+            encoder.startWithSize(encodeW, encodeH)
+        } else {
+            encoder.start()
+        }
+        activeBaseEncodeWidth = encodeW
+        activeBaseEncodeHeight = encodeH
         val abrEnabled = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE)
             .getBoolean(SettingsActivity.KEY_ADAPTIVE_BITRATE, true)
         // Before Camera2 can feed the first IDR, restore the rate learned on
@@ -3543,6 +3667,12 @@ class MainActivity : Activity() {
         camera.setDynamicFps(streamConfig.fps)
         camera.faceDetectEnabled = encoder.isRoiSupported
         camera.streamAspectRatio = streamConfig.width.toFloat() / streamConfig.height.coerceAtLeast(1)
+        camera.encodedAspectRatio = encodeW.toFloat() / encodeH.coerceAtLeast(1)
+        camera.nativePortraitOutput = initialDecision.nativePortrait
+        camera.portraitFallbackReason = initialDecision.fallbackReason
+        initialDecision.fallbackReason?.let { reason ->
+            mainHandler.post { showHudToast(reason) }
+        }
         if (startAudio) {
             startAudioIfAllowed()
         }
@@ -3563,13 +3693,27 @@ class MainActivity : Activity() {
                             handleMediaTransportFailure(currentGen)
                         }
                     }
-                    scaler.start(encoder.inputSurface(), streamConfig.width, streamConfig.height)
+                    scaler.start(encoder.inputSurface(), encodeW, encodeH)
                     dynamicScaleSurface = scaler
                     camera.cameraTransformsAvailable = true
                     camera.onFrameSettingsChanged?.invoke()
                 }.inputSurface()
             }.getOrElse { err ->
+                if (initialDecision.nativePortrait) {
+                    encodeW = streamConfig.width
+                    encodeH = streamConfig.height
+                    encoder.stop()
+                    encoder.start()
+                    activeBaseEncodeWidth = encodeW
+                    activeBaseEncodeHeight = encodeH
+                    camera.encodedAspectRatio = encodeW.toFloat() / encodeH.coerceAtLeast(1)
+                }
                 camera.resetFrameTransformSupport()
+                if (initialDecision.nativePortrait) {
+                    val reason = "GL frame transform unavailable; using letterboxed output"
+                    camera.portraitFallbackReason = reason
+                    mainHandler.post { showHudToast(reason) }
+                }
                 Log.w("OpenStream", "DynamicScaleSurface unavailable; binding direct encoder surface", err)
                 encoder.inputSurface()
             }
@@ -3831,7 +3975,9 @@ class MainActivity : Activity() {
         statusDetail.text = if (micOnlyMode) {
             "Audio-only · microphone streaming to $targetName"
         } else {
-            "${streamConfig.width}×${streamConfig.height}@${streamConfig.fps} · ${activeStreamBitrate / 1_000_000} Mbps"
+            val displayW = activeBaseEncodeWidth.takeIf { it > 0 } ?: streamConfig.width
+            val displayH = activeBaseEncodeHeight.takeIf { it > 0 } ?: streamConfig.height
+            "${displayW}×${displayH}@${streamConfig.fps} · ${activeStreamBitrate / 1_000_000} Mbps"
         }
         if (micOnlyMode) {
             MicOnlyService.updateNotification(this, targetName)
@@ -3907,9 +4053,11 @@ class MainActivity : Activity() {
                     }
                     val allowDynamicRes = enabled && dynamicScaleSurface != null &&
                         !streamConfig.requiresUsb && !streamConfig.hdr && !screenCaptureActive
+                    val baseW = activeBaseEncodeWidth.takeIf { it > 0 } ?: streamConfig.width
+                    val baseH = activeBaseEncodeHeight.takeIf { it > 0 } ?: streamConfig.height
                     val supportedTiers = if (allowDynamicRes) {
                         encoder.supportedResolutionTiers(
-                            listOf(1920 to 1080, 1280 to 720, 848 to 480, 640 to 360)
+                            portraitAwareResolutionCandidates(baseW, baseH)
                         )
                     } else null
                     adaptiveController = AdaptiveBitrateController(
@@ -3918,8 +4066,8 @@ class MainActivity : Activity() {
                         initialBitrate = startBitrate,
                         baseFps = sessionFps,
                         lowFpsBitrateThreshold = lowFpsThreshold,
-                        baseWidth = if (allowDynamicRes) streamConfig.width else 0,
-                        baseHeight = if (allowDynamicRes) streamConfig.height else 0,
+                        baseWidth = if (allowDynamicRes) baseW else 0,
+                        baseHeight = if (allowDynamicRes) baseH else 0,
                         supportedResolutions = supportedTiers,
                     )
                     adaptiveFailed = false
@@ -4016,7 +4164,9 @@ class MainActivity : Activity() {
                     }
                 }
                 val resNote = controller.currentResolution?.let { (w, h) ->
-                    if (w != streamConfig.width || h != streamConfig.height) " · ${h}p" else ""
+                    val baseW = activeBaseEncodeWidth.takeIf { it > 0 } ?: streamConfig.width
+                    val baseH = activeBaseEncodeHeight.takeIf { it > 0 } ?: streamConfig.height
+                    if (w != baseW || h != baseH) " · ${minOf(w, h)}p" else ""
                 }.orEmpty()
                 val fpsNote = if (controller.currentTargetFps < sessionFps()) " · ${controller.currentTargetFps}fps" else ""
                 val reducedMode = resNote.isNotEmpty() || fpsNote.isNotEmpty()

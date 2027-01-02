@@ -139,6 +139,9 @@ class Camera2Controller(
     /** Only enable ISP face detection when the active hardware encoder supports ROI (API 35+). */
     @Volatile var faceDetectEnabled: Boolean = false
     @Volatile var streamAspectRatio: Float = 16f / 9f
+    @Volatile var encodedAspectRatio: Float = 16f / 9f
+    @Volatile var nativePortraitOutput: Boolean = false
+    @Volatile var portraitFallbackReason: String? = null
     @Volatile var sensorUsesRealtimeClock: Boolean = true
         private set
     @Volatile var onPreviewFailure: ((String) -> Unit)? = null
@@ -206,6 +209,8 @@ class Camera2Controller(
 
     fun resetFrameTransformSupport() = synchronized(lifecycleLock) {
         cameraTransformsAvailable = false
+        nativePortraitOutput = false
+        portraitFallbackReason = null
         frameSettings = FrameSettings()
         frameTransform = FrameTransform()
         onFrameSettingsChanged?.invoke()
@@ -1186,13 +1191,7 @@ class Camera2Controller(
                     streamAspectRatio = streamAspectRatio,
                 )?.let { face ->
                     val transform = if (supportsFrameTransform) frameTransform else FrameTransform()
-                    val (w, h) = transform.fit(streamAspectRatio, streamAspectRatio)
-                    val (x1, y1) = transform.outputPoint(face.left, face.top)
-                    val (x2, y2) = transform.outputPoint(face.right, face.bottom)
-                    NormalizedFaceRect(
-                        .5f + (minOf(x1, x2) - .5f) * w, .5f + (minOf(y1, y2) - .5f) * h,
-                        .5f + (maxOf(x1, x2) - .5f) * w, .5f + (maxOf(y1, y2) - .5f) * h,
-                    )
+                    HeroRoiMapper.mapToEncodedFrame(face, transform, streamAspectRatio, encodedAspectRatio)
                 }
             }
             if (HeroRoiMapper.hasMovedSignificantly(lastDispatchedFace, normalized)) {

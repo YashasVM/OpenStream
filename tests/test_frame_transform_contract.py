@@ -56,3 +56,39 @@ def test_screen_capture_gates_both_obs_state_and_camera_commands():
     assert 'put("frameTransformSupported", camera.supportsFrameTransform)' in server
     setter = controller.split("fun setFrameSettings(", 1)[1].split("return@synchronized false", 1)[0]
     assert "if (!supportsFrameTransform)" in setter
+
+
+def test_native_portrait_output_pipeline_and_obs_resize_contract():
+    activity = (APP / "MainActivity.kt").read_text(encoding="utf-8")
+    policy = (APP / "encoder/PortraitOutputPolicy.kt").read_text(encoding="utf-8")
+    encoder = (APP / "encoder/MediaCodecVideoEncoder.kt").read_text(encoding="utf-8")
+    camera = (APP / "camera/Camera2Controller.kt").read_text(encoding="utf-8")
+    server = (APP / "control/CameraControlServer.kt").read_text(encoding="utf-8")
+    abr = (APP / "stream/AdaptiveBitrateController.kt").read_text(encoding="utf-8")
+    discovery = (ROOT / "obs-plugin/src/source-discovery.inc").read_text(encoding="utf-8")
+    media = (ROOT / "obs-plugin/src/source-media.inc").read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    # Android size selection, capability check, live reconfiguration, ROI, and portrait ABR.
+    assert "fun resolvePortraitOutput(" in policy
+    assert "fun portraitAwareResolutionCandidates(" in policy
+    assert "fun supportsSizeAndRate(" in encoder
+    assert "resolvePortraitOutput(" in activity
+    assert "syncLiveOrientationOutput()" in activity
+    assert "portraitAwareResolutionCandidates(" in activity
+    assert "HeroRoiMapper.mapToEncodedFrame(" in camera
+    assert '.put("nativePortrait", camera.nativePortraitOutput)' in server
+    assert '.put("portraitFallbackReason",' in server
+    assert "ResolutionTier(1080, 1920," in abr and "ResolutionTier(720, 1280," in abr
+
+    # OBS advertises nativePortrait, validates portrait sessions, and flushes on SPS size change.
+    assert r'\"nativePortrait\":true' in discovery
+    assert "openstream::is_valid_session_dimensions(" in discovery
+    assert "openstream::is_high_mode_session(" in media
+    assert "openstream::decoded_dimensions_match_high_mode(" in media
+    assert "pkt_scan.dimensions_changed" in media
+    assert "avcodec_flush_buffers(video_decoder_ctx)" in media
+
+    # Documentation reflects true portrait output and ISO segment splitting.
+    assert "1080×1920" in readme or "1080x1920" in readme
+    assert "new file segment" in readme or "new segment" in readme

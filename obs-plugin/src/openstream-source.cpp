@@ -29,6 +29,7 @@
 #include "smooth-playout.hpp"
 #include "live-latency.hpp"
 #include "video-load.hpp"
+#include "video-dimensions.hpp"
 #include "camera-sync.hpp"
 #include "playback-queue.hpp"
 #include "ts-frame-ends.hpp"

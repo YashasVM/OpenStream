@@ -623,7 +623,7 @@ std::string receiver_capabilities_json() {
       period_ns ? ",\"canvasFps\":" + std::to_string((1'000'000'000ULL + period_ns / 2) / period_ns) : "";
   return std::string("{\"version\":1,\"codecs\":[\"video/avc\"") +
       (hevc ? ",\"video/hevc\"" : "") +
-      "],\"maxWidth\":3840,\"maxHeight\":2160,\"maxFps\":30,\"dynamicRanges\":[\"sdr\"" +
+      "],\"maxWidth\":3840,\"maxHeight\":2160,\"maxFps\":30,\"nativePortrait\":true,\"dynamicRanges\":[\"sdr\"" +
       (hevc ? ",\"hlg10\"" : "") + "]" + canvas_fps + "}";
 }
 
@@ -642,9 +642,7 @@ bool accept_receiver_session(const QJsonObject &response, PhoneDevice &phone) {
   const auto height = json_int_value(session, "height");
   const auto fps = json_int_value(session, "fps");
   if (!codec || !range || !width || !height || !fps ||
-      *width <= 0 || *width > 3840 || *height <= 0 || *height > 2160 ||
-      *fps <= 0 || *fps > 60 ||
-      ((*width > 1920 || *height > 1080 || *range != "sdr") && *fps > 30) ||
+      !openstream::is_valid_session_dimensions(*width, *height, *fps, *range == "sdr") ||
       (*codec != "video/avc" && *codec != "video/hevc") ||
       (*codec == "video/hevc" && !avcodec_find_decoder(AV_CODEC_ID_HEVC)) ||
       (*range != "sdr" && (*range != "hlg10" || *codec != "video/hevc"))) return false;

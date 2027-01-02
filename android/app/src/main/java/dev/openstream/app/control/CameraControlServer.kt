@@ -435,6 +435,8 @@ class CameraControlServer(
         return JSONObject()
             .put("frameTransformSupported", camera.supportsFrameTransform)
             .put("orientationLock", frame.orientation.wire).put("mirror", frame.mirror)
+            .put("nativePortrait", camera.nativePortraitOutput)
+            .put("portraitFallbackReason", camera.portraitFallbackReason ?: JSONObject.NULL)
             .put("exposureMin", caps.exposureMin).put("exposureMax", caps.exposureMax)
             .put("exposureStep", caps.exposureStep.toDouble())
             .put("aeLock", caps.aeLock).put("awbLock", caps.awbLock)

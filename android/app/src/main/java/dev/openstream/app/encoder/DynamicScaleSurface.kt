@@ -28,6 +28,46 @@ import java.util.concurrent.atomic.AtomicInteger
 internal fun isDuplicateSensorTimestamp(rawTimestampNs: Long, lastRawTimestampNs: Long): Boolean =
     rawTimestampNs > 0L && rawTimestampNs == lastRawTimestampNs
 
+internal data class QuadViewport(
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+)
+
+internal fun computeQuadViewport(
+    captureWidth: Int,
+    captureHeight: Int,
+    outputWidth: Int,
+    outputHeight: Int,
+    transform: FrameTransform,
+): QuadViewport {
+    val (w, h) = transform.fit(captureWidth.toFloat() / captureHeight, outputWidth.toFloat() / outputHeight)
+    val viewportWidth = (outputWidth * w).roundToInt()
+    val viewportHeight = (outputHeight * h).roundToInt()
+    return QuadViewport(
+        x = (outputWidth - viewportWidth) / 2,
+        y = (outputHeight - viewportHeight) / 2,
+        width = viewportWidth,
+        height = viewportHeight,
+    )
+}
+
+/**
+ * Computes sensor texture coordinates for the GL triangle strip
+ * (bottom-left, bottom-right, top-left, top-right) in raw top-left sensor space.
+ */
+internal fun computeQuadTexCoords(transform: FrameTransform): FloatArray {
+    val coords = FloatArray(8)
+    var index = 0
+    for (y in 1 downTo 0) for (x in 0..1) {
+        val (u, v) = checkNotNull(transform.sensorPoint(x.toFloat(), y.toFloat()))
+        coords[index++] = u
+        coords[index++] = v
+    }
+    return coords
+}
+
 internal data class DownscaleFilterParams(
     val useMultiTap: Boolean,
     val stepU: Float,
@@ -347,15 +387,12 @@ class DynamicScaleSurface(
 
     private fun updateGeometry(transform: FrameTransform) {
         if (transform == appliedTransform) return
-        val (w, h) = transform.fit(captureWidth.toFloat() / captureHeight, outputWidth.toFloat() / outputHeight)
-        viewportWidth = (outputWidth * w).roundToInt()
-        viewportHeight = (outputHeight * h).roundToInt()
+        val viewport = computeQuadViewport(captureWidth, captureHeight, outputWidth, outputHeight, transform)
+        viewportWidth = viewport.width
+        viewportHeight = viewport.height
         coordinates.clear()
         // GL triangle strip starts at bottom left. Sensor coordinates start at top left.
-        for (y in 1 downTo 0) for (x in 0..1) {
-            val (u, v) = checkNotNull(transform.sensorPoint(x.toFloat(), y.toFloat()))
-            coordinates.put(u).put(v)
-        }
+        coordinates.put(computeQuadTexCoords(transform))
         coordinates.rewind()
         appliedTransform = transform
     }

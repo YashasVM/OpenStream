@@ -202,6 +202,29 @@ class MediaCodecVideoEncoder(
     val currentHeight: Int get() = synchronized(lifecycleLock) { activeHeight }
 
     /**
+     * Checks VideoCapabilities (size, frame rate, bitrate, and Main10 for HDR)
+     * against hardware surface encoders before choosing portrait dimensions.
+     */
+    fun supportsSizeAndRate(
+        targetWidth: Int,
+        targetHeight: Int,
+        targetFps: Int = fps,
+        targetBitrate: Int = activeBitrate,
+        usePinnedMime: Boolean = codec != null,
+    ): Boolean = synchronized(lifecycleLock) {
+        val pinned = if (usePinnedMime) mimeType else sessionPinnedMime
+        runCatching {
+            chooseEncoder(
+                targetWidth,
+                targetHeight,
+                targetFps,
+                safetyRate.effective(targetBitrate),
+                pinnedMime = pinned,
+            ).any { it.supportsTarget }
+        }.getOrDefault(false)
+    }
+
+    /**
      * Preflights whether the pinned negotiated MIME can encode [newWidth]x[newHeight]
      * at [newBitrate] BEFORE tearing down the live running encoder.
      */
@@ -242,6 +265,18 @@ class MediaCodecVideoEncoder(
         activeHeight = height
         safetyRate.request(bitrate) { activeBitrate = it; true }
         startWithDimensions(width, height, activeBitrate, repeatPreviousFrameAfterUs, pinnedMime = sessionPinnedMime)
+        lastHeroFace?.let { setHeroFaceRoi(it) }
+    }
+
+    fun startWithSize(
+        targetWidth: Int,
+        targetHeight: Int,
+        repeatPreviousFrameAfterUs: Long? = null,
+    ) = synchronized(lifecycleLock) {
+        activeWidth = targetWidth
+        activeHeight = targetHeight
+        safetyRate.request(bitrate) { activeBitrate = it; true }
+        startWithDimensions(targetWidth, targetHeight, activeBitrate, repeatPreviousFrameAfterUs, pinnedMime = sessionPinnedMime)
         lastHeroFace?.let { setHeroFaceRoi(it) }
     }
 
