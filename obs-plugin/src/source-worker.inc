@@ -24,7 +24,7 @@ class ReservationRetries {
 };
 
 void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::string selected_phone_id,
-                       std::string connection_transport) {
+                       std::string connection_transport, std::string adb_serial) {
   avformat_network_init();
 
   const bool auto_phone_selection =
@@ -86,9 +86,10 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       std::optional<PhoneDevice> phone;
       bool reservation_acquired = false;
       ReservationRetries retries;
-      set_slot_status(ctx, connection_transport == kTransportUsb    ? "Waiting for USB phone"
-                           : connection_transport == kTransportWifi ? "Waiting for Wi-Fi phone"
-                                                                    : "Waiting");
+      set_slot_status(ctx, connection_transport == kTransportUsb       ? "Waiting for USB phone"
+                           : connection_transport == kTransportUsbAdb  ? "Waiting for USB (ADB) phone"
+                           : connection_transport == kTransportWifi    ? "Waiting for Wi-Fi phone"
+                                                                       : "Waiting");
       std::string_view last_wait_message;
       while (!ctx->stop_requested.load()) {
         const auto selection_generation = ctx->phone_discovery.selection_generation();
@@ -110,8 +111,16 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
             auto_phone_selection && reconnect_hold_exhausted
                 ? expired_reconnect_phone_id
                 : std::string{};
-        phone = ctx->phone_discovery.select(
-            effective_phone_id, ctx->instance_id, connection_transport, deprioritized_phone_id);
+        if (connection_transport == kTransportUsbAdb) {
+          phone = AdbPhoneDiscovery::select(effective_phone_id, adb_serial, ctx->instance_id);
+          if (!phone.has_value()) {
+            const std::string diag = AdbPhoneDiscovery::diagnostic(adb_serial);
+            if (!diag.empty()) set_slot_status(ctx, diag);
+          }
+        } else {
+          phone = ctx->phone_discovery.select(
+              effective_phone_id, ctx->instance_id, connection_transport, deprioritized_phone_id);
+        }
         const auto attempt_now = std::chrono::steady_clock::now();
         auto deadline = !reconnect_phone_id.empty() ? reconnect_deadline
             : std::chrono::steady_clock::time_point::max();
@@ -164,17 +173,29 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
       const int effective_latency_ms = std::clamp(
           std::max(phone->latency_ms, configured_latency_ms), kMinLatencyMs, kMaxLatencyMs);
       buffer_ms = effective_latency_ms;
-      srt_url = "srt://" + phone->host + ":" + std::to_string(phone->port) +
-                "?mode=caller&latency=" + std::to_string(static_cast<int64_t>(effective_latency_ms) * 1000LL);
-      // Distinguish control-OK vs media-blocked: reserve can succeed on TCP
-      // 9101 while SRT 9100 is firewalled/isolated. Surface the media target
-      // so "Reserved" is diagnosable instead of stuck.
-      set_slot_status(ctx, "Reserved — waiting for SRT media to " + phone->host + ":" +
-                               std::to_string(phone->port));
-      blog(LOG_INFO,
-           "[OpenStream] Connecting source to phone %s at %s (control OK; waiting for media)",
-           phone->name.c_str(),
-           srt_url.c_str());
+      if (is_usb_adb_phone(*phone)) {
+        buffer_ms = 40;
+        srt_url = "adb://127.0.0.1:" + std::to_string(phone->port);
+        set_slot_status(ctx, "Reserved — waiting for USB (ADB) media on 127.0.0.1:" +
+                                 std::to_string(phone->port));
+        blog(LOG_INFO,
+             "[OpenStream] Connecting source to USB (ADB) phone %s (%s) on 127.0.0.1:%d",
+             phone->name.c_str(),
+             phone->adb_serial.c_str(),
+             phone->port);
+      } else {
+        srt_url = "srt://" + phone->host + ":" + std::to_string(phone->port) +
+                  "?mode=caller&latency=" + std::to_string(static_cast<int64_t>(effective_latency_ms) * 1000LL);
+        // Distinguish control-OK vs media-blocked: reserve can succeed on TCP
+        // 9101 while SRT 9100 is firewalled/isolated. Surface the media target
+        // so "Reserved" is diagnosable instead of stuck.
+        set_slot_status(ctx, "Reserved — waiting for SRT media to " + phone->host + ":" +
+                                 std::to_string(phone->port));
+        blog(LOG_INFO,
+             "[OpenStream] Connecting source to phone %s at %s (control OK; waiting for media)",
+             phone->name.c_str(),
+             srt_url.c_str());
+      }
     } else {
       set_active_phone(ctx, std::nullopt);
       set_slot_status(ctx, "Waiting for manual phone connection");
@@ -233,6 +254,7 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
     av_dict_set_int(&options, "rcvbuf", 4 * 1024 * 1024, 0);
 
     ctx->renegotiate_requested = false;
+    openstream::adb::AdbMediaInput adb_input;  // Outlives format_ctx when using USB (ADB).
 #ifdef __linux__
     LiveInput live_input;  // Outlives format_ctx.
 #endif
@@ -240,16 +262,29 @@ void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::str
          "[OpenStream] Opening Android stream at %s",
          srt_url.c_str());
     const AVInputFormat *mpegts_input = av_find_input_format("mpegts");
+    int result = 0;
+    if (reserved_phone.has_value() && is_usb_adb_phone(*reserved_phone)) {
+      std::string adb_err;
+      result = adb_input.open(raw_format_ctx, reserved_phone->port,
+                              reserved_phone->reservation_token,
+                              &ctx->stop_requested, &ctx->renegotiate_requested, &adb_err);
+      if (result < 0) {
+        blog(LOG_WARNING, "[OpenStream] USB (ADB) media open failed: %s",
+             adb_err.empty() ? "unknown error" : adb_err.c_str());
+      } else {
+        result = avformat_open_input(&raw_format_ctx, nullptr, mpegts_input, &options);
+      }
+    } else {
 #ifdef __linux__
-    // Other senders may put several frames into one packet, which FFmpeg has to split.
-    const bool from_app = reserved_phone.has_value();
-    int result = from_app ? live_input.open(raw_format_ctx, srt_url.c_str(), &options) : 0;
-    if (result >= 0)
-      result = avformat_open_input(&raw_format_ctx, from_app ? nullptr : srt_url.c_str(), mpegts_input, &options);
+      // Other senders may put several frames into one packet, which FFmpeg has to split.
+      const bool from_app = reserved_phone.has_value();
+      result = from_app ? live_input.open(raw_format_ctx, srt_url.c_str(), &options) : 0;
+      if (result >= 0)
+        result = avformat_open_input(&raw_format_ctx, from_app ? nullptr : srt_url.c_str(), mpegts_input, &options);
 #else
-    int result =
-        avformat_open_input(&raw_format_ctx, srt_url.c_str(), mpegts_input, &options);
+      result = avformat_open_input(&raw_format_ctx, srt_url.c_str(), mpegts_input, &options);
 #endif
+    }
     av_dict_free(&options);
     if (result < 0) {
       if (!ctx->stop_requested.load()) {

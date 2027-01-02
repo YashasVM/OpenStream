@@ -332,7 +332,8 @@ bool queue_clock_sync(OpenStreamSource *ctx, bool force = false) {
   if (!owned) return false;
   const std::string host = phone->host;
   const int port = phone->control_port;
-  return owned->sync_controls->post([owned, host, port, sync_gen] {
+  const std::string token = phone->reservation_token;
+  return owned->sync_controls->post([owned, host, port, token, sync_gen] {
     int64_t best_rtt_us = INT64_MAX;
     int64_t best_offset_us = 0;
     double transport_ms = 0;
@@ -344,7 +345,8 @@ bool queue_clock_sync(OpenStreamSource *ctx, bool force = false) {
       std::ostringstream req;
       req << "{\"t1Us\":" << t1_us << "}";
       QJsonObject response;
-      if (!send_control_request(host, port, "POST", "/clock-sync", req.str(), &response)) {
+      if (!send_control_request(host, port, "POST", "/clock-sync", req.str(), &response,
+                                nullptr, token)) {
         continue;
       }
       const int64_t t4_us = static_cast<int64_t>(os_gettime_ns() / 1000ULL);

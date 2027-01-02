@@ -82,6 +82,8 @@ class CameraControlServer(
     private val reservationProvider: () -> String?,
     private val onReserve: (String, String, Int?) -> Boolean,
     private val onNegotiate: (JSONObject?, String, String, Int?) -> Boolean = { _, _, _, _ -> true },
+    private val onNegotiateTransport: ((JSONObject?, String, String, Int?, String) -> Boolean)? = null,
+    private val helloProvider: () -> JSONObject? = { null },
     private val onRequestKeyframe: () -> Boolean = { false },
     private val onSyncPulse: (Int) -> Long? = { null },
     private val onReservationCommitted: () -> Unit = {},
@@ -132,6 +134,14 @@ class CameraControlServer(
     @Volatile private var activeControllerAddress: String? = null
     @Volatile private var activeReservationSlotLabel: String? = null
     @Volatile private var activeReservationBitrateMbps: Int? = null
+    @Volatile private var activeReservationTransport: String = ""
+    @Volatile private var activeRequestToken: String? = null
+
+    val currentReservationToken: String?
+        get() = activeReservationToken
+
+    val currentReservationTransport: String
+        get() = activeReservationTransport
 
     val isListening: Boolean
         get() = running.get() && serverSocket?.isClosed == false
@@ -270,6 +280,7 @@ class CameraControlServer(
             // Read headers to get Content-Length and validate native JSON requests.
             var contentLength = 0
             var contentType: String? = null
+            var requestToken: String? = null
             var headerBytes = 0
             var line = readAsciiLine(input, MAX_HEADER_LINE_BYTES)
             while (line != null && line.isNotEmpty()) {
@@ -283,6 +294,9 @@ class CameraControlServer(
                 }
                 if (line.startsWith("Content-Type:", ignoreCase = true)) {
                     contentType = line.substringAfter(":").trim()
+                }
+                if (line.startsWith("X-OpenStream-Token:", ignoreCase = true)) {
+                    requestToken = line.substringAfter(":").trim().takeIf { it.isNotEmpty() }
                 }
                 line = readAsciiLine(input, MAX_HEADER_LINE_BYTES)
             }
@@ -330,27 +344,34 @@ class CameraControlServer(
             // surface as 401/403/409 instead of always 200. Error bodies use
             // the envelope {"ok":false,"error":...} plus the legacy
             // unauthorized/busy/stale flags for compatibility.
-            val (statusCode, response) = when {
-                method == "GET" && path == "/status" ->
-                    if (isAuthorizedController(controllerAddress)) 200 to handleStatus()
-                    else 401 to unauthorizedControlResponse()
-                method == "POST" && path == "/tally" -> handleTally(body, controllerAddress)
-                method == "POST" && path == "/bitrate-limit" -> handleBitrateLimit(body, controllerAddress)
-                method == "POST" && path == "/camera" -> handleCamera(body, controllerAddress)
-                method == "POST" && path == "/zoom" -> handleZoom(body, controllerAddress)
-                method == "POST" && path == "/torch" -> handleTorch(body, controllerAddress)
-                method == "POST" && path == "/lens" -> handleLens(body, controllerAddress)
-                method == "POST" && path == "/mic-only" -> handleMicOnly(body, controllerAddress)
-                method == "POST" && path == "/reserve" -> handleReserve(body, controllerAddress, localAddress)
-                method == "POST" && path == "/release" -> handleRelease(body, controllerAddress)
-                method == "POST" && path == "/identify" -> handleIdentify(body, controllerAddress)
-                method == "POST" && path == "/keyframe" -> handleKeyframe(body, controllerAddress)
-                method == "POST" && path == "/clock-sync" -> handleClockSync(body, controllerAddress)
-                method == "POST" && path == "/sync-pulse" -> handleSyncPulse(body, controllerAddress)
-                else -> {
-                    sendResponse(writer, 404, """{"ok":false,"error":"not found"}""")
-                    return
+            activeRequestToken = requestToken
+            val (statusCode, response) = try {
+                when {
+                    method == "GET" && path == "/hello" ->
+                        handleHello(controllerAddress, localAddress)
+                    method == "GET" && path == "/status" ->
+                        if (isAuthorizedController(controllerAddress)) 200 to handleStatus()
+                        else 401 to unauthorizedControlResponse()
+                    method == "POST" && path == "/tally" -> handleTally(body, controllerAddress)
+                    method == "POST" && path == "/bitrate-limit" -> handleBitrateLimit(body, controllerAddress)
+                    method == "POST" && path == "/camera" -> handleCamera(body, controllerAddress)
+                    method == "POST" && path == "/zoom" -> handleZoom(body, controllerAddress)
+                    method == "POST" && path == "/torch" -> handleTorch(body, controllerAddress)
+                    method == "POST" && path == "/lens" -> handleLens(body, controllerAddress)
+                    method == "POST" && path == "/mic-only" -> handleMicOnly(body, controllerAddress)
+                    method == "POST" && path == "/reserve" -> handleReserve(body, controllerAddress, localAddress)
+                    method == "POST" && path == "/release" -> handleRelease(body, controllerAddress)
+                    method == "POST" && path == "/identify" -> handleIdentify(body, controllerAddress)
+                    method == "POST" && path == "/keyframe" -> handleKeyframe(body, controllerAddress)
+                    method == "POST" && path == "/clock-sync" -> handleClockSync(body, controllerAddress)
+                    method == "POST" && path == "/sync-pulse" -> handleSyncPulse(body, controllerAddress)
+                    else -> {
+                        sendResponse(writer, 404, """{"ok":false,"error":"not found"}""")
+                        return
+                    }
                 }
+            } finally {
+                activeRequestToken = null
             }
             sendResponse(writer, statusCode, response)
         } catch (e: Exception) {
@@ -454,6 +475,14 @@ class CameraControlServer(
             .put("whiteBalanceMode", state.whiteBalanceMode)
     }
 
+    private fun handleHello(controllerAddress: String, localAddress: String): Pair<Int, String> {
+        if (!isLoopbackAddress(controllerAddress) || !isLoopbackAddress(localAddress)) {
+            return 403 to """{"ok":false,"error":"loopback only"}"""
+        }
+        val payload = helloProvider() ?: return 404 to """{"ok":false,"error":"unavailable"}"""
+        return 200 to payload.toString()
+    }
+
     private fun handleCamera(body: String, controllerAddress: String): Pair<Int, String> {
         if (!isAuthorizedController(controllerAddress)) return 401 to unauthorizedControlResponse()
         val json = parseJson(body) ?: return malformedResponse("camera")
@@ -524,13 +553,35 @@ class CameraControlServer(
     ): Pair<Int, String> = handleMicOnly(body, controllerAddress)
 
     private fun isAuthorizedController(controllerAddress: String): Boolean {
-        return reservationProvider() != null &&
+        val peerOk = reservationProvider() != null &&
             controllerAddress.isNotEmpty() &&
             controllerAddress == activeControllerAddress
+        if (!peerOk) return false
+        // On loopback (ADB forward), other apps on the same phone share 127.0.0.1.
+        // Require the active reservation secret in constant time for every request.
+        if (isLoopbackAddress(controllerAddress)) {
+            val expected = activeReservationToken ?: return false
+            val provided = activeRequestToken ?: return false
+            return MessageDigest.isEqual(
+                expected.toByteArray(Charsets.UTF_8),
+                provided.toByteArray(Charsets.UTF_8),
+            )
+        }
+        return true
     }
 
-    internal fun isPeerAuthorized(controllerAddress: String): Boolean =
-        isAuthorizedController(controllerAddress)
+    internal fun isPeerAuthorized(
+        controllerAddress: String,
+        requestToken: String? = null,
+    ): Boolean {
+        val previous = activeRequestToken
+        activeRequestToken = requestToken
+        return try {
+            isAuthorizedController(controllerAddress)
+        } finally {
+            activeRequestToken = previous
+        }
+    }
 
     internal fun handleReserveRequest(
         body: String,
@@ -585,8 +636,11 @@ class CameraControlServer(
         400 to """{"ok":false,"error":"malformed $name request"}"""
 
     internal fun handleTally(body: String, controllerAddress: String): Pair<Int, String> {
-        if (!isAuthorizedController(controllerAddress)) return 401 to unauthorizedControlResponse()
         val json = parseJson(body) ?: return malformedResponse("tally")
+        if (activeRequestToken == null && isLoopbackAddress(controllerAddress)) {
+            activeRequestToken = json.opt("reservationToken") as? String
+        }
+        if (!isAuthorizedController(controllerAddress)) return 401 to unauthorizedControlResponse()
         val token = activeReservationToken ?: return 401 to unauthorizedControlResponse()
         if (json.opt("reservationToken") != token) return 401 to unauthorizedControlResponse()
         tally = when (json.opt("state")) {
@@ -714,12 +768,30 @@ class CameraControlServer(
                 StreamConfig.MAX_BITRATE_MBPS,
             )
         } else null
-        if (!onNegotiate(json.optJSONObject("receiverCapabilities"), controllerAddress, localAddress, bitrateMbps)) {
+        val requestedTransport = json.optString("transport", "").trim()
+        if (isLoopbackAddress(controllerAddress) &&
+            (reservationToken == null || reservationToken.length < MIN_REBIND_TOKEN_CHARS)
+        ) {
+            return 400 to """{"ok":false,"error":"loopback reservation requires a reservationToken"}"""
+        }
+        val negotiated = if (onNegotiateTransport != null) {
+            onNegotiateTransport.invoke(
+                json.optJSONObject("receiverCapabilities"),
+                controllerAddress,
+                localAddress,
+                bitrateMbps,
+                requestedTransport,
+            )
+        } else {
+            onNegotiate(json.optJSONObject("receiverCapabilities"), controllerAddress, localAddress, bitrateMbps)
+        }
+        if (!negotiated) {
             return 409 to JSONObject().put("ok", false).put("error", "Selected mode requires compatible receiver, camera and verified USB peer").toString()
         }
         val sameReservationConfig = currentReservation == sourceInstanceId &&
             activeReservationSlotLabel == slotLabel &&
-            activeReservationBitrateMbps == bitrateMbps
+            activeReservationBitrateMbps == bitrateMbps &&
+            activeReservationTransport == requestedTransport
         if (sameReservationConfig) {
             if (matchedActiveRebind) {
                 previousReservationToken = activeReservationToken
@@ -732,6 +804,7 @@ class CameraControlServer(
             }
             activeReservationToken = reservationToken
             activeControllerAddress = controllerAddress.ifEmpty { null }
+            activeReservationTransport = requestedTransport
             onReservationCommitted()
             return 200 to JSONObject()
                 .put("ok", true)
@@ -755,6 +828,7 @@ class CameraControlServer(
             activeControllerAddress = controllerAddress.ifEmpty { null }
             activeReservationSlotLabel = slotLabel
             activeReservationBitrateMbps = bitrateMbps
+            activeReservationTransport = requestedTransport
             onReservationCommitted()
             200 to JSONObject()
                 .put("ok", true)
@@ -771,7 +845,7 @@ class CameraControlServer(
         val json = parseJson(body) ?: return malformedResponse("release")
         val sourceInstanceId = json.optString("sourceInstanceId").trim()
         if (sourceInstanceId.isEmpty()) return 400 to """{"ok":false,"error":"missing sourceInstanceId"}"""
-        val reservationToken = json.optString("reservationToken").trim().ifEmpty { null }
+        val reservationToken = json.optString("reservationToken").trim().ifEmpty { activeRequestToken }
         val currentReservation = reservationProvider()
         // Same local-only adoption rule as reserve: an unbound reservation
         // (activeControllerAddress == null, made from the phone UI) may be
@@ -799,6 +873,7 @@ class CameraControlServer(
             activeControllerAddress = null
             activeReservationSlotLabel = null
             activeReservationBitrateMbps = null
+            activeReservationTransport = ""
             previousReservationToken = null
             previousControllerAddress = null
             lastRebindControllerAddress = null
@@ -885,6 +960,11 @@ class CameraControlServer(
         private const val MAX_RESERVATION_TOKEN_CHARS = 256
         private const val STOP_TIMEOUT_MS = 1_000L
         private const val KEYFRAME_REQUEST_COOLDOWN_NS = 250_000_000L
+
+        internal fun isLoopbackAddress(address: String): Boolean {
+            val trimmed = address.trim()
+            return trimmed == "127.0.0.1" || trimmed == "::1" || trimmed == "0:0:0:0:0:0:0:1"
+        }
 
         internal fun computeRebindProof(
             activeToken: String,

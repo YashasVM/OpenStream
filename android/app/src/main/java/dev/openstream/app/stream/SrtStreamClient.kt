@@ -244,6 +244,30 @@ class SrtStreamClient : EncodedMediaSink {
         }
     }
 
+    fun listenAdbTcp(
+        port: Int,
+        token: String,
+        codecMime: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        audioOnly: Boolean = false,
+        shouldContinue: () -> Boolean = { true },
+    ) {
+        require(port in 1..65535) { "Invalid ADB TCP port" }
+        require(token.length in AdbTcpProtocol.MIN_TOKEN_BYTES..AdbTcpProtocol.MAX_TOKEN_BYTES) {
+            "Invalid ADB reservation token"
+        }
+        synchronized(operationLock) {
+            establishSession("ADB TCP listener") { generation ->
+                if (!shouldContinue()) return@establishSession false
+                SrtNativeBridge.setAudioOnly(audioOnly, generation)
+                val adbUrl = "adb://127.0.0.1:$port?token=$token"
+                SrtNativeBridge.listen(adbUrl, codecMime, width, height, fps, generation)
+            }
+        }
+    }
+
     fun setAudioOnly(audioOnly: Boolean) {
         val generation = synchronized(stateLock) { sessionGeneration.get() }
         if (generation > 0L) {
