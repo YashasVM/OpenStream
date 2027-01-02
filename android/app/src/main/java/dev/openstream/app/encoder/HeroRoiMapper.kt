@@ -1,5 +1,6 @@
 package dev.openstream.app.encoder
 
+import dev.openstream.app.camera.FrameTransform
 import kotlin.math.abs
 
 /** Normalized [0..1] face bounding box in encoded video frame coordinates. */
@@ -65,6 +66,28 @@ object HeroRoiMapper {
         }
         if (r - l < 0.02f || b - t < 0.02f) return null
         return NormalizedFaceRect(l, t, r, b)
+    }
+
+    /**
+     * Maps a normalized sensor-crop face rect into encoded video frame coordinates,
+     * applying [transform] and aspect fitting between [captureAspectRatio] and
+     * [outputAspectRatio] (e.g. 16:9 capture into 9:16 portrait or 16:9 letterboxed).
+     */
+    fun mapToEncodedFrame(
+        face: NormalizedFaceRect,
+        transform: FrameTransform,
+        captureAspectRatio: Float,
+        outputAspectRatio: Float = captureAspectRatio,
+    ): NormalizedFaceRect {
+        val (w, h) = transform.fit(captureAspectRatio, outputAspectRatio)
+        val (x1, y1) = transform.outputPoint(face.left, face.top)
+        val (x2, y2) = transform.outputPoint(face.right, face.bottom)
+        return NormalizedFaceRect(
+            left = (.5f + (minOf(x1, x2) - .5f) * w).coerceIn(0f, 1f),
+            top = (.5f + (minOf(y1, y2) - .5f) * h).coerceIn(0f, 1f),
+            right = (.5f + (maxOf(x1, x2) - .5f) * w).coerceIn(0f, 1f),
+            bottom = (.5f + (maxOf(y1, y2) - .5f) * h).coerceIn(0f, 1f),
+        )
     }
 
     fun hasMovedSignificantly(

@@ -24,7 +24,7 @@ video_colorspace obs_colorspace_for_frame(const AVFrame *frame) {
       }
       return VIDEO_CS_709;
     default:
-      return frame->height >= 480 ? VIDEO_CS_709 : VIDEO_CS_601;
+      return std::min(frame->width, frame->height) >= 480 ? VIDEO_CS_709 : VIDEO_CS_601;
   }
 }
 
@@ -771,11 +771,12 @@ bool accept_decoded_frame(OpenStreamSource *ctx,
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
     if (ctx->active_phone && !ctx->active_phone->session_codec.empty()) {
       const auto &phone = *ctx->active_phone;
-      const bool high_mode = phone.width > 1920 || phone.height > 1080 ||
-                             phone.session_dynamic_range != "sdr";
-      if (high_mode && (width != phone.width || height != phone.height ||
-          decoder_ctx->codec_id != (phone.session_codec == "video/hevc" ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264) ||
-          (phone.session_dynamic_range == "hlg10" && decoded_frame->color_trc != AVCOL_TRC_ARIB_STD_B67))) {
+      const bool high_mode = openstream::is_high_mode_session(
+          phone.width, phone.height, phone.session_dynamic_range == "sdr");
+      if (high_mode &&
+          (!openstream::decoded_dimensions_match_high_mode(width, height, phone.width, phone.height) ||
+           decoder_ctx->codec_id != (phone.session_codec == "video/hevc" ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264) ||
+           (phone.session_dynamic_range == "hlg10" && decoded_frame->color_trc != AVCOL_TRC_ARIB_STD_B67))) {
         blog(LOG_WARNING, "[OpenStream] Frame differs from negotiated USB high mode");
         return false;
       }
@@ -951,20 +952,10 @@ void maybe_capture_preview_thumbnail(OpenStreamSource *ctx,
   const AVPixelFormat src_fmt = static_cast<AVPixelFormat>(decoded_frame->format);
   if (src_w <= 0 || src_h <= 0 || src_fmt == AV_PIX_FMT_NONE) return;
 
-  constexpr int kMaxPreviewW = 320;
-  constexpr int kMaxPreviewH = 180;
-  int dst_w = src_w;
-  int dst_h = src_h;
-  if (dst_w > kMaxPreviewW) {
-    dst_h = static_cast<int>(static_cast<int64_t>(dst_h) * kMaxPreviewW / dst_w);
-    dst_w = kMaxPreviewW;
-  }
-  if (dst_h > kMaxPreviewH) {
-    dst_w = static_cast<int>(static_cast<int64_t>(dst_w) * kMaxPreviewH / dst_h);
-    dst_h = kMaxPreviewH;
-  }
-  dst_w = std::max(16, dst_w & ~1);
-  dst_h = std::max(16, dst_h & ~1);
+  const auto thumb = openstream::compute_preview_thumbnail_size(src_w, src_h);
+  if (thumb.width <= 0 || thumb.height <= 0) return;
+  const int dst_w = thumb.width;
+  const int dst_h = thumb.height;
 
   SwsContext *prev_sws = preview_sws_ctx->release();
   SwsContext *sws = sws_getCachedContext(
@@ -1165,6 +1156,22 @@ uint64_t decode_packets(OpenStreamSource *ctx,
   std::unique_ptr<AVPixelFormat, decltype(&av_free)> cached_formats(nullptr, av_free);
   int transfer_width = 0;
   int transfer_height = 0;
+  openstream::iso::VideoStreamParams packet_video_params;
+  if (video_params) {
+    const auto kind = video_params->codec_id == AV_CODEC_ID_H264
+                          ? openstream::iso::VideoCodecKind::H264
+                      : video_params->codec_id == AV_CODEC_ID_HEVC
+                          ? openstream::iso::VideoCodecKind::Hevc
+                          : openstream::iso::VideoCodecKind::Other;
+    packet_video_params.reset(kind);
+    if (video_params->width > 0 && video_params->height > 0) {
+      packet_video_params.set_fallback_dimensions(video_params->width, video_params->height);
+    }
+    if (video_params->extradata && video_params->extradata_size > 0) {
+      packet_video_params.ingest_extradata(
+          video_params->extradata, static_cast<size_t>(video_params->extradata_size));
+    }
+  }
   AVHWDeviceType reported_device = AV_HWDEVICE_TYPE_NONE;
   int consecutive_hw_errors = 0;
   constexpr int kHwFallbackErrorThreshold = 3;
@@ -1651,6 +1658,25 @@ uint64_t decode_packets(OpenStreamSource *ctx,
         keyframe_candidate_pending = true;
         keyframe_candidate_pts = packet->pts;
       }
+      const auto pkt_scan = packet_video_params.ingest_packet(
+          packet->data, packet->size > 0 ? static_cast<size_t>(packet->size) : 0);
+      const bool resolution_boundary = pkt_scan.dimensions_changed && ctx->last_decoded_width > 0 &&
+                                       ctx->last_decoded_height > 0;
+      if (resolution_boundary) {
+        // Drain any old-resolution frames and flush DPB/hwaccel caches before
+        // decoding the new-resolution SPS+IDR (e.g. 1920x1080 <-> 1080x1920).
+        drain_video();
+        avcodec_flush_buffers(video_decoder_ctx);
+        cached_hw_frames_ctx.reset();
+        cached_formats.reset();
+        transfer_width = 0;
+        transfer_height = 0;
+        ++decoder_epoch;
+        if (pkt_scan.is_idr || (packet->flags & AV_PKT_FLAG_KEY) != 0) {
+          keyframe_candidate_pending = true;
+          keyframe_candidate_pts = packet->pts;
+        }
+      }
       const uint64_t epoch_before = decoder_epoch;
       int result = avcodec_send_packet(video_decoder_ctx, packet.get());
       if (result == AVERROR(EAGAIN)) {
@@ -1670,7 +1696,7 @@ uint64_t decode_packets(OpenStreamSource *ctx,
           result = drain_result;
         }
       }
-      if (result < 0 && fallback_to_sw_decoder("send_packet error")) {
+      if (result < 0 && fallback_to_sw_decoder("send_packet error", resolution_boundary)) {
         if ((packet->flags & AV_PKT_FLAG_KEY) != 0) {
           keyframe_candidate_pending = true;
           result = avcodec_send_packet(video_decoder_ctx, packet.get());

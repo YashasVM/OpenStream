@@ -98,7 +98,7 @@ For a wired connection, use a USB data cable, turn on **USB tethering** in Andro
 
 In the dock’s **Recording** tab, select cameras and leave **Export FCPXML timeline** checked. When the last ISO recorder stops, the dock shows the path to a Final Cut Pro XML 1.10 file alongside the recordings. Each camera has its own lane. Markers name the OBS program scene and list its visible OpenStream cameras in the marker notes.
 
-Offsets use the arrival of each segment’s first keyframe at OBS. Different network delays can still affect sync. Keep the original media available when importing. Choose MP4 if your editor cannot read MKV. Editors that require legacy Final Cut Pro XML may need a converter.
+Offsets use the arrival of each segment’s first keyframe at OBS. Different network delays can still affect sync. Changing orientation lock between landscape and portrait (or any other mid-stream resolution change) while an ISO recording is active finalizes the current segment cleanly and starts a new segment file at the new dimensions so the recording is never corrupted. Keep the original media available when importing. Choose MP4 if your editor cannot read MKV. Editors that require legacy Final Cut Pro XML may need a converter.
 
 ---
 
@@ -124,7 +124,7 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 - [x] Manual EV compensation, ISO, shutter speed, and focus distance
 - [x] AE, AWB, and AF locks, white balance presets, and one-tap reset
 - [x] Preview tap-to-focus with orientation, mirror, and crop coordinate mapping
-- [x] **Orientation and mirror** in phone and OBS Pro controls. Auto follows the phone. Lock at 0°, 90°, 180° or 270° clockwise from the sensor, then optionally mirror horizontally. Portrait frames fit inside the negotiated video size with black side bars. Crop those bars in OBS for a vertical canvas. HLG10 and direct encoder fallback disable these controls.
+- [x] **Orientation and mirror** in phone and OBS Pro controls. Auto follows the phone. Lock at 0°, 90°, 180° or 270° clockwise from the sensor, then optionally mirror horizontally. Locking to 90° or 270° encodes and delivers true portrait frames (for example 1080×1920 with no black side bars) when the phone's hardware encoder supports the swapped size, frame rate and bitrate, and falls back to letterboxed landscape output with a notice if not. Auto, 0° and 180° keep landscape output. Changing between landscape and portrait while live recreates the encoder in place with new SPS/PPS/VPS and an IDR while keeping audio running and timestamps monotonic; ABR resolution scaling preserves the portrait aspect. HLG10 and direct encoder fallback disable these controls.
 - [x] Synced capability and state reporting between the phone UI and the authenticated OBS HTTP control API
 - [x] Keeps streaming to OBS while the app is hidden or the phone is locked, with a Stop button in the notification
 - [x] Tally lights on the phone for program and preview

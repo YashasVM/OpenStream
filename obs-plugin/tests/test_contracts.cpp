@@ -6,6 +6,7 @@
 #include "../src/media-clock.hpp"
 #include "../src/smooth-playout.hpp"
 #include "../src/video-load.hpp"
+#include "../src/video-dimensions.hpp"
 #include "../src/camera-sync.hpp"
 #include "../src/frame-queue.hpp"
 #include "../src/live-latency.hpp"
@@ -1326,5 +1327,40 @@ int main() {
       now += slow.drop_packet(now - arrival) ? ms / 10 : 22'222'222ULL;
     }
     check(worst < 430 * ms);
+  }
+
+  // Portrait session validation, high-mode matching, and preview thumbnail sizing.
+  {
+    check(openstream::is_valid_session_dimensions(1920, 1080, 60, true));
+    check(openstream::is_valid_session_dimensions(1080, 1920, 60, true));
+    check(openstream::is_valid_session_dimensions(720, 1280, 30, true));
+    check(openstream::is_valid_session_dimensions(3840, 2160, 30, true));
+    check(openstream::is_valid_session_dimensions(2160, 3840, 30, true));
+    check(openstream::is_valid_session_dimensions(2160, 3840, 30, false));
+    check(!openstream::is_valid_session_dimensions(2160, 3840, 60, true));
+    check(!openstream::is_valid_session_dimensions(1080, 1920, 60, false));
+    check(!openstream::is_valid_session_dimensions(4000, 1080, 30, true));
+    check(!openstream::is_valid_session_dimensions(1080, 4000, 30, true));
+    check(!openstream::is_valid_session_dimensions(0, 1920, 30, true));
+
+    // Portrait 1080x1920 SDR is NOT high_mode, while 2160x3840 SDR and HDR are.
+    check(!openstream::is_high_mode_session(1920, 1080, true));
+    check(!openstream::is_high_mode_session(1080, 1920, true));
+    check(openstream::is_high_mode_session(3840, 2160, true));
+    check(openstream::is_high_mode_session(2160, 3840, true));
+    check(openstream::is_high_mode_session(1080, 1920, false));
+
+    // High-mode check accepts both negotiated orientation and its 90/270 swap.
+    check(openstream::decoded_dimensions_match_high_mode(3840, 2160, 3840, 2160));
+    check(openstream::decoded_dimensions_match_high_mode(2160, 3840, 3840, 2160));
+    check(openstream::decoded_dimensions_match_high_mode(3840, 2160, 2160, 3840));
+    check(!openstream::decoded_dimensions_match_high_mode(1920, 1080, 3840, 2160));
+    check(!openstream::decoded_dimensions_match_high_mode(1080, 1920, 3840, 2160));
+
+    // Preview thumbnails preserve portrait aspect and stay even-aligned.
+    const auto land_thumb = openstream::compute_preview_thumbnail_size(1920, 1080);
+    check(land_thumb.width == 320 && land_thumb.height == 180);
+    const auto port_thumb = openstream::compute_preview_thumbnail_size(1080, 1920);
+    check(port_thumb.width == 100 && port_thumb.height == 180);
   }
 }

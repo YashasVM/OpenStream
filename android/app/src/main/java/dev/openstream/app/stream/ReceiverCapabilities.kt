@@ -25,6 +25,10 @@ object ReceiverCapabilities {
         return (0 until array.length()).any { array.opt(it) == codecMime }
     }
 
+    /** True when the receiver explicitly advertises native portrait support. */
+    fun supportsPortrait(json: JSONObject?): Boolean =
+        json != null && json.opt("version") == 1 && json.opt("nativePortrait") == true
+
     /** Frames per second OBS renders, or null when this receiver does not say. */
     fun canvasFps(json: JSONObject?): Int? =
         (json?.opt("canvasFps") as? Int)?.takeIf { it in 10..240 }

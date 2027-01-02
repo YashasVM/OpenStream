@@ -9,6 +9,8 @@ Only results from real hardware are listed here. A phone that is missing has not
 
 The app needs Android 10 or newer. 4K and HDR also need USB tethering and a phone whose camera and hardware encoder support the mode. HDR needs Android 13 or newer. Unsupported modes are greyed out in **Settings**, with the reason.
 
+Native portrait output (when orientation is locked to 90° or 270°) checks hardware encoder `VideoCapabilities` for the swapped dimensions, frame rate, and bitrate. If a phone's encoder rejects portrait 4K or 60 fps, OpenStream falls back to letterboxed landscape output with a notice rather than failing to start. True portrait output has not yet been verified on physical hardware in the table above.
+
 ## Add a phone
 
 Open a pull request or an [issue](https://github.com/YashasVM/OpenStream/issues) with:
