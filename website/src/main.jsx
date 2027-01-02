@@ -1,12 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import "./styles.css";
-import { markViewBox, markPath, lensPath } from "./mark.js";
 import {
   releaseVersion,
   links,
-  ticker,
   specs,
   cameras,
   features,
@@ -30,6 +29,12 @@ import {
   useCopy,
   usePullEmoji,
 } from "./hooks.js";
+import { installClickSounds, setSound, useSound } from "./sound.js";
+import { GainCharts } from "./gains.jsx";
+import { qrPath, qrSize } from "./qr.js";
+import { Player } from "./player.jsx";
+import { HeroMark } from "./hero-mark.jsx";
+import logo from "../../brand/logo/openstream-live-on-dark.svg";
 
 /* Smooth fade-out then fade-in wrapper for tab / mode switches */
 function SmoothSwitch({ activeKey, render, className = "" }) {
@@ -89,28 +94,11 @@ function PullEmoji() {
 
 /* ───────── Brand ───────── */
 
-function Tally({ size = "md" }) {
-  return <i className={`tally tally-${size}`} aria-hidden="true" />;
+function Tally() {
+  return <i className="tally" aria-hidden="true" />;
 }
 
-function Mark({ height, live = false, className = "" }) {
-  return (
-    <svg className={`mark ${className}`} height={height} viewBox={markViewBox} fill="currentColor" aria-hidden="true">
-      <path fillRule="evenodd" d={markPath} />
-      {live && <path className="mark-lens" d={lensPath} />}
-    </svg>
-  );
-}
-
-function Wordmark({ version = false }) {
-  return (
-    <span className="wordmark">
-      <Mark height={20} live />
-      <span className="wordmark-text">OpenStream</span>
-      {version && <span className="wordmark-ver">{releaseVersion}</span>}
-    </span>
-  );
-}
+const Logo = ({ className = "" }) => <img className={`logo ${className}`} src={logo} alt="OpenStream" width="1026" height="160" />;
 
 function GitHubIcon({ size = 15 }) {
   return (
@@ -141,24 +129,16 @@ function LinuxIcon({ size = 20 }) {
   );
 }
 
-function AndroidIcon({ size = 22 }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path d="M17.523 15.341a.85.85 0 1 1 0-1.7.85.85 0 0 1 0 1.7m-11.046 0a.85.85 0 1 1 0-1.7.85.85 0 0 1 0 1.7m11.405-6.02 1.9-3.29a.4.4 0 1 0-.692-.4l-1.925 3.333a11.77 11.77 0 0 0-10.33 0L4.91 5.63a.4.4 0 1 0-.692.4l1.9 3.29C2.853 11.094.644 14.374.33 18.25h23.34c-.314-3.876-2.523-7.156-5.788-8.929" />
-    </svg>
-  );
-}
-
-function SectionHead({ index, label, title, sub, children }) {
+function SectionHead({ title, sub, children }) {
   return (
     <div className="sec-head" data-reveal>
-      <div className="sec-label">
-        <span className="sec-index">{index}</span>
-        <span>{label}</span>
-      </div>
       <h2 className="sec-title">{title}</h2>
-      {sub && <p className="sec-sub">{sub}</p>}
-      {children}
+      {(sub || children) && (
+        <div className="sec-side">
+          {sub && <p className="sec-sub">{sub}</p>}
+          {children}
+        </div>
+      )}
     </div>
   );
 }
@@ -166,12 +146,25 @@ function SectionHead({ index, label, title, sub, children }) {
 /* ───────── Nav ───────── */
 
 const navItems = [
+  ["compare", "Compare"],
+  ["gains", "Gains"],
   ["features", "Features"],
   ["connect", "Wi-Fi / USB"],
-  ["compare", "Compare"],
   ["download", "Download"],
   ["faq", "FAQ"],
 ];
+
+function SoundToggle() {
+  const on = useSound();
+  return (
+    <button type="button" className="btn btn-icon" aria-pressed={on} aria-label="Sound" title={on ? "Sound on" : "Sound off"} data-snd="none" onClick={() => setSound(!on)}>
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M1 5h3V4h1V3h1V2h2v12H6v-1H5v-1H4v-1H1z" />
+        {on ? <path d="M10 6h1v4h-1zM12 4h1v8h-1zM14 2h1v12h-1z" /> : <path d="M10 5h1v1h1v1h1V6h1V5h1v1h-1v1h-1v2h1v1h1v1h-1v-1h-1V9h-1v1h-1v1h-1v-1h1V9h1V7h-1V6h-1z" />}
+      </svg>
+    </button>
+  );
+}
 
 function Nav() {
   const scrolled = useScrolled();
@@ -180,7 +173,7 @@ function Nav() {
     <header className={`nav-wrap${scrolled ? " scrolled" : ""}`}>
       <nav className="nav" aria-label="Primary">
         <a href="#top" className="nav-brand" aria-label="OpenStream home">
-          <Wordmark version />
+          <Logo />
         </a>
         <div className="nav-links">
           {navItems.map(([id, label]) => (
@@ -190,6 +183,7 @@ function Nav() {
           ))}
         </div>
         <div className="nav-actions">
+          <SoundToggle />
           <a href={links.repo} target="_blank" rel="noreferrer" className="btn btn-icon" aria-label="Source on GitHub">
             <GitHubIcon />
           </a>
@@ -221,43 +215,36 @@ function Hero({ platform }) {
 
   return (
     <section className="hero" id="top">
-      <Mark className="hero-mark" />
+      <div className="glass" aria-hidden="true">
+        <div className="glass-glow" />
+        <div className="glass-ribs" />
+        <div className="glass-fade" />
+      </div>
 
       <div className="container hero-inner">
-        <div className="hero-chip rise" style={{ "--d": "0ms" }}>
-          <Tally size="sm" />
-          <span>{releaseVersion}</span>
-          <span className="sep" />
-          <span>mit open source</span>
-          <span className="sep" />
-          <span>android → obs</span>
-        </div>
-
-        <h1 className="hero-title">
-          <span className="line rise" style={{ "--d": "40ms" }}>Your phone is</span>
-          <span className="line rise" style={{ "--d": "90ms" }}>
-            already a{" "}
-            <span className={`cam-word${camCue ? " cam-cue" : ""}`}>
-              <i className="cam-c tl" aria-hidden="true" />
-              <i className="cam-c tr" aria-hidden="true" />
-              <i className="cam-c bl" aria-hidden="true" />
-              <i className="cam-c br" aria-hidden="true" />
-              <span className="cam-text">camera</span>
-              <span className="cam-dot">.</span>
+        <HeroMark />
+        <div className="hero-copy">
+          <h1 className="hero-title">
+            <span className="line rise" style={{ "--d": "40ms" }}>Your phone</span>
+            <span className="line rise" style={{ "--d": "90ms" }}>is already</span>
+            <span className="line rise" style={{ "--d": "140ms" }}>
+              a{" "}
+              <span className={`cam-word${camCue ? " cam-cue" : ""}`}>
+                <i className="cam-c tl" aria-hidden="true" />
+                <i className="cam-c tr" aria-hidden="true" />
+                <i className="cam-c bl" aria-hidden="true" />
+                <i className="cam-c br" aria-hidden="true" />
+                <span className="cam-text">camera</span>
+                <span className="cam-dot">.</span>
+              </span>
             </span>
-          </span>
-        </h1>
-        <p className="hero-kicker rise" style={{ "--d": "130ms" }}>
-          <span className="kicker-name">OpenStream</span> gets <span className="hl">OBS</span> to admit it.
-        </p>
-
-        <div className="hero-foot rise" style={{ "--d": "190ms" }}>
-          <p className="hero-lead">
-            Multi-cam Android streaming directly into OBS on Windows and Linux, with{" "}
-            <strong>4K30 10-bit HDR</strong> over USB and full Camera2 controls.
+          </h1>
+          <p className="hero-lead rise" style={{ "--d": "190ms" }}>
+            OpenStream gets OBS to admit it. Put your Android phones straight into OBS on Windows and Linux, over Wi-Fi
+            or USB. Free and open source.
           </p>
-          <div className="hero-cta">
-            <a href="#download" className="btn btn-primary">
+          <div className="hero-cta rise" style={{ "--d": "230ms" }}>
+            <a href="#download" className="btn btn-accent">
               Download for {platforms[platform].label}
               <span className="btn-arrow" aria-hidden="true">↓</span>
             </a>
@@ -266,10 +253,9 @@ function Hero({ platform }) {
             </a>
           </div>
         </div>
-
-        <div className="specs-grid hero-specs rise" style={{ "--d": "240ms" }} aria-label="Key specifications">
+        <div className="specs-grid hero-specs rise" style={{ "--d": "280ms" }} aria-label="Key specifications">
           {specs.map((s) => (
-            <div key={s.value} className={`spec${s.accent ? " accent" : ""}`}>
+            <div key={s.value} className="spec">
               <strong>{s.value}</strong>
               <span>{s.label}</span>
             </div>
@@ -277,25 +263,6 @@ function Hero({ platform }) {
         </div>
       </div>
     </section>
-  );
-}
-
-/* ───────── Ticker ───────── */
-
-function Ticker() {
-  const row = ticker.map((t, i) => (
-    <span key={i} className="tick">
-      {t}
-      <Tally size="sm" />
-    </span>
-  ));
-  return (
-    <div className="ticker" aria-label={ticker.join(", ")}>
-      <div className="ticker-track" aria-hidden="true">
-        {row}
-        {row}
-      </div>
-    </div>
   );
 }
 
@@ -346,77 +313,6 @@ function Readout({ kind }) {
           ))}
         </div>
       );
-    case "abr":
-      return (
-        <div className="ro ro-log">
-          <div><span><span className="ro-dim">21:04:12 </span>rtt 9 ms · loss 0.0%</span><span className="ro-v">12.0 Mbps</span></div>
-          <div><span><span className="ro-dim">21:04:15 </span>rtt 41 ms · loss 2.3%</span><span className="warn">↓ 8.4 Mbps</span></div>
-          <div><span><span className="ro-dim">21:04:19 </span>rtt 14 ms · loss 0.1%</span><span className="ro-v">↑ 10.6 Mbps</span></div>
-          <div><span><span className="ro-dim">21:04:24 </span>rtt 9 ms · loss 0.0%</span><span className="ok">↑ 12.0 Mbps</span></div>
-          <div className="ro-foot">encoder untouched · timestamps intact</div>
-        </div>
-      );
-    case "audio":
-      return (
-        <div className="ro ro-meter">
-          <div className="meter-head"><span className="ro-k">Cam A · AAC</span><span className="ro-v">-12 dB</span></div>
-          <div className="meter" aria-hidden="true">
-            {Array.from({ length: 28 }, (_, i) => <i key={i} style={{ "--i": i }} />)}
-          </div>
-          <div className="meter-head"><span className="ro-dim">Desktop audio</span><span className="ro-dim">separate</span></div>
-        </div>
-      );
-    case "smooth":
-      return (
-        <div className="ro ro-log">
-          <div><span>repeated or skipped, before</span><span className="warn">74 / 1,000</span></div>
-          <div><span>repeated or skipped, now</span><span className="ok">0.7 / 1,000</span></div>
-          <div><span>OBS CPU, one core</span><span className="ro-v">57% → 30%</span></div>
-          <div className="ro-foot">simulated phone · good Wi-Fi · AMD A4-9125</div>
-        </div>
-      );
-    case "iso":
-      return (
-        <div className="ro ro-log">
-          <div><span>Cam A</span><span className="ro-v">video + sound</span></div>
-          <div><span>Cam B</span><span className="ro-v">video + sound</span></div>
-          <div><span>Timeline</span><span className="ok">FCPXML</span></div>
-          <div className="ro-foot">MKV or MP4 · one file per phone</div>
-        </div>
-      );
-    case "background":
-      return (
-        <div className="ro ro-log">
-          <div><span>Screen</span><span className="ro-v">locked</span></div>
-          <div><span>Camera</span><span className="ok">live</span></div>
-          <div><span>Tally</span><span className="warn">program</span></div>
-          <div className="ro-foot">Stop button in the notification</div>
-        </div>
-      );
-    case "screen":
-      return (
-        <div className="ro ro-screen">
-          <div className="screen-bar">
-            <span className="screen-word">SCREEN DIM</span>
-            <span className="screen-meta">
-              <span>MediaProjection</span>
-              <span>scrcpy per-app</span>
-            </span>
-          </div>
-          <div className="ro-foot">display off · stream on · cooler phone on long shoots</div>
-        </div>
-      );
-    case "irl":
-      return (
-        <div className="ro ro-irl">
-          <div className="ro-dest">
-            {["Twitch", "YouTube", "Kick", "Facebook", "custom SRT"].map((d) => (
-              <span key={d}>{d}</span>
-            ))}
-          </div>
-          <div className="ro-foot">RTMP · RTMPS · SRT · locked-screen capture · Tailscale HLS relay</div>
-        </div>
-      );
     default:
       return null;
   }
@@ -432,16 +328,14 @@ function Features() {
     <section className="section" id="features">
       <div className="container">
         <SectionHead
-          index="01"
-          label="Features"
-          title={<>Built directly<br /><span className="dim">for OBS Studio.</span></>}
+          title={<>Built for <span className="dim">OBS Studio.</span></>}
           sub="Native source plugin, Qt6 control dock, and direct hardware encoding on Android."
         />
         <div className="bento">
-          {features.map((f, i) => (
+          {features.filter((f) => f.key !== "smooth").map((f, i) => (
             <article
               key={f.key}
-              className={`card${f.span ? ` ${f.span}` : ""}`}
+              className={`card card-${f.key}`}
               data-reveal
               style={{ "--d": `${(i % 3) * 60}ms` }}
               onMouseMove={onMove}
@@ -460,6 +354,22 @@ function Features() {
   );
 }
 
+/* ───────── Gains ───────── */
+
+function Gains() {
+  return (
+    <section className="section" id="gains">
+      <div className="container">
+        <SectionHead
+          title={<>Fewer glitches. <span className="dim">Less waiting.</span></>}
+          sub="What v1.7.0 improved, measured on a small Linux PC."
+        />
+        <GainCharts />
+      </div>
+    </section>
+  );
+}
+
 /* ───────── Wi-Fi / USB ───────── */
 
 function Connect() {
@@ -469,9 +379,8 @@ function Connect() {
     <section className="section" id="connect">
       <div className="container">
         <SectionHead
-          index="02"
-          label="Wi-Fi or USB"
-          title={<>Choose the transport<br /><span className="dim">per source in the dock.</span></>}
+          title={<>Phone to OBS, <span className="dim">no detours.</span></>}
+          sub="Pick Wi-Fi, USB, or Auto for each camera in the dock. Video goes straight to OBS over your own network or cable."
         />
         <div className="connect" data-reveal>
           <div className="connect-copy">
@@ -525,6 +434,7 @@ function Connect() {
             />
           </div>
         </div>
+        <Pipeline />
       </div>
     </section>
   );
@@ -534,33 +444,23 @@ function Connect() {
 
 function Pipeline() {
   return (
-    <section className="section" id="how">
-      <div className="container">
-        <SectionHead
-          index="03"
-          label="How it works"
-          title={<>From Camera2<br /><span className="dim">straight into OBS.</span></>}
-          sub="Hardware video and audio go over SRT 1.5.7 on your LAN or USB cable, straight into FFmpeg inside OBS."
-        />
-        <ol className="pipe">
-          <i className="pipe-signal" aria-hidden="true" />
-          {pipeline.map((p, i) => (
-            <li key={p.step} data-reveal style={{ "--d": `${i * 70}ms` }}>
-              <span className="pipe-num">{p.step}</span>
-              <h3>{p.title}</h3>
-              <span className="pipe-proto">{p.proto}</span>
-              <p>{p.body}</p>
-            </li>
-          ))}
-        </ol>
-        <div className="ports" data-reveal>
-          {ports.map((p) => (
-            <span key={p.name}><span className="ro-dim">{p.name}</span><code>{p.value}</code></span>
-          ))}
-          <span><span className="ro-dim">Audio</span><code>AAC · own mixer channel</code></span>
-        </div>
+    <>
+      <ol className="pipe" data-reveal>
+        {pipeline.map((p) => (
+          <li key={p.step}>
+            <h3>{p.title}</h3>
+            <span className="pipe-proto">{p.proto}</span>
+            <p>{p.body}</p>
+          </li>
+        ))}
+      </ol>
+      <div className="ports" data-reveal>
+        {ports.map((p) => (
+          <span key={p.name}><span className="ro-dim">{p.name}</span><code>{p.value}</code></span>
+        ))}
+        <span><span className="ro-dim">Audio</span><code>AAC · own mixer channel</code></span>
       </div>
-    </section>
+    </>
   );
 }
 
@@ -638,18 +538,15 @@ function TradeoffCard({ item, open, onToggle }) {
 }
 
 function Compare() {
-  const [openSet, setOpenSet] = useState({});
-  const toggleCard = (title) => setOpenSet((s) => ({ ...s, [title]: !s[title] }));
-
   return (
     <section className="section" id="compare">
       <div className="container">
         <SectionHead
-          index="04"
-          label="Compare"
-          title={<>How it<br /><span className="dim">compares.</span></>}
-          sub="Side by side against the main phone-camera tools, including the parts where OpenStream falls short."
-        />
+          title={<>Why <span className="dim">OpenStream.</span></>}
+          sub="Of these seven tools, it's the only one that sends 10-bit HDR into OBS. Every feature is free."
+        >
+          <a className="text-link" href="#limits">See where it falls short ↓</a>
+        </SectionHead>
         <div className="table-wrap" data-reveal>
           <table className="cmp">
             <thead>
@@ -657,7 +554,7 @@ function Compare() {
                 <th scope="col"><span className="sr-only">Capability</span></th>
                 {competitors.map((c, i) => (
                   <th key={c} scope="col" className={i === 0 ? "os" : ""}>
-                    {i === 0 ? <Wordmark /> : c}
+                    {i === 0 ? <Logo /> : c}
                   </th>
                 ))}
               </tr>
@@ -677,13 +574,22 @@ function Compare() {
             </tbody>
           </table>
         </div>
+      </div>
+    </section>
+  );
+}
 
-        <div className="tradeoffs" data-reveal>
-          <div className="tradeoffs-head">
-            <span className="tradeoffs-tag">Honest trade-offs</span>
-            <h3>Where OpenStream falls short today</h3>
-            <p>Click any card to read yashas&apos;s note on why.</p>
-          </div>
+/* ───────── Limits ───────── */
+
+function Limits() {
+  const [openSet, setOpenSet] = useState({});
+  const toggleCard = (title) => setOpenSet((s) => ({ ...s, [title]: !s[title] }));
+
+  return (
+    <section className="section" id="limits">
+      <div className="container">
+        <SectionHead title={<>Where it <span className="dim">falls short.</span></>} sub="Click any card to read yashas's note on why." />
+        <div data-reveal>
           <div className="tradeoffs-grid">
             {disadvantages.map((d) => (
               <TradeoffCard
@@ -700,219 +606,130 @@ function Compare() {
   );
 }
 
-/* ───────── Download Hub (clean OS cards + unified 4-step setup) ───────── */
+/* ───────── Download ───────── */
 
 function Download({ detectedPlatform }) {
   const [hostOs, setHostOs] = useState(detectedPlatform === "linux" ? "linux" : "windows");
   const [copied, copy] = useCopy();
-
+  const linux = hostOs === "linux";
   const linuxCmd = platforms.linux.steps[1].cmd;
-  const phone = platforms.android;
-  const phonePrimary = phone.files[0];
-  const phoneSha = phone.files[1];
-
-  const onMove = (e) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    e.currentTarget.style.setProperty("--mx", `${e.clientX - r.left}px`);
-    e.currentTarget.style.setProperty("--my", `${e.clientY - r.top}px`);
-  };
 
   return (
-    <section className="section" id="download">
+    <section className="section get" id="download">
+      <div className="glass" aria-hidden="true">
+        <div className="glass-glow" />
+        <div className="glass-ribs" />
+        <div className="glass-fade" />
+      </div>
       <div className="container">
         <SectionHead
-          index="05"
-          label={`Download · ${releaseVersion}`}
-          title={<>Install both sides.<br /><span className="dim">Start streaming.</span></>}
-          sub="Get the native OBS plugin for your computer and the signed APK for your Android phone."
+          title={<>Get both halves.</>}
+          sub={`${releaseVersion}, free and MIT licensed. Put the plugin on your computer and the app on your phone.`}
         />
-
-        <div className="dl-hub" data-reveal>
-          {/* Side 1: OBS Computer */}
-          <article className="dl-card dl-host" onMouseMove={onMove}>
-            <div className="dl-head">
-              <SmoothSwitch
-                activeKey={hostOs}
-                className="dl-brand"
-                render={(os) => (
-                  <>
-                    <span className="dl-logo dl-logo-accent">
-                      {os === "windows" ? <WindowsIcon size={26} /> : <LinuxIcon size={26} />}
-                    </span>
-                    <div>
-                      <h3>OBS Studio Plugin</h3>
-                      <span className="dl-sub">{platforms[os].need}</span>
-                    </div>
-                  </>
-                )}
-              />
-              <div className="seg seg-sm" role="tablist" aria-label="Computer OS">
-                <span className="seg-ink" style={{ "--i": hostOs === "windows" ? 0 : 1, "--n": 2 }} aria-hidden="true" />
-                <button type="button" role="tab" aria-selected={hostOs === "windows"} className={hostOs === "windows" ? "on" : ""} onClick={() => setHostOs("windows")}>
+        <div className={`get-hub dl-hub${detectedPlatform === "android" ? " phone-first" : ""}`} data-reveal>
+          <article className="get-card">
+            <div className="get-top">
+              <h3>Computer</h3>
+              <div className="seg" role="tablist" aria-label="Computer OS">
+                <span className="seg-ink" style={{ "--i": linux ? 1 : 0, "--n": 2 }} aria-hidden="true" />
+                <button type="button" role="tab" aria-selected={!linux} className={linux ? "" : "on"} onClick={() => setHostOs("windows")}>
                   <WindowsIcon size={13} /> Windows
                 </button>
-                <button type="button" role="tab" aria-selected={hostOs === "linux"} className={hostOs === "linux" ? "on" : ""} onClick={() => setHostOs("linux")}>
+                <button type="button" role="tab" aria-selected={linux} className={linux ? "on" : ""} onClick={() => setHostOs("linux")}>
                   <LinuxIcon size={13} /> Linux
                 </button>
               </div>
             </div>
-
-            <SmoothSwitch
-              activeKey={hostOs}
-              className="dl-body"
-              render={(os) => {
-                const cur = platforms[os];
-                const primary = cur.files[0];
-                const alt = cur.files[1];
-                return (
-                  <>
-                    <p className="dl-desc">
-                      {os === "windows"
-                        ? "Standard Windows installer that detects your OBS Studio folder and sets up the native source and Qt6 dock."
-                        : "Prebuilt Linux x86_64 archive with a user-level install script for native OBS Studio."}
-                    </p>
-
-                    <div className="dl-actions">
-                      <a href={primary.href} className="btn btn-accent dl-btn-main">
-                        Download {cur.label} ({`.${primary.ext}`})
-                        <span className="btn-arrow" aria-hidden="true">↓</span>
-                      </a>
-                      <a href={alt.href} className="btn btn-ghost">
-                        {alt.name}
-                      </a>
-                    </div>
-
-                    {os === "linux" ? (
-                      <button type="button" className="cmd" onClick={() => copy(linuxCmd)}>
-                        <code>$ {linuxCmd}</code>
-                        <span>{copied === linuxCmd ? "copied" : "copy"}</span>
-                      </button>
-                    ) : (
-                      <p className="dl-note">{cur.note}</p>
-                    )}
-                  </>
-                );
-              }}
-            />
+            <p>{linux ? "The OBS plugin for Linux x86_64. Pick the build that matches your system." : "The OBS plugin for Windows x64. The installer finds your OBS folder for you."}</p>
+            <div className="get-actions">
+              {linux ? (
+                <>
+                  <a href={links.linux} className="get-btn"><span>Ubuntu 24.04<small>FFmpeg 6 · .tar.gz</small></span><i aria-hidden="true">↓</i></a>
+                  <a href={links.linuxFfmpeg8} className="get-btn"><span>Ubuntu 26.04<small>FFmpeg 8 · .tar.gz</small></span><i aria-hidden="true">↓</i></a>
+                  <button type="button" className="cmd" onClick={() => copy(linuxCmd)}>
+                    <code>$ {linuxCmd}</code>
+                    <span>{copied === linuxCmd ? "copied" : "copy"}</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <a href={links.installer} className="get-btn"><span>Download for Windows<small>Installer · .exe</small></span><i aria-hidden="true">↓</i></a>
+                  <a href={links.zip} className="get-alt">Or get the manual ZIP</a>
+                </>
+              )}
+            </div>
           </article>
 
-          {/* Side 2: Android Phone */}
-          <article className="dl-card dl-phone" onMouseMove={onMove}>
-            <div className="dl-head">
-              <div className="dl-brand">
-                <span className="dl-logo">
-                  <AndroidIcon size={28} />
-                </span>
-                <div>
-                  <h3>Android App</h3>
-                  <span className="dl-sub">{phone.need}</span>
-                </div>
+          <article className="get-card get-phone">
+            <div>
+              <div className="get-top"><h3>Phone</h3></div>
+              <p>The Android app, for Android 10 and newer. HDR needs Android 13.</p>
+              <div className="get-actions">
+                <a href={links.apk} className="get-btn"><span>Download the app<small>Signed · .apk</small></span><i aria-hidden="true">↓</i></a>
+                <a href={links.apkSha} className="get-alt">SHA-256 checksum</a>
               </div>
-              <span className="dl-pill">16 KB aligned</span>
             </div>
-
-            <div className="dl-body">
-              <p className="dl-desc">
-                Signed release APK with Camera2 Pro controls, live ABR, Screen Share, Screen Dim, and direct IRL Live streaming.
-              </p>
-
-              <div className="dl-actions">
-                <a href={phonePrimary.href} className="btn btn-primary dl-btn-main">
-                  Download Android (.apk)
-                  <span className="btn-arrow" aria-hidden="true">↓</span>
-                </a>
-                <a href={phoneSha.href} className="btn btn-ghost">
-                  SHA-256
-                </a>
-              </div>
-
-              <p className="dl-note">
-                On your computer? Open <code>os.yash0.in</code> on your phone to download the APK directly.
-              </p>
-            </div>
+            <figure className="get-qr">
+              <svg viewBox={`-2 -2 ${qrSize + 4} ${qrSize + 4}`} role="img" aria-label="QR code that opens this page on your phone" shapeRendering="crispEdges"><path d={qrPath} /></svg>
+              <figcaption>Scan with your phone</figcaption>
+            </figure>
           </article>
         </div>
 
-        <div className="dl-bar" data-reveal>
-          <div className="dl-bar-info">
-            <Tally size="sm" />
-            <span><strong>{releaseVersion}</strong> · MIT License · SHA-256 checksums included</span>
-          </div>
-          <div className="dl-bar-links">
-            <a href={links.release} target="_blank" rel="noreferrer">Release notes &amp; assets ↗</a>
-            <a href={`${links.repo}#building-from-source`} target="_blank" rel="noreferrer">Build from source ↗</a>
-          </div>
-        </div>
-
-        <ol className="golive" data-reveal>
+        <ol className="get-steps" data-reveal>
           {golive.map((g, i) => (
             <li key={g.title}>
-              <span className="golive-n">0{i + 1}</span>
+              <span aria-hidden="true">{i + 1}</span>
               <h4>{g.title}</h4>
               <p>{g.body}</p>
             </li>
           ))}
         </ol>
+        <p className="get-links">
+          <a href={links.release} target="_blank" rel="noreferrer">Release notes and all files ↗</a>
+          <a href={`${links.repo}#building-from-source`} target="_blank" rel="noreferrer">Build from source ↗</a>
+        </p>
       </div>
     </section>
   );
 }
 
-/* ───────── Roadmap ───────── */
-
-function Roadmap() {
-  return (
-    <section className="section" id="next">
-      <div className="container narrow-split">
-        <SectionHead
-          index="06"
-          label="Roadmap"
-          title={<>What's next.</>}
-          sub="Active work and upcoming releases on GitHub."
-        >
-          <a className="text-link" href={links.repo} target="_blank" rel="noreferrer">View repository ↗</a>
-        </SectionHead>
-        <ul className="road">
-          {roadmap.map((r, i) => (
-            <li key={r.title} data-reveal style={{ "--d": `${i * 50}ms` }}>
-              <div>
-                <h3>{r.title}</h3>
-                <p>{r.body}</p>
-              </div>
-              <span className={`status ${r.status}`}><i />{r.status}</span>
-            </li>
-          ))}
-        </ul>
-      </div>
-    </section>
-  );
-}
-
-/* ───────── FAQ ───────── */
+/* ───────── FAQ and roadmap ───────── */
 
 function Faq() {
   const [open, setOpen] = useState(0);
   return (
     <section className="section" id="faq">
-      <div className="container narrow-split">
-        <SectionHead index="07" label="FAQ" title={<>Common<br /><span className="dim">questions.</span></>}>
-          <p className="sec-sub">
-            Hit a bug? <a className="text-link" href={links.issues} target="_blank" rel="noreferrer">Open an issue ↗</a>
-          </p>
-        </SectionHead>
-        <div className="faq" data-reveal>
-          {faq.map((item, i) => (
-            <div key={item.q} className={`fq${open === i ? " open" : ""}`}>
-              <button type="button" aria-expanded={open === i} onClick={() => setOpen(open === i ? -1 : i)}>
-                <span>{item.q}</span>
-                <span className="fq-icon" aria-hidden="true" />
-              </button>
-              <div className="fq-body">
-                <div><p>{item.a}</p></div>
+      <div className="container faq-split">
+        <div>
+          <SectionHead title="Questions." />
+          <div className="faq" data-reveal>
+            {faq.map((item, i) => (
+              <div key={item.q} className={`fq${open === i ? " open" : ""}`}>
+                <button type="button" aria-expanded={open === i} onClick={() => setOpen(open === i ? -1 : i)}>
+                  <span>{item.q}</span>
+                  <span className="fq-icon" aria-hidden="true" />
+                </button>
+                <div className="fq-body" inert={open !== i}>
+                  <div><p>{item.a}</p></div>
+                </div>
               </div>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
+        <aside>
+          <SectionHead title="Next." />
+          <ul className="road" data-reveal>
+            {roadmap.map((r) => (
+              <li key={r.title}>
+                <span className={`status ${r.status}`}><i />{r.status}</span>
+                <h3>{r.title}</h3>
+                <p>{r.body}</p>
+              </li>
+            ))}
+          </ul>
+          <a className="text-link" href={links.issues} target="_blank" rel="noreferrer">Found a bug? Open an issue ↗</a>
+        </aside>
       </div>
     </section>
   );
@@ -956,7 +773,7 @@ function Footer() {
         </div>
 
         <div className="footer-giant" aria-hidden="true" onMouseLeave={onLeaveWord}>
-          {"OpenStream".split("").map((ch, i) => (
+          {"openstream".split("").map((ch, i) => (
             <span
               key={i}
               data-ch={ch}
@@ -970,7 +787,7 @@ function Footer() {
 
         <div className="footer-row">
           <span className="footer-by">
-            <Tally size="sm" /> built by{" "}
+            <Tally /> built by{" "}
             <a href={links.author} target="_blank" rel="noreferrer">yashas</a>
             <span className="ro-dim"> · surely this can be simpler</span>
           </span>
@@ -991,6 +808,7 @@ function Footer() {
 function App() {
   useSmoothScroll();
   useReveal();
+  useEffect(installClickSounds, []);
   const [platform] = usePlatform();
   return (
     <>
@@ -1000,17 +818,17 @@ function App() {
       <div className="page-shell">
         <main>
           <Hero platform={platform} />
-          <Ticker />
+          <Compare />
+          <Gains />
           <Features />
           <Connect />
-          <Pipeline />
-          <Compare />
           <Download detectedPlatform={platform} />
-          <Roadmap />
+          <Limits />
           <Faq />
         </main>
         <Footer />
       </div>
+      <Player />
     </>
   );
 }

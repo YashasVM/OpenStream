@@ -19,27 +19,6 @@ export const links = {
   author: "https://yash0.in",
 };
 
-export const ticker = [
-  "USB 4K30",
-  "10-bit HLG HDR",
-  "1080p60 over Wi-Fi",
-  "Multi-cam",
-  "Native Qt6 dock",
-  "SRT 1.5.7",
-  "Live ABR + Scaling",
-  "Zero-tear OBS decode",
-  "1-click Mic Sync",
-  "Mic-Only background mode",
-  "Background streaming",
-  "Tally lights",
-  "Hotspot ready",
-  "Camera2 Pro controls",
-  "Screen share",
-  "IRL Live",
-  "Windows + Linux",
-  "MIT licensed",
-];
-
 export const specs = [
   { value: "4K30", label: "SDR & 10-bit HLG HDR over USB", accent: true },
   { value: "1080p60", label: "Over local Wi-Fi or USB" },
@@ -58,7 +37,7 @@ export const features = [
     key: "multicam",
     tag: "OBS plugin · Qt6 dock",
     title: "Multi-cam inside OBS",
-    body: "Add an OpenStream Camera source for each Android phone. The All cameras tab shows every phone's connection, bitrate, loss, battery, and temperature, with Connect all and one shared Wi-Fi limit.",
+    body: "Add an OpenStream Camera source for each Android phone. The All cameras tab shows every phone's connection, bitrate, loss, battery, and temperature, with Connect all and one shared Wi‑Fi limit.",
     span: "wide",
   },
   {
@@ -78,7 +57,7 @@ export const features = [
     key: "abr",
     tag: "SRT 1.5.7 · MPEG-TS",
     title: "Live adaptive bitrate",
-    body: "ABR lowers bitrate under Wi-Fi congestion and recovers without restarting the encoder. Reconnects re-anchor the OBS media clock to avoid frozen frames.",
+    body: "ABR lowers bitrate under Wi‑Fi congestion and recovers without restarting the encoder. Reconnects re-anchor the OBS media clock to avoid frozen frames.",
   },
   {
     key: "audio",
@@ -90,7 +69,7 @@ export const features = [
     key: "smooth",
     tag: "New in 1.7 · Linux",
     title: "Smooth on small PCs",
-    body: "OBS draws the decoder's picture without copying it, and each frame is ready before it is due. Good Wi-Fi stays smooth on a two-core computer, about a third of a second behind live.",
+    body: "OBS draws the decoder's picture without copying it, and each frame is ready before it is due. Good Wi‑Fi stays smooth on a two-core computer, about a third of a second behind live.",
   },
   {
     key: "iso",
@@ -124,7 +103,7 @@ export const transports = {
   auto: {
     label: "Auto",
     title: "Prefers USB, falls back to Wi-Fi.",
-    body: "Auto picks USB tethering when a verified cable connection is active and uses LAN Wi-Fi otherwise. 4K and HDR stay gated to verified USB.",
+    body: "Auto picks USB tethering when a verified cable connection is active and uses LAN Wi‑Fi otherwise. 4K and HDR stay gated to verified USB.",
     modes: ["720p30", "1080p30", "1080p60", "4K30 on USB"],
     stats: [
       ["Route", "USB then Wi-Fi"],
@@ -135,7 +114,7 @@ export const transports = {
   usb: {
     label: "USB",
     title: "Wired tethering for 4K and HDR.",
-    body: "Enable Android USB tethering and OpenStream pins SRT UDP sockets to that interface via IP_UNICAST_IF so traffic stays off Wi-Fi. If the cable disconnects, high mode stops cleanly.",
+    body: "Enable Android USB tethering and OpenStream pins SRT UDP sockets to that interface via IP_UNICAST_IF so traffic stays off Wi‑Fi. If the cable disconnects, high mode stops cleanly.",
     modes: ["1080p60", "4K30 SDR", "1080p30 HLG10", "4K30 HLG10"],
     stats: [
       ["Typical RTT", "~2 ms"],
@@ -146,7 +125,7 @@ export const transports = {
   wifi: {
     label: "Wi-Fi",
     title: "Local network streaming.",
-    body: "Use the same Wi-Fi network, or a hotspot from the phone, the computer, or another phone. No internet needed. OpenStream finds your phone and streams straight to OBS. Use 5 GHz or Wi-Fi 6 for 1080p60.",
+    body: "Use the same Wi‑Fi network, or a hotspot from the phone, the computer, or another phone. No internet needed. OpenStream finds your phone and streams straight to OBS. Use 5 GHz or Wi‑Fi 6 for 1080p60.",
     modes: ["480p24 HEVC", "720p30 HEVC", "1080p30", "1080p60", "Mic Only"],
     stats: [
       ["Discovery", "UDP :51615"],
@@ -197,7 +176,7 @@ export const disadvantages = [
   {
     title: "4K and HDR are strictly wired",
     body: "4K30 and 10-bit HLG10 require verified USB tethering (plus Android 13+ and hardware HEVC Main10 for HDR). Phone preview pauses to keep thermals steady.",
-    note: "High-bitrate 4K Main10 falls apart on busy Wi-Fi. Locking it to verified USB keeps it reliable instead of shipping a stuttery wireless mode.",
+    note: "High-bitrate 4K Main10 falls apart on busy Wi‑Fi. Locking it to verified USB keeps it reliable instead of shipping a stuttery wireless mode.",
   },
   {
     title: "Sideloaded APK & manual updates",
@@ -264,9 +243,9 @@ export const platforms = {
 
 export const golive = [
   { title: "Install both sides", body: "Quit OBS, run the Windows installer or Linux script, then install the signed APK on Android." },
-  { title: "Link phone and PC", body: "Join the same 5 GHz Wi-Fi network or hotspot, or plug in a USB data cable with USB tethering enabled." },
+  { title: "Link phone and PC", body: "Join the same 5 GHz Wi‑Fi network or hotspot, or plug in a USB data cable with USB tethering enabled." },
   { title: "Add the OBS source", body: "Add one OpenStream Camera source per phone and open Docks → OpenStream Camera Control." },
-  { title: "Connect and shoot", body: "Pick Auto, USB, or Wi-Fi in the dock, click Connect, and adjust lens, zoom, or Pro controls." },
+  { title: "Connect and shoot", body: "Pick Auto, USB, or Wi‑Fi in the dock, click Connect, and adjust lens, zoom, or Pro controls." },
 ];
 
 export const roadmap = [
@@ -283,7 +262,7 @@ export const faq = [
   },
   {
     q: "My phone isn't showing up in OBS.",
-    a: "Check that both devices are on the same LAN or linked with a USB data cable and USB tethering enabled. Guest Wi-Fi, client isolation, and VPNs can block UDP multicast discovery on port 51615. Make sure the dock transport matches your connection. If they still don't find each other, type the computer's IPv4 address under Settings → Computer address in the app.",
+    a: "Check that both devices are on the same LAN or linked with a USB data cable and USB tethering enabled. Guest Wi‑Fi, client isolation, and VPNs can block UDP multicast discovery on port 51615. Make sure the dock transport matches your connection. If they still don't find each other, type the computer's IPv4 address under Settings → Computer address in the app.",
   },
   {
     q: "How do I share my Android screen?",
@@ -291,7 +270,7 @@ export const faq = [
   },
   {
     q: "Video stutters over Wi-Fi.",
-    a: "Keep ABR turned on, try a lower bitrate profile, switch to 5 GHz or Wi-Fi 6, or connect over USB tethering for stable bandwidth and low RTT.",
+    a: "Keep ABR turned on, try a lower bitrate profile, switch to 5 GHz or Wi‑Fi 6, or connect over USB tethering for stable bandwidth and low RTT.",
   },
   {
     q: "Can I lock my phone while streaming?",
