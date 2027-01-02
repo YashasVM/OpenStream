@@ -365,7 +365,7 @@ body.pulling .nav-wrap { transition: none; }
 
 /* Hero mark */
 .hero-mark { position: absolute; top: clamp(112px, 17vh, 160px); right: var(--gut); width: clamp(330px, 33vw, 440px); aspect-ratio: 47 / 32; }
-.hero-mark canvas { display: block; width: 100%; height: 100%; }
+.hero-mark canvas { position: absolute; top: calc(-9 / 32 * 100%); left: calc(-9 / 47 * 100%); width: calc(65 / 47 * 100%); height: calc(50 / 32 * 100%); pointer-events: none; }
 
 /* Section heading: title left, explanation right, on one baseline */
 .sec-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px 48px; margin-bottom: clamp(26px, 3vw, 38px); }
