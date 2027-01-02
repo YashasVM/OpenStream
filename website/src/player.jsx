@@ -151,7 +151,7 @@ export function Player() {
     <aside className="player" aria-label="Music player">
       <audio
         ref={audio}
-        src={`/music/${track.file}.m4a`}
+        src={`/music/${track.file}.mp3`}
         preload="none"
         onPlay={() => setPlaying(true)}
         onPause={() => setPlaying(false)}
