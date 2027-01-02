@@ -161,6 +161,8 @@ bool openstream_select_camera_phone(obs_source_t *, const char *) { return true;
 bool openstream_set_camera_label(obs_source_t *, const char *) { return true; }
 const char *openstream_camera_phones_json(obs_source_t *) { return "[]"; }
 bool openstream_set_camera_transport(obs_source_t *, const char *) { return true; }
+std::string openstream_get_adb_path() { return {}; }
+bool openstream_set_adb_path(const char *) { return true; }
 OpenStreamConnectionStatus openstream_camera_connection_status(obs_source_t *s) { return s ? s->status : OpenStreamConnectionStatus{}; }
 OpenStreamSyncStatus openstream_camera_alignment(obs_source_t *s) { return s ? s->alignment : OpenStreamSyncStatus{}; }
 void openstream_set_camera_alignment(obs_source_t *, bool, int) {}

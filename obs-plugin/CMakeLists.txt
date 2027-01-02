@@ -19,6 +19,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_library(openstream-obs MODULE
+    src/adb-transport.cpp
     src/async-control-client.cpp
     src/iso-recorder.cpp
     src/openstream-source.cpp
@@ -30,6 +31,18 @@ if (BUILD_TESTING)
     add_executable(openstream-network-routes-tests tests/test_network_routes.cpp)
     target_link_libraries(openstream-network-routes-tests PRIVATE Threads::Threads)
     add_test(NAME openstream-network-routes-tests COMMAND openstream-network-routes-tests)
+
+    add_executable(openstream-adb-transport-tests
+        tests/test_adb_transport.cpp
+        src/adb-transport.cpp
+    )
+    target_include_directories(openstream-adb-transport-tests PRIVATE src)
+    target_compile_definitions(openstream-adb-transport-tests PRIVATE OPENSTREAM_ADB_NO_FFMPEG)
+    target_link_libraries(openstream-adb-transport-tests PRIVATE Threads::Threads)
+    if (WIN32)
+        target_link_libraries(openstream-adb-transport-tests PRIVATE ws2_32)
+    endif()
+    add_test(NAME openstream-adb-transport-tests COMMAND openstream-adb-transport-tests)
     add_executable(openstream-iso-timeline-tests tests/test_iso_timeline.cpp)
     target_include_directories(openstream-iso-timeline-tests PRIVATE src)
     add_test(NAME openstream-iso-timeline-tests COMMAND openstream-iso-timeline-tests)
@@ -285,7 +298,7 @@ endif()
 
 if (BUILD_TESTING AND UNIX AND NOT APPLE)
     add_executable(openstream-source-settings-tests
-        tests/test_source_settings.cpp src/async-control-client.cpp src/iso-recorder.cpp)
+        tests/test_source_settings.cpp src/adb-transport.cpp src/async-control-client.cpp src/iso-recorder.cpp)
     get_target_property(_plugin_includes openstream-obs INCLUDE_DIRECTORIES)
     get_target_property(_plugin_libraries openstream-obs LINK_LIBRARIES)
     target_include_directories(openstream-source-settings-tests PRIVATE ${_plugin_includes})
@@ -309,7 +322,7 @@ if (BUILD_TESTING AND UNIX AND NOT APPLE)
     find_package(Python3 COMPONENTS Interpreter)
     if (Python3_FOUND)
         add_executable(openstream-phone-stream-host
-            tests/phone_stream_host.cpp src/async-control-client.cpp src/iso-recorder.cpp)
+            tests/phone_stream_host.cpp src/adb-transport.cpp src/async-control-client.cpp src/iso-recorder.cpp)
         target_include_directories(openstream-phone-stream-host PRIVATE ${_plugin_includes})
         target_link_libraries(openstream-phone-stream-host PRIVATE ${_plugin_libraries} Threads::Threads)
         target_compile_definitions(openstream-phone-stream-host PRIVATE OPENSTREAM_VERSION="${OPENSTREAM_VERSION}")

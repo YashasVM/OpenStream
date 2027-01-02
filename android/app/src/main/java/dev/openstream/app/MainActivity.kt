@@ -102,7 +102,9 @@ import dev.openstream.app.update.UpdateCheck
 import dev.openstream.app.stream.ReceiverCapabilities
 import dev.openstream.app.network.MultiPathNetworkMonitor
 import dev.openstream.app.network.LocalNetworks
+import dev.openstream.app.network.UsbAdbRoute
 import dev.openstream.app.network.UsbStreamRoute
+import dev.openstream.app.stream.AdbTcpProtocol
 import dev.openstream.app.network.HighQualityCapabilities
 import org.json.JSONObject
 
@@ -543,8 +545,26 @@ class MainActivity : Activity() {
                 activeUiInstance?.reservedBy
                     ?: MicOnlyService.peekRetainedSession()?.reservationState?.confirmedSourceInstanceId
             },
-            onNegotiate = { capabilities, peer, localAddress, bitrate ->
-                activeUiInstance?.prepareHighMode(capabilities, peer, localAddress, bitrate) ?: true
+            onNegotiateTransport = { capabilities, peer, localAddress, bitrate, transport ->
+                activeUiInstance?.prepareHighMode(capabilities, peer, localAddress, bitrate, transport) ?: true
+            },
+            helloProvider = {
+                val ui = activeUiInstance
+                val cfg = ui?.streamConfig
+                    ?: MicOnlyService.peekRetainedSession()?.streamConfig
+                    ?: StreamConfig.Default1080p30
+                val reserved = ui?.reservedBy
+                    ?: MicOnlyService.peekRetainedSession()?.reservationState?.confirmedSourceInstanceId
+                JSONObject()
+                    .put("name", Build.MODEL.orEmpty().ifBlank { "Android Phone" })
+                    .put("width", cfg.width)
+                    .put("height", cfg.height)
+                    .put("fps", cfg.fps)
+                    .put("bitrateMbps", cfg.bitrateMbps)
+                    .put("latencyMs", cfg.latencyMs)
+                    .put("adbMediaPort", AdbTcpProtocol.DEFAULT_ADB_MEDIA_PORT)
+                    .put("busy", reserved != null)
+                    .put("reservedBy", reserved.orEmpty())
             },
             onRequestKeyframe = { activeUiInstance?.requestKeyframeThrottled() ?: false },
             onSyncPulse = { durationMs -> activeUiInstance?.triggerSyncPulse(durationMs) },
@@ -656,12 +676,21 @@ class MainActivity : Activity() {
             if (reservedBy != null && streamConfig.requiresUsb) {
                 pendingHighRoute?.let { route ->
                     val routeChanged = highRoute != route
-                    streamClient.requiredLocalAddress = route.localAddress
-                    streamClient.requiredInterfaceName = route.interfaceName
-                    streamClient.requiredPeerAddress = route.targetAddress
+                    streamClient.requiredLocalAddress =
+                        if (route.transport == UsbStreamRoute.Transport.TETHER) route.localAddress else null
+                    streamClient.requiredInterfaceName =
+                        if (route.transport == UsbStreamRoute.Transport.TETHER) route.interfaceName else null
+                    streamClient.requiredPeerAddress =
+                        if (route.transport == UsbStreamRoute.Transport.TETHER) route.targetAddress else null
                     highRoute = route
                     cancelPendingAccept = routeChanged && !phoneConnected && phoneServerRunning
                 }
+            }
+            if (reservedBy != null &&
+                controlServer.currentReservationTransport == UsbAdbRoute.TRANSPORT_VALUE &&
+                !phoneConnected && phoneServerRunning
+            ) {
+                cancelPendingAccept = true
             }
             pendingHighRoute = null
         }
@@ -3076,16 +3105,27 @@ class MainActivity : Activity() {
         peer: String,
         localAddress: String,
         bitrateMbps: Int?,
+        transport: String = "",
     ): Boolean {
         obsCanvasFps = ReceiverCapabilities.canvasFps(capabilities)
+        val isAdbTransport = transport == UsbAdbRoute.TRANSPORT_VALUE
         if (!streamConfig.requiresUsb) {
+            if (isAdbTransport) {
+                val adbResult = UsbAdbRoute(this).verify(peer, localAddress)
+                if (adbResult.route == null) {
+                    highModeError = adbResult.reason
+                    mainHandler.post { statusDetail.text = adbResult.reason }
+                    return false
+                }
+                obsRouteUsesWifi = false
+            }
             streamClient.requiredLocalAddress = null
             streamClient.requiredInterfaceName = null
             streamClient.requiredPeerAddress = null
             // On a hotspot without internet, the video has to be sent over the network OBS is on.
             val networks = LocalNetworks(this)
-            val networkHandle = networks.handleForLocal(localAddress)
-            obsRouteUsesWifi = networks.usesWifiForLocal(localAddress)
+            val networkHandle = if (isAdbTransport) 0L else networks.handleForLocal(localAddress)
+            if (!isAdbTransport) obsRouteUsesWifi = networks.usesWifiForLocal(localAddress)
             val peerLacksHevc = streamConfig.codecPreference == dev.openstream.app.encoder.CodecPreference.HevcSdr &&
                 !ReceiverCapabilities.supportsCodec(capabilities, "video/hevc")
             synchronized(callerLifecycleLock) {
@@ -3122,7 +3162,11 @@ class MainActivity : Activity() {
             streamConfig.width, streamConfig.height, streamConfig.fps, requestedBitrate)
         else HighQualityCapabilities.camera4kSdr(this, camera.selectedCameraId(), streamConfig.fps, requestedBitrate)
         if (!support.available) return reject(support.reason)
-        val result = UsbStreamRoute(this).verify(peer, currentPort, localAddress)
+        val result = if (isAdbTransport) {
+            UsbAdbRoute(this).verify(peer, localAddress)
+        } else {
+            UsbStreamRoute(this).verify(peer, currentPort, localAddress)
+        }
         val route = result.route ?: return reject(result.reason)
         if (phoneConnected && highRoute != route) return reject("Stop the current session before changing USB peer")
         pendingHighRoute = route
@@ -3213,16 +3257,30 @@ class MainActivity : Activity() {
                         continue
                     }
                     var attemptRoute: UsbStreamRoute.Verified? = null
+                    val useAdbTransport =
+                        controlServer.currentReservationTransport == UsbAdbRoute.TRANSPORT_VALUE &&
+                            !controlServer.currentReservationToken.isNullOrEmpty()
                     if (!loopMicOnly && loopConfig.requiresUsb && uiForLoop != null) {
                         val route = synchronized(uiForLoop) { uiForLoop.highRoute } ?: continue
-                        if (!UsbStreamRoute(appCtx).isCurrent(route, loopPort)) {
+                        val routeStillValid = if (route.transport == UsbStreamRoute.Transport.ADB) {
+                            UsbAdbRoute(appCtx).isCurrent(route)
+                        } else {
+                            UsbStreamRoute(appCtx).isCurrent(route, loopPort)
+                        }
+                        if (!routeStillValid) {
                             uiForLoop.invalidateHighRoute("USB route changed. Reserve again over USB.")
                             continue
                         }
                         attemptRoute = route
-                        capturedClient.requiredLocalAddress = route.localAddress
-                        capturedClient.requiredInterfaceName = route.interfaceName
-                        capturedClient.requiredPeerAddress = route.targetAddress
+                        if (route.transport == UsbStreamRoute.Transport.TETHER) {
+                            capturedClient.requiredLocalAddress = route.localAddress
+                            capturedClient.requiredInterfaceName = route.interfaceName
+                            capturedClient.requiredPeerAddress = route.targetAddress
+                        } else {
+                            capturedClient.requiredLocalAddress = null
+                            capturedClient.requiredInterfaceName = null
+                            capturedClient.requiredPeerAddress = null
+                        }
                     }
                     val listenUrl = "srt://0.0.0.0:${loopPort}?mode=listener&latency=${loopConfig.latencyMs}"
                     var negotiationGen = 0L
@@ -3233,20 +3291,39 @@ class MainActivity : Activity() {
                                 ui.encoder.resolvedCodecMime().also { ui.activeSessionMime = it }
                             }
                         } ?: "video/avc"
-                        capturedClient.listen(
-                            url = listenUrl,
-                            codecMime = resolvedMime,
-                            width = loopConfig.width,
-                            height = loopConfig.height,
-                            fps = loopConfig.fps,
-                            audioOnly = loopMicOnly,
-                            // Asked once the new session is registered. An End stream before that is
-                            // seen here, and a later one cancels the session, so none stays open.
-                            shouldContinue = {
-                                wanted() && (uiForLoop == null ||
-                                    uiForLoop.listenerNegotiationGeneration.get() == negotiationGen)
-                            },
-                        )
+                        if (useAdbTransport) {
+                            val token = checkNotNull(controlServer.currentReservationToken) {
+                                "Missing ADB reservation token"
+                            }
+                            capturedClient.listenAdbTcp(
+                                port = AdbTcpProtocol.DEFAULT_ADB_MEDIA_PORT,
+                                token = token,
+                                codecMime = resolvedMime,
+                                width = loopConfig.width,
+                                height = loopConfig.height,
+                                fps = loopConfig.fps,
+                                audioOnly = loopMicOnly,
+                                shouldContinue = {
+                                    wanted() && (uiForLoop == null ||
+                                        uiForLoop.listenerNegotiationGeneration.get() == negotiationGen)
+                                },
+                            )
+                        } else {
+                            capturedClient.listen(
+                                url = listenUrl,
+                                codecMime = resolvedMime,
+                                width = loopConfig.width,
+                                height = loopConfig.height,
+                                fps = loopConfig.fps,
+                                audioOnly = loopMicOnly,
+                                // Asked once the new session is registered. An End stream before that is
+                                // seen here, and a later one cancels the session, so none stays open.
+                                shouldContinue = {
+                                    wanted() && (uiForLoop == null ||
+                                        uiForLoop.listenerNegotiationGeneration.get() == negotiationGen)
+                                },
+                            )
+                        }
                         if (!wanted()) {
                             capturedClient.disconnect()
                             return@runCatching
@@ -3255,9 +3332,14 @@ class MainActivity : Activity() {
                         val currentMicOnly = uiNow?.micOnlyMode ?: true
                         if (!currentMicOnly && loopConfig.requiresUsb && uiNow != null) {
                             val currentRoute = synchronized(uiNow) { uiNow.highRoute }
-                            check(uiNow.reservedBy != null && attemptRoute != null &&
+                            val stillValid = attemptRoute != null &&
                                 currentRoute == attemptRoute &&
-                                UsbStreamRoute(appCtx).isCurrent(attemptRoute, loopPort)) {
+                                if (attemptRoute.transport == UsbStreamRoute.Transport.ADB) {
+                                    UsbAdbRoute(appCtx).isCurrent(attemptRoute)
+                                } else {
+                                    UsbStreamRoute(appCtx).isCurrent(attemptRoute, loopPort)
+                                }
+                            check(uiNow.reservedBy != null && stillValid) {
                                 "USB reservation or route expired while awaiting OBS"
                             }
                         }
@@ -3313,7 +3395,12 @@ class MainActivity : Activity() {
                             val uiLoop = activeUiInstance
                             if (uiLoop != null && !uiLoop.micOnlyMode && uiLoop.streamConfig.requiresUsb) {
                                 val route = uiLoop.highRoute
-                                if (route == null || !UsbStreamRoute(appCtx).isCurrent(route, uiLoop.currentPort)) {
+                                val stillValid = route != null && if (route.transport == UsbStreamRoute.Transport.ADB) {
+                                    UsbAdbRoute(appCtx).isCurrent(route)
+                                } else {
+                                    UsbStreamRoute(appCtx).isCurrent(route, uiLoop.currentPort)
+                                }
+                                if (!stillValid) {
                                     uiLoop.invalidateHighRoute("USB route lost. High mode stopped; reserve again over USB.")
                                     break
                                 }

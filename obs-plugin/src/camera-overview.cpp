@@ -23,6 +23,7 @@ QString describe(obs_source_t *source, const OpenStreamConnectionStatus &status)
     if (!status.phone.empty()) state << QString::fromStdString(status.phone).toHtmlEscaped();
     if (status.manual) state << "Manual SRT";
     else state << (status.phone_transport == "usb"       ? "USB"
+                   : status.phone_transport == "usb_adb" ? "USB (ADB)"
                    : status.phone_transport == "hotspot" ? "Hotspot"
                                                          : "Wi-Fi");
     const auto link = openstream_camera_link(source);
@@ -115,7 +116,8 @@ void CameraOverview::refresh(const std::vector<obs_source_t *> &sources, bool re
   int wireless = 0;
   int enabled = 0;
   const auto is_wireless = [](const OpenStreamConnectionStatus &state) {
-    return state.receiving && !state.manual && state.phone_transport != "usb";
+    return state.receiving && !state.manual && state.phone_transport != "usb" &&
+           state.phone_transport != "usb_adb";
   };
   for (obs_source_t *source : sources) {
     states.push_back(openstream_camera_connection_status(source));

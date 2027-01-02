@@ -14,7 +14,14 @@ import java.net.NetworkInterface
 class UsbStreamRoute(private val context: Context) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
 
-    data class Verified(val localAddress: String, val interfaceName: String, val targetAddress: String)
+    enum class Transport { TETHER, ADB }
+
+    data class Verified(
+        val localAddress: String,
+        val interfaceName: String,
+        val targetAddress: String,
+        val transport: Transport = Transport.TETHER,
+    )
     data class Result(val route: Verified?, val reason: String)
 
     /** Run off the UI thread. A cable's charging state and interface names are not transport proof. */

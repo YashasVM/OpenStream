@@ -18,6 +18,8 @@ struct PhoneDevice {
   int bitrate_mbps = kDefaultBitrateMbps;
   std::string session_codec;
   std::string session_dynamic_range;
+  std::string adb_serial;
+  int adb_media_port = 0;
   bool busy = false;
   std::string reserved_by;
   std::string reservation_token;
@@ -29,6 +31,10 @@ constexpr auto kFallbackRouteTtl = std::chrono::seconds(5);
 
 bool is_usb_phone(const PhoneDevice &phone) {
   return phone.transport == "usb";
+}
+
+bool is_usb_adb_phone(const PhoneDevice &phone) {
+  return phone.transport == "usb_adb";
 }
 
 bool has_fresh_fallback_host(const PhoneDevice &phone,
@@ -50,27 +56,32 @@ bool apply_fallback_route(PhoneDevice &phone,
 }
 
 // Per-source connection preference. "auto" keeps USB primary with Wi-Fi
-// failover, "usb" never leaves the cable, and "wifi" never uses it.
+// failover, "usb" never leaves the cable, "usb_adb" is opt-in wired USB via ADB
+// (no tethering), and "wifi" never uses USB.
 constexpr const char *kTransportAuto = "auto";
 constexpr const char *kTransportUsb = "usb";
+constexpr const char *kTransportUsbAdb = "usb_adb";
 constexpr const char *kTransportWifi = "wifi";
 
 std::string normalize_transport(const char *value) {
   if (value && std::strcmp(value, kTransportUsb) == 0) return kTransportUsb;
+  if (value && std::strcmp(value, kTransportUsbAdb) == 0) return kTransportUsbAdb;
   if (value && std::strcmp(value, kTransportWifi) == 0) return kTransportWifi;
   return kTransportAuto;
 }
 
 bool phone_has_wifi_route(const PhoneDevice &phone,
                           std::chrono::steady_clock::time_point now) {
-  return !is_usb_phone(phone) || has_fresh_fallback_host(phone, now);
+  return !is_usb_phone(phone) && !is_usb_adb_phone(phone) ||
+         (is_usb_phone(phone) && has_fresh_fallback_host(phone, now));
 }
 
 bool phone_matches_transport(const PhoneDevice &phone, const std::string &transport,
                              std::chrono::steady_clock::time_point now) {
   if (transport == kTransportUsb) return is_usb_phone(phone);
+  if (transport == kTransportUsbAdb) return is_usb_adb_phone(phone);
   if (transport == kTransportWifi) return phone_has_wifi_route(phone, now);
-  return true;
+  return !is_usb_adb_phone(phone);
 }
 
 // Points the phone at the route for the chosen transport. Returns false when
@@ -382,6 +393,15 @@ class PhoneDiscoveryReceiver {
     {
       std::lock_guard<std::mutex> lock(core.mutex);
       stop = true;
+    }
+    core.changed.notify_all();
+  }
+
+  static void notify_external_change() {
+    Core &core = shared_core();
+    {
+      std::lock_guard<std::mutex> lock(core.mutex);
+      ++core.selection_generation;
     }
     core.changed.notify_all();
   }

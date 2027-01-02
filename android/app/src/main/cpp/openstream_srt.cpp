@@ -23,8 +23,10 @@
 
 #if OPENSTREAM_HAVE_LIBSRT
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netdb.h>
 #include <net/if.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1040,6 +1042,16 @@ class NativeSender {
 
   bool listen(const std::string &url, uint64_t expectedLifecycleGeneration) {
 #if OPENSTREAM_HAVE_LIBSRT
+    if (url.rfind("adb://127.0.0.1:", 0) == 0) {
+      const size_t qpos = url.find("?token=");
+      if (qpos == std::string::npos) return false;
+      const std::string portStr = url.substr(16, qpos - 16);
+      const std::string tokenStr = url.substr(qpos + 7);
+      int adbPort = 0;
+      const auto pr = std::from_chars(portStr.data(), portStr.data() + portStr.size(), adbPort);
+      if (pr.ec != std::errc{} || pr.ptr != portStr.data() + portStr.size()) return false;
+      return listenTcpLoopback(adbPort, tokenStr, expectedLifecycleGeneration);
+    }
     if (!disconnectLifecycle(expectedLifecycleGeneration)) return false;
     const auto parsed = parseSrtUrl(url);
     if (!parsed) {
@@ -1208,11 +1220,130 @@ class NativeSender {
 #endif
   }
 
+  // Framed, authenticated loopback-only TCP listener (OSADB1) for wired USB ADB transport.
+  // Binds strictly to 127.0.0.1 and requires constant-time reservation token auth before media.
+  bool listenTcpLoopback(int port,
+                         const std::string &expectedToken,
+                         uint64_t expectedLifecycleGeneration) {
+#if OPENSTREAM_HAVE_LIBSRT
+    if (!disconnectLifecycle(expectedLifecycleGeneration)) return false;
+    if (port < 1 || port > 65535 || expectedToken.size() < 32 || expectedToken.size() > 256) {
+      logError("Invalid ADB TCP listener parameters");
+      return false;
+    }
+
+    const int listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener < 0) {
+      logError("Could not create ADB TCP listener socket");
+      return false;
+    }
+    int yes = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    timeval acceptTimeout{};
+    acceptTimeout.tv_sec = 0;
+    acceptTimeout.tv_usec = kListenerAcceptPollMs * 1000;
+    setsockopt(listener, SOL_SOCKET, SO_RCVTIMEO, &acceptTimeout, sizeof(acceptTimeout));
+
+    // Strictly bind 127.0.0.1 only (never INADDR_ANY).
+    sockaddr_in bindAddr{};
+    bindAddr.sin_family = AF_INET;
+    bindAddr.sin_port = htons(static_cast<uint16_t>(port));
+    inet_pton(AF_INET, "127.0.0.1", &bindAddr.sin_addr);
+    if (::bind(listener, reinterpret_cast<sockaddr *>(&bindAddr), sizeof(bindAddr)) != 0 ||
+        ::listen(listener, 2) != 0) {
+      logError("Could not bind/listen on ADB loopback TCP port");
+      ::close(listener);
+      return false;
+    }
+
+    int accepted = -1;
+    while (isLifecycleCurrent(expectedLifecycleGeneration)) {
+      sockaddr_in peer{};
+      socklen_t peerLen = sizeof(peer);
+      const int client = ::accept(listener, reinterpret_cast<sockaddr *>(&peer), &peerLen);
+      if (client < 0) continue;
+
+      if (peer.sin_family != AF_INET || peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+        ::close(client);
+        continue;
+      }
+
+      timeval hsSlice{};
+      hsSlice.tv_sec = 0;
+      hsSlice.tv_usec = 100 * 1000;
+      setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &hsSlice, sizeof(hsSlice));
+      timeval hsSendTimeout{};
+      hsSendTimeout.tv_sec = 1;
+      setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &hsSendTimeout, sizeof(hsSendTimeout));
+#ifdef TCP_NODELAY
+      setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+#endif
+      if (!verifyAdbHandshake(client, expectedToken, expectedLifecycleGeneration)) {
+        static constexpr uint8_t kRejectReply[4] = {'E', 'R', 1, 1};
+        sendAllTcp(client, kRejectReply, sizeof(kRejectReply));
+        ::close(client);
+        continue;
+      }
+      static constexpr uint8_t kAcceptReply[4] = {'O', 'K', 1, 0};
+      if (!sendAllTcp(client, kAcceptReply, sizeof(kAcceptReply))) {
+        ::close(client);
+        continue;
+      }
+      accepted = client;
+      break;
+    }
+    ::close(listener);
+
+    if (accepted < 0 || !isLifecycleCurrent(expectedLifecycleGeneration)) {
+      if (accepted >= 0) ::close(accepted);
+      return false;
+    }
+
+    int sndBuf = 512 * 1024;
+    setsockopt(accepted, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
+    timeval sendTimeout{};
+    sendTimeout.tv_sec = 0;
+    sendTimeout.tv_usec = 500 * 1000;
+    setsockopt(accepted, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
+
+    if (!setTcpSocketForLifecycle(accepted, expectedLifecycleGeneration)) {
+      ::close(accepted);
+      return false;
+    }
+    logInfo("OBS connected to Android ADB loopback TCP listener");
+    return true;
+#else
+    (void)port;
+    (void)expectedToken;
+    (void)expectedLifecycleGeneration;
+    return false;
+#endif
+  }
+
   std::optional<std::array<double, 12>> telemetry() {
 #if OPENSTREAM_HAVE_LIBSRT
     // Keep socket ownership across bstats so teardown cannot close/reuse its ID.
     std::lock_guard<std::mutex> socketLock(socketMutex_);
-    if (socket_ == SRT_INVALID_SOCK || !healthy_.load(std::memory_order_acquire)) {
+    if (!healthy_.load(std::memory_order_acquire)) {
+      return std::nullopt;
+    }
+    if (tcpSocket_ >= 0) {
+      std::lock_guard<std::mutex> queueLock(sendQueueMutex_);
+      return std::array<double, 12>{
+          static_cast<double>(tcpSentPackets_.load(std::memory_order_relaxed)),
+          0.0,
+          0.0,
+          1.0,
+          0.0,
+          static_cast<double>(sendQueueBytes_),
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          static_cast<double>(droppedFrames_),
+          waitingForKeyframe_ ? 1.0 : 0.0};
+    }
+    if (socket_ == SRT_INVALID_SOCK) {
       return std::nullopt;
     }
     SRT_TRACEBSTATS stats{};
@@ -1342,6 +1473,42 @@ class NativeSender {
 #if OPENSTREAM_HAVE_LIBSRT
     std::lock_guard<std::mutex> ioLock(ioMutex_);
     if (generation != connectionGeneration_.load(std::memory_order_acquire)) {
+      return true;
+    }
+    const int activeTcp = currentTcpSocket();
+    if (activeTcp >= 0) {
+      if (inputBytes.empty()) return true;
+      if (coalesceGeneration_ != generation) {
+        coalesceTail_.clear();
+        coalesceGeneration_ = generation;
+        wireContinuity_.clear();
+      }
+      sendScratch_ = inputBytes;
+      for (size_t pos = 0; pos + 188 <= sendScratch_.size(); pos += 188) {
+        if (sendScratch_[pos] == 0x47 && (sendScratch_[pos + 3] & 0x10u) != 0) {
+          const uint16_t pid =
+              static_cast<uint16_t>(((sendScratch_[pos + 1] & 0x1fu) << 8u) | sendScratch_[pos + 2]);
+          uint8_t &cc = wireContinuity_[pid];
+          sendScratch_[pos + 3] =
+              static_cast<uint8_t>((sendScratch_[pos + 3] & 0xf0u) | (cc & 0x0fu));
+          cc = static_cast<uint8_t>((cc + 1u) & 0x0fu);
+        }
+      }
+      const uint32_t frameLen = static_cast<uint32_t>(sendScratch_.size());
+      const uint8_t frameHeader[8] = {
+          0x01, 0x00, 0x00, 0x00,
+          static_cast<uint8_t>((frameLen >> 24u) & 0xffu),
+          static_cast<uint8_t>((frameLen >> 16u) & 0xffu),
+          static_cast<uint8_t>((frameLen >> 8u) & 0xffu),
+          static_cast<uint8_t>(frameLen & 0xffu),
+      };
+      if (!sendAllTcp(activeTcp, frameHeader, sizeof(frameHeader)) ||
+          !sendAllTcp(activeTcp, sendScratch_.data(), sendScratch_.size())) {
+        logError("ADB loopback TCP send failed");
+        return false;
+      }
+      tcpSentBytes_.fetch_add(sendScratch_.size(), std::memory_order_relaxed);
+      tcpSentPackets_.fetch_add((sendScratch_.size() + 187) / 188, std::memory_order_relaxed);
       return true;
     }
     const SRTSOCKET socket = currentSocket();
@@ -1666,6 +1833,10 @@ class NativeSender {
     const SRTSOCKET socket = takeSocket();
     if (socket != SRT_INVALID_SOCK) {
       srt_close(socket);
+    }
+    const int tcp = takeTcpSocket();
+    if (tcp >= 0) {
+      ::close(tcp);
     }
 #endif
   }
@@ -2059,6 +2230,105 @@ class NativeSender {
     return socket_;
   }
 
+  int currentTcpSocket() const {
+    std::lock_guard<std::mutex> lock(socketMutex_);
+    return tcpSocket_;
+  }
+
+  int takeTcpSocket() {
+    std::lock_guard<std::mutex> lock(socketMutex_);
+    const int fd = tcpSocket_;
+    tcpSocket_ = -1;
+    return fd;
+  }
+
+  bool setTcpSocketForLifecycle(int fd, uint64_t expectedLifecycleGeneration) {
+    std::lock_guard<std::mutex> lock(socketMutex_);
+    if (lifecycleGeneration_ != expectedLifecycleGeneration) {
+      return false;
+    }
+    tcpSocket_ = fd;
+    tcpSentPackets_.store(0, std::memory_order_relaxed);
+    tcpSentBytes_.store(0, std::memory_order_relaxed);
+    connectionGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    {
+      std::lock_guard<std::mutex> queueLock(sendQueueMutex_);
+      resetSessionMediaStateLocked();
+    }
+    healthy_.store(true, std::memory_order_release);
+    return true;
+  }
+
+  bool recvExactTcp(int fd,
+                    uint8_t *buf,
+                    size_t size,
+                    std::chrono::steady_clock::time_point deadline,
+                    uint64_t expectedLifecycleGeneration) {
+    size_t got = 0;
+    while (got < size) {
+      if (!isLifecycleCurrent(expectedLifecycleGeneration)) return false;
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      const ssize_t n = ::recv(fd, buf + got, size - got, 0);
+      if (n > 0) {
+        got += static_cast<size_t>(n);
+        continue;
+      }
+      if (n == 0) return false;
+#if defined(EINTR) && defined(EAGAIN)
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+#endif
+      return false;
+    }
+    return true;
+  }
+
+  static bool sendAllTcp(int fd, const uint8_t *buf, size_t size) {
+#ifdef MSG_NOSIGNAL
+    constexpr int kFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kFlags = 0;
+#endif
+    size_t sent = 0;
+    while (sent < size) {
+      const ssize_t n = ::send(fd, buf + sent, size - sent, kFlags);
+      if (n > 0) {
+        sent += static_cast<size_t>(n);
+        continue;
+      }
+#ifdef EINTR
+      if (n < 0 && errno == EINTR) continue;
+#endif
+      return false;
+    }
+    return true;
+  }
+
+  bool verifyAdbHandshake(int fd,
+                          const std::string &expectedToken,
+                          uint64_t expectedLifecycleGeneration) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    uint8_t header[10] = {};
+    if (!recvExactTcp(fd, header, sizeof(header), deadline, expectedLifecycleGeneration)) {
+      return false;
+    }
+    static constexpr uint8_t kMagic[6] = {'O', 'S', 'A', 'D', 'B', '1'};
+    if (std::memcmp(header, kMagic, sizeof(kMagic)) != 0 || header[6] != 1) return false;
+    const uint16_t tokenLen =
+        static_cast<uint16_t>((static_cast<uint16_t>(header[8]) << 8u) | header[9]);
+    if (tokenLen < 32 || tokenLen > 256) return false;
+    std::string token(tokenLen, '\0');
+    if (!recvExactTcp(fd, reinterpret_cast<uint8_t *>(token.data()), tokenLen,
+                      deadline, expectedLifecycleGeneration)) {
+      return false;
+    }
+    if (token.size() != expectedToken.size()) return false;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < token.size(); ++i) {
+      diff |= static_cast<uint8_t>(token[i]) ^ static_cast<uint8_t>(expectedToken[i]);
+    }
+    return diff == 0;
+  }
+
   // Returns the token that identifies this publication of socket_, or 0 when
   // the lifecycle has moved on. Tokens are never reused, so a stale attempt
   // cannot mistake a replacement (even one reusing a socket id) for its own.
@@ -2135,16 +2405,22 @@ class NativeSender {
   bool disconnectLifecycle(uint64_t expectedLifecycleGeneration) {
     std::lock_guard<std::mutex> ioLock(ioMutex_);
     SRTSOCKET socket = SRT_INVALID_SOCK;
+    int tcp = -1;
     {
       std::lock_guard<std::mutex> lock(socketMutex_);
       if (lifecycleGeneration_ != expectedLifecycleGeneration) {
         return false;
       }
       socket = takeSocketLocked();
+      tcp = tcpSocket_;
+      tcpSocket_ = -1;
       retireConnectionLocked();
     }
     if (socket != SRT_INVALID_SOCK) {
       srt_close(socket);
+    }
+    if (tcp >= 0) {
+      ::close(tcp);
     }
     return true;
   }
@@ -2188,6 +2464,9 @@ class NativeSender {
   std::mutex ioMutex_;
   SRTSOCKET socket_ = SRT_INVALID_SOCK;
   SRTSOCKET listener_socket_ = SRT_INVALID_SOCK;
+  int tcpSocket_ = -1;
+  std::atomic<uint64_t> tcpSentPackets_{0};
+  std::atomic<uint64_t> tcpSentBytes_{0};
   // Route of the last bound listener.
   std::string listenerRoute_;
   BondingApi bondingApi_{};
@@ -2420,7 +2699,7 @@ Java_dev_openstream_app_stream_SrtNativeBridge_nativeListen(
     }
   }
   if (published) {
-    __android_log_print(ANDROID_LOG_INFO, kTag, "Accepted OBS SRT caller at %s", urlString.c_str());
+    __android_log_print(ANDROID_LOG_INFO, kTag, "Accepted OBS caller");
   }
   return published ? JNI_TRUE : JNI_FALSE;
 }

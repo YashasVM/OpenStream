@@ -197,6 +197,7 @@ struct TransportChoice {
 constexpr TransportChoice kTransports[] = {
     {"auto", "Auto", "Use USB when the phone is plugged in, otherwise Wi-Fi or a hotspot"},
     {"usb", "USB", "Only connect over a USB data cable (turn on USB tethering on the phone)"},
+    {"usb_adb", "USB (ADB)", "Connect over a USB data cable via ADB (no tethering; needs USB debugging)"},
     {"wifi", "Wi-Fi", "Only connect over Wi-Fi or a hotspot"},
 };
 
@@ -1704,6 +1705,30 @@ class OpenStreamDock final : public QWidget {
     form->addWidget(name_);
     connect(name_, &QLineEdit::editingFinished, this, [this] { renameSelectedSource(); });
 
+    auto *adb_label = new QLabel("ADB path (optional)", settings_);
+    makeSecondary(adb_label);
+    form->addWidget(adb_label);
+
+    adb_path_ = new QLineEdit(settings_);
+    adb_path_->setObjectName("openstreamAdbPath");
+    adb_path_->setAccessibleName("ADB executable path");
+    adb_path_->setPlaceholderText("Auto-detect from PATH / Android SDK");
+    adb_path_->setToolTip(
+        "Per-computer absolute path to adb or adb.exe (not saved in OBS scenes). Leave blank to auto-detect.");
+    adb_path_->setText(QString::fromStdString(openstream_get_adb_path()));
+    adb_label->setBuddy(adb_path_);
+    form->addWidget(adb_path_);
+    connect(adb_path_, &QLineEdit::editingFinished, this, [this] {
+      const QString trimmed = adb_path_->text().trimmed();
+      const QByteArray utf8 = trimmed.toUtf8();
+      if (!openstream_set_adb_path(utf8.constData())) {
+        flash("ADB path must be an absolute local path to adb or adb.exe.");
+        adb_path_->setText(QString::fromStdString(openstream_get_adb_path()));
+      } else {
+        adb_path_->setText(trimmed);
+      }
+    });
+
     auto *advanced = new QPushButton("Properties", settings_);
     advanced->setToolTip("Open this source's OBS properties (ports, latency, manual pairing)");
     connect(advanced, &QPushButton::clicked, this, [this] {
@@ -1966,6 +1991,7 @@ class OpenStreamDock final : public QWidget {
       if (!status.phone.empty()) detail << QString::fromStdString(status.phone);
       if (!status.phone_transport.empty()) {
         detail << (status.phone_transport == "usb"       ? QStringLiteral("USB")
+                   : status.phone_transport == "usb_adb" ? QStringLiteral("USB (ADB)")
                    : status.phone_transport == "hotspot" ? QStringLiteral("Hotspot")
                                                          : QStringLiteral("Wi-Fi"));
       } else if (status.manual) {
@@ -2008,6 +2034,8 @@ class OpenStreamDock final : public QWidget {
           status.manual ? "Start the stream from OpenStream on your phone."
           : transport == QStringLiteral("usb")
               ? "Keep the cable plugged in and USB tethering turned on."
+          : transport == QStringLiteral("usb_adb")
+              ? "Keep the USB data cable plugged in with USB debugging allowed and OpenStream open."
               : "Keep OpenStream open on the phone.");
       showPage(connecting_page_);
       return;
@@ -2051,11 +2079,17 @@ class OpenStreamDock final : public QWidget {
       hint = transport == QStringLiteral("usb")
                  ? "<b>Looking for USB phones...</b><br>Plug the phone in with a data cable, "
                    "turn on <b>USB tethering</b> in Android Settings, then open OpenStream."
+             : transport == QStringLiteral("usb_adb")
+                 ? "<b>Looking for USB (ADB) phones...</b><br>Turn on <b>USB debugging</b> in "
+                   "Android Developer options, plug in a USB data cable, tap <b>Allow</b> on the "
+                   "trust prompt, and open OpenStream. Set the ADB path below if needed."
                  : "<b>Looking for phones...</b><br>Open the OpenStream app on your phone. "
                    "It appears here within a few seconds.<br><br>No shared Wi-Fi? Join the "
                    "phone's hotspot, or let the phone join this computer's.";
     } else if (!matching_phone && transport == QStringLiteral("usb")) {
       hint = "No phone is on USB yet. Turn on <b>USB tethering</b>, or switch to Auto.";
+    } else if (!matching_phone && transport == QStringLiteral("usb_adb")) {
+      hint = "No USB (ADB) phone is ready yet. Check USB debugging and Properties, or switch to Auto.";
     } else if (!matching_phone && transport == QStringLiteral("wifi")) {
       hint = "No phone is reachable over Wi-Fi. Join the same Wi-Fi or hotspot, or switch to Auto.";
     }
@@ -2067,6 +2101,8 @@ class OpenStreamDock final : public QWidget {
     const QString id = phone.value("id").toString();
     const QString name = phone.value("name").toString();
     const bool usb = phone.value("usb").toBool();
+    const bool usb_adb = phone.value("usbAdb").toBool();
+    const QString serial = phone.value("serial").toString();
     const bool busy = phone.value("busy").toBool();
     const bool match = phone.value("match").toBool();
 
@@ -2084,7 +2120,9 @@ class OpenStreamDock final : public QWidget {
     title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     title->setMinimumWidth(40);
     makeBold(title);
-    QString route = usb ? QStringLiteral("USB")
+    QString route = usb_adb ? (serial.isEmpty() ? QStringLiteral("USB (ADB)")
+                                                : QStringLiteral("USB (ADB) \u00b7 ") + serial)
+                    : usb ? QStringLiteral("USB")
                     : phone.value("hotspot").toBool() ? QStringLiteral("Hotspot")
                                                       : QStringLiteral("Wi-Fi");
     if (usb && phone.value("wifi").toBool()) route += QStringLiteral(" + Wi-Fi");
@@ -2592,6 +2630,7 @@ class OpenStreamDock final : public QWidget {
   // Settings
   QWidget *settings_ = nullptr;
   QLineEdit *name_ = nullptr;
+  QLineEdit *adb_path_ = nullptr;
 
   QTimer *refresh_ = nullptr;
   bool widget_shown_ = false;

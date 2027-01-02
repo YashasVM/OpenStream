@@ -17,6 +17,8 @@ struct OpenStreamSource {
   std::string slot_status = "Waiting for phone";
   std::string selected_phone_id = PhoneDiscoveryReceiver::kAutoPhoneId;
   std::string connection_transport = kTransportAuto;
+  std::string adb_serial;
+  bool adb_discovery_acquired = false;
   int listener_port = 0;
   bool hardware_decode = true;
   int latency_ms = 120;
@@ -77,6 +79,7 @@ struct OpenStreamSource {
   std::string active_slot_label;
   std::string active_selected_phone_id = PhoneDiscoveryReceiver::kAutoPhoneId;
   std::string active_connection_transport = kTransportAuto;
+  std::string active_adb_serial;
   std::optional<PhoneDevice> active_phone;
   std::vector<std::string> available_camera_lenses;
   std::string current_camera_lens;
@@ -229,11 +232,13 @@ bool send_control_request(const std::string &host, int port,
                           const std::string &method, const std::string &path,
                           const std::string &body,
                           QJsonObject *response_body_out = nullptr,
-                          QJsonObject *error_body_out = nullptr);
+                          QJsonObject *error_body_out = nullptr,
+                          const std::string &auth_token = "");
 bool send_control_command(const std::string &host, int port,
                           const std::string &path, const std::string &body,
                           QJsonObject *response_body_out = nullptr,
-                          QJsonObject *error_body_out = nullptr);
+                          QJsonObject *error_body_out = nullptr,
+                          const std::string &auth_token = "");
 std::optional<PhoneDevice> control_phone(OpenStreamSource *ctx);
 
 std::string tally_body(Tally state, const std::string &token) {
@@ -271,8 +276,9 @@ bool queue_control_command(OpenStreamSource *ctx, const std::string &path,
   const auto client = ctx->camera_controls;
   const std::string host = phone->host;
   const int port = phone->control_port;
-  const bool queued = client->post([host, port, path, body] {
-    if (!send_control_command(host, port, path, body)) {
+  const std::string token = phone->reservation_token;
+  const bool queued = client->post([host, port, path, body, token] {
+    if (!send_control_command(host, port, path, body, nullptr, nullptr, token)) {
       blog(LOG_WARNING, "[OpenStream] Camera command %s failed", path.c_str());
     }
   });
@@ -318,7 +324,8 @@ bool send_control_request(const std::string &host, int port,
                           const std::string &method, const std::string &path,
                           const std::string &body,
                           QJsonObject *response_body_out,
-                          QJsonObject *error_body_out) {
+                          QJsonObject *error_body_out,
+                          const std::string &auth_token) {
   if (port < 1 || port > 65535 || body.size() > 8192 || path.empty() || path.front() != '/') {
     return false;
   }
@@ -367,6 +374,9 @@ bool send_control_request(const std::string &host, int port,
   std::ostringstream request;
   request << method << " " << path << " HTTP/1.1\r\n"
           << "Host: " << host << ":" << port << "\r\n";
+  if (!auth_token.empty()) {
+    request << "X-OpenStream-Token: " << auth_token << "\r\n";
+  }
   if (!body.empty() || method != "GET") {
     request << "Content-Type: application/json\r\n"
             << "Content-Length: " << body.size() << "\r\n";
@@ -450,16 +460,20 @@ bool send_control_request(const std::string &host, int port,
 bool send_control_command(const std::string &host, int port,
                           const std::string &path, const std::string &body,
                           QJsonObject *response_body_out,
-                          QJsonObject *error_body_out) {
-  return send_control_request(host, port, "POST", path, body, response_body_out, error_body_out);
+                          QJsonObject *error_body_out,
+                          const std::string &auth_token) {
+  return send_control_request(host, port, "POST", path, body, response_body_out, error_body_out,
+                              auth_token);
 }
 
 bool apply_mic_only_profile(OpenStreamSource *ctx, const std::string &host, int port,
-                            bool audio_only, bool trigger_renegotiate) {
+                            bool audio_only, bool trigger_renegotiate,
+                            const std::string &auth_token = "") {
   const std::string body = audio_only ? "{\"enabled\":true}" : "{\"enabled\":false}";
   QJsonObject response_body;
   QJsonObject error_body;
-  const bool ok = send_control_command(host, port, "/mic-only", body, &response_body, &error_body);
+  const bool ok = send_control_command(host, port, "/mic-only", body, &response_body, &error_body,
+                                       auth_token);
   const bool applied =
       ok &&
       json_bool_value(response_body, "applied").value_or(true) &&
@@ -572,14 +586,16 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
   const auto client = ctx->camera_controls;
   const std::string host = phone->host;
   const int port = phone->control_port;
+  const std::string token = phone->reservation_token;
   {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
     if (ctx->camera_status_fetch_pending) return true;
     ctx->camera_status_fetch_pending = true;
   }
-  const bool queued = client->post([ctx, host, port] {
+  const bool queued = client->post([ctx, host, port, token] {
     QJsonObject response;
-    const bool received = send_control_request(host, port, "GET", "/status", "", &response);
+    const bool received =
+        send_control_request(host, port, "GET", "/status", "", &response, nullptr, token);
     const QJsonValue lenses_value = response.value("availableLenses");
     std::vector<std::string> labels;
     if (lenses_value.isArray()) {
@@ -640,7 +656,8 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
     // corrects itself. Older apps do not report one and are left alone.
     const int limit = ctx->bitrate_limit_kbps.load();
     if (const auto held = json_int_value(response, "bitrateLimitKbps"); held && *held != limit)
-      send_control_command(host, port, "/bitrate-limit", "{\"limitKbps\":" + std::to_string(limit) + "}");
+      send_control_command(host, port, "/bitrate-limit", "{\"limitKbps\":" + std::to_string(limit) + "}",
+                           nullptr, nullptr, token);
   });
   if (!queued) {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
@@ -652,7 +669,9 @@ bool queue_camera_status_request(const std::shared_ptr<OpenStreamSource> &ctx) {
 std::string phone_label(const PhoneDevice &phone) {
   std::ostringstream label;
   label << phone.name;
-  if (is_usb_phone(phone)) {
+  if (is_usb_adb_phone(phone)) {
+    label << " [USB ADB]";
+  } else if (is_usb_phone(phone)) {
     label << " [USB]";
   }
   label << "  "
@@ -757,6 +776,7 @@ bool reserve_phone(OpenStreamSource *ctx, PhoneDevice &phone) {
     body << "\"slotId\":\"" << json_escape(ctx->slot_id) << "\","
          << "\"slotLabel\":\"" << json_escape(ctx->slot_label) << "\","
          << "\"bitrateMbps\":" << ctx->bitrate_mbps
+         << (is_usb_adb_phone(phone) ? ",\"transport\":\"usb_adb\"" : "")
          << ",\"receiverCapabilities\":" << receiver_capabilities_json() << "}";
   }
   QJsonObject response_body;
@@ -791,7 +811,7 @@ bool reserve_phone(OpenStreamSource *ctx, PhoneDevice &phone) {
   // mic permission), release the reservation and preserve the phone's diagnostic
   // status message instead of starting a mismatched stream.
   if (!apply_mic_only_profile(ctx, phone.host, phone.control_port, send_audio_only,
-                              /*trigger_renegotiate=*/false)) {
+                              /*trigger_renegotiate=*/false, phone.reservation_token)) {
     queue_release_phone(ctx, phone);
     phone.reservation_token.clear();
     {
@@ -818,12 +838,13 @@ void queue_release_phone(OpenStreamSource *ctx, const PhoneDevice &phone) {
       [host, port, source_instance_id, reservation_token, reset = true]() mutable {
         if (reset) {
           reset = false;
-          send_control_command(host, port, "/tally", tally_body(Tally::Off, reservation_token));
+          send_control_command(host, port, "/tally", tally_body(Tally::Off, reservation_token),
+                               nullptr, nullptr, reservation_token);
         }
         const std::string body =
             "{\"sourceInstanceId\":\"" + json_escape(source_instance_id) +
             "\",\"reservationToken\":\"" + json_escape(reservation_token) + "\"}";
-        if (send_control_command(host, port, "/release", body)) {
+        if (send_control_command(host, port, "/release", body, nullptr, nullptr, reservation_token)) {
           return true;
         }
         blog(LOG_WARNING, "[OpenStream] Camera reservation release failed; retrying");

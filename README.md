@@ -69,7 +69,7 @@ Most Android phone-camera tools cap free users at 480p, charge $40/year for manu
 ### Requirements
 - **Phone:** Android 10+ with Camera2 and hardware MediaCodec (Android 13 / API 33+, 10-bit Camera2, and hardware HEVC Main10 for HLG10 HDR)
 - **Host:** Windows x64 or Linux with OBS Studio
-- **Network:** Same LAN (5 GHz / Wi-Fi 6 recommended), a [phone or computer hotspot](docs/hotspot.md), or USB tethering
+- **Network:** Same LAN (5 GHz / Wi-Fi 6 recommended), a [phone or computer hotspot](docs/hotspot.md), USB tethering, or [USB via ADB (no tethering)](docs/usb-adb.md)
 
 See the [tested devices](docs/devices.md) for phones checked on real hardware.
 
@@ -92,7 +92,7 @@ See the [tested devices](docs/devices.md) for phones checked on real hardware.
 
 For remote framing, read `cameraControls.frameTransformSupported`, `orientationLock` and `mirror` from `GET /status`. The authorized controller can send `{"command":"orientationLock","orientationLock":"90"}` or `{"command":"mirror","mirror":true}` to `POST /camera`. Angles are strings (`"auto"`, `"0"`, `"90"`, `"180"`, `"270"`). Each command preserves the other setting. Reset restores Auto with mirror off.
 
-For a wired connection, use a USB data cable, turn on **USB tethering** in Android Settings, and select **USB** under **Connect over** in the dock. **Auto** uses USB when available and can fall back to Wi-Fi.
+For a wired connection, use a USB data cable, turn on **USB tethering** in Android Settings, and select **USB** under **Connect over** in the dock. **Auto** uses USB when available and can fall back to Wi-Fi. If your phone cannot tether, you can opt into [**USB (ADB)**](docs/usb-adb.md) instead (requires USB debugging).
 
 ### 3. Export an ISO timeline (optional)
 
