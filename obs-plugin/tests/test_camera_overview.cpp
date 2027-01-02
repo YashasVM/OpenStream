@@ -104,9 +104,9 @@ int main(int argc, char **argv) {
   match_all->click();
   check(matched_ref == "Side");
   view.showMatchSummary("Matched WB & exposure from Side\nWide: Applied");
-  check(match_summary->isVisible() && match_summary->text().contains("Wide: Applied"));
+  check(!match_summary->isHidden() && match_summary->text().contains("Wide: Applied"));
   view.showMatchSummary({});
-  check(!match_summary->isVisible());
+  check(match_summary->isHidden());
   check(side.limit == 0 && roam.limit == 0 && wide.limit == 0);
   check(side.status_requests == 1 && idle.status_requests == 0);
   check(text_of(view, "Side").contains("7.9 Mbps") && text_of(view, "Side").contains("Loss 0.4%"));
