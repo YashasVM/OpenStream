@@ -22,6 +22,9 @@ def test_projection_releases_before_codec_and_cannot_reconnect_into_hidden_camer
     teardown = body('private fun stopActiveEncoding', 'private fun selectForSource')
     assert teardown.index('stopScreenCapture()') < teardown.index('encoder.stop()')
     projection = body('private fun stopScreenCapture()', 'private fun updateAdaptiveBitrate()')
+    assert 'val nextMicMuted = screenShareSession.postShareMicMuted()' in projection
+    assert projection.index('micMuted = nextMicMuted') < projection.index('screenCapture.stop()')
+    assert projection.index('audioEncoder.muted = nextMicMuted') < projection.index('screenCapture.stop()')
     assert 'screenShareSession.reset()' in projection
     assert 'phoneServerRunning = false' in projection
     assert 'listenerGeneration += 1' in projection
@@ -45,7 +48,8 @@ def test_screen_capture_recreates_encoder_surface_with_repeat_keepalive():
     assert consent.index('encoder.stop()') < consent.index('encoder.start(repeatPreviousFrameAfterUs = SCREEN_FRAME_REPEAT_US)')
     assert consent.index('encoder.inputSurface()') < consent.index('screenCapture.start(')
     assert 'onProjectionReady =' in consent
-    assert 'onBeforeProjectionStop =' in consent
+    assert 'onSignalAudioStop =' in consent
+    assert 'onFinishAudioStop =' in consent
     assert 'onContentVisibilityChanged =' in consent
     encoder_src = (ROOT / 'android/app/src/main/java/dev/openstream/app/encoder/MediaCodecVideoEncoder.kt').read_text(encoding='utf-8')
     assert 'MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER' in encoder_src

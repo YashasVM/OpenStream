@@ -115,22 +115,53 @@ internal class AppPlaybackAudioCapture(
 
     fun isRunning(): Boolean = running
 
-    fun stop() = synchronized(lifecycleLock) {
+    /**
+     * Phase 1 of teardown (non-blocking): signals the reader thread to stop, stops the
+     * AudioRecord so any read unblocks, and interrupts idle sleep without blocking.
+     */
+    fun beginStop() {
         running = false
-        val recorder = audioRecord
-        audioRecord = null
+        val recorder: AudioRecord?
+        val thread: Thread?
+        synchronized(lifecycleLock) {
+            recorder = audioRecord
+            thread = readerThread
+        }
         runCatching { recorder?.stop() }
+        thread?.interrupt()
+    }
 
-        val thread = readerThread
-        readerThread = null
+    /**
+     * Phase 2 of teardown: joins the reader thread within [remainingMs] and releases the
+     * AudioRecord and ring buffer.
+     */
+    fun finishStop(remainingMs: Long) {
+        running = false
+        val thread: Thread?
+        synchronized(lifecycleLock) {
+            thread = readerThread
+            readerThread = null
+        }
         if (thread != null && thread !== Thread.currentThread()) {
             thread.interrupt()
-            runCatching { thread.join(STOP_JOIN_TIMEOUT_MS) }
-                .onFailure { Thread.currentThread().interrupt() }
+            if (remainingMs > 0L) {
+                runCatching { thread.join(remainingMs) }
+                    .onFailure { Thread.currentThread().interrupt() }
+            }
         }
-
+        val recorder: AudioRecord?
+        synchronized(lifecycleLock) {
+            recorder = audioRecord
+            audioRecord = null
+        }
+        runCatching { recorder?.stop() }
         runCatching { recorder?.release() }
         ringBuffer.clear()
+    }
+
+    fun stop(timeoutMs: Long = STOP_JOIN_TIMEOUT_MS) {
+        beginStop()
+        finishStop(timeoutMs)
     }
 
     @SuppressLint("MissingPermission")
@@ -188,6 +219,6 @@ internal class AppPlaybackAudioCapture(
         private const val CAPTURE_BUFFER_MS = 80
         private const val RING_CAPACITY_MS = 120
         private const val IDLE_POLL_SLEEP_MS = 5L
-        private const val STOP_JOIN_TIMEOUT_MS = 300L
+        private const val STOP_JOIN_TIMEOUT_MS = 200L
     }
 }

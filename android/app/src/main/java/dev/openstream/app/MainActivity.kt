@@ -980,9 +980,13 @@ class MainActivity : Activity() {
         monitorAllowed = false
         micMonitor.requestStop()
         cameraWorker.shutdownNow()
-        screenShareSession.reset()
-        screenCapture.stop()
-        if (screenCaptureActive) stopStream(updateStatus = false)
+        if (screenCaptureActive) {
+            stopScreenCapture()
+            stopStream(updateStatus = false)
+        } else {
+            screenCapture.stop()
+            screenShareSession.reset()
+        }
         runCatching { multiPathMonitor?.stop() }
         releaseStreamLocks()
         adaptationWorker.shutdownNow()
@@ -1157,7 +1161,8 @@ class MainActivity : Activity() {
                                         }
                                     }
                                 },
-                                onBeforeProjectionStop = { screenShareSession.releaseAudio() },
+                                onSignalAudioStop = { screenShareSession.signalAudioStop() },
+                                onFinishAudioStop = { remainingMs -> screenShareSession.finishAudioStop(remainingMs) },
                                 onContentVisibilityChanged = { visible ->
                                     screenShareSession.onContentVisibilityChanged(visible)
                                 },
@@ -1609,7 +1614,7 @@ class MainActivity : Activity() {
                 ),
                 hasAudioPermission = screenShareSession.hasRecordAudioPermission(),
             ) { chosenMode ->
-                screenShareSession.prepareStart(chosenMode)
+                screenShareSession.prepareStart(chosenMode, micMutedBeforeShare = micMuted)
                 screenConsentPending = true
                 screenConsentListenerGen = listenerGeneration
                 screenConsentCallerGen = callerGeneration
@@ -3942,9 +3947,12 @@ class MainActivity : Activity() {
     private fun stopScreenCapture() {
         if (screenCaptureActive) {
             screenCaptureActive = false
+            val nextMicMuted = screenShareSession.postShareMicMuted()
+            micMuted = nextMicMuted
+            audioEncoder.muted = nextMicMuted
             camera.onFrameSettingsChanged?.invoke()
-            screenShareSession.reset()
             screenCapture.stop()
+            screenShareSession.reset()
             // A projection token cannot be reused on reconnect, and camera capture needs a visible activity.
             phoneServerRunning = false
             listenerGeneration += 1

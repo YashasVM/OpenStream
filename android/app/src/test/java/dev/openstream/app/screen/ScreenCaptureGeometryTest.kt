@@ -82,4 +82,38 @@ class ScreenCaptureGeometryTest {
         assertEquals(1920, flat.virtualWidth)
         assertEquals(2, flat.virtualHeight)
     }
+
+    @Test
+    fun visibilityStateRedrawsStaticAppOnReturnAndResizeWithoutLeakingHiddenFrames() {
+        val state = ScreenFrameVisibilityState()
+
+        // Before any frame arrives, resize draws nothing.
+        assertEquals(ScreenRenderAction.NONE, state.onResize())
+
+        // First visible frame latches clean texture.
+        assertEquals(ScreenRenderAction.DRAW_NEW_FRAME, state.onFrameAvailable())
+        assertTrue(state.hasCleanVisibleFrame)
+
+        // Resizing a static visible app redraws the latched frame immediately.
+        assertEquals(ScreenRenderAction.REDRAW_LATCHED, state.onResize())
+
+        // App goes hidden with no frames arriving while hidden -> draws black, then redraws on return.
+        assertEquals(ScreenRenderAction.DRAW_BLACK, state.onVisibilityChanged(false))
+        assertEquals(ScreenRenderAction.NONE, state.onResize())
+        assertEquals(ScreenRenderAction.REDRAW_LATCHED, state.onVisibilityChanged(true))
+
+        // App goes hidden and a frame arrives during the hidden period -> texture is invalidated.
+        assertEquals(ScreenRenderAction.DRAW_BLACK, state.onVisibilityChanged(false))
+        assertEquals(ScreenRenderAction.DRAW_BLACK, state.onFrameAvailable())
+        assertFalse(state.hasCleanVisibleFrame)
+
+        // Returning to visibility must NOT show the hidden-period frame (neither directly nor on resize).
+        assertEquals(ScreenRenderAction.NONE, state.onVisibilityChanged(true))
+        assertEquals(ScreenRenderAction.NONE, state.onResize())
+
+        // Once a fresh visible frame arrives, normal rendering and resize redraw resume.
+        assertEquals(ScreenRenderAction.DRAW_NEW_FRAME, state.onFrameAvailable())
+        assertTrue(state.hasCleanVisibleFrame)
+        assertEquals(ScreenRenderAction.REDRAW_LATCHED, state.onResize())
+    }
 }

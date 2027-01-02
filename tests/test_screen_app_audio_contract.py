@@ -66,10 +66,16 @@ def test_screen_share_gl_bridge_handles_resize_and_background_blanking():
     assert "fun resizeInput(fit: ScreenCaptureFit)" in surface
     assert "fun setContentVisible(visible: Boolean)" in surface
     assert "drawBlackFrameOnGlThread()" in surface
+    assert "drawLatchedFrameOnGlThread()" in surface
+    assert "ScreenFrameVisibilityState" in surface
+    assert "ScreenRenderAction.REDRAW_LATCHED" in surface
+    assert "fun beginRelease()" in surface
+    assert "fun awaitRelease(remainingMs: Long)" in surface
     assert "EGLExt.eglPresentationTimeANDROID(" in surface
     assert "SystemClock.elapsedRealtimeNanos()" in surface
     assert "GLES20.glViewport(fit.viewportX, fit.viewportY, fit.viewportWidth, fit.viewportHeight)" in surface
     assert "fun fit(" in geom
+    assert "class ScreenFrameVisibilityState" in geom
 
 
 def test_camera_and_mic_only_audio_encoder_remains_isolated():

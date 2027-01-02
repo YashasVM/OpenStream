@@ -25,20 +25,23 @@ import java.util.concurrent.atomic.AtomicBoolean
  * EGL/GLES 2.0 surface bridge between MediaProjection's VirtualDisplay and MediaCodec's
  * fixed-size input Surface. Handles aspect-preserving letterboxing/pillarboxing on
  * onCapturedContentResize without recreating the encoder or VirtualDisplay, blanks to black
- * when a single shared app moves off-screen, and stamps frames in CLOCK_BOOTTIME.
+ * when a single shared app moves off-screen, redraws the latest clean visible frame on
+ * visibility return or resize, and stamps frames in CLOCK_BOOTTIME.
  */
 internal class ScreenCaptureSurface(
     private val outputWidth: Int,
     private val outputHeight: Int,
 ) {
     private val released = AtomicBoolean(false)
-    private val contentVisible = AtomicBoolean(true)
+    private val visibilityState = ScreenFrameVisibilityState()
     @Volatile private var currentFit: ScreenCaptureFit = checkNotNull(
         ScreenCaptureGeometry.fit(outputWidth, outputHeight, outputWidth, outputHeight),
     )
 
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
+    private var releaseLatch: CountDownLatch? = null
+    private var pendingJoinThread: HandlerThread? = null
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -105,38 +108,80 @@ internal class ScreenCaptureSurface(
             }.onFailure { err ->
                 Log.w(TAG, "Failed to update ScreenCaptureSurface buffer size", err)
             }
-        }
-    }
-
-    fun setContentVisible(visible: Boolean) {
-        val changed = contentVisible.getAndSet(visible) != visible
-        if (!visible && changed && !released.get()) {
-            glHandler?.post {
-                if (!released.get() && !contentVisible.get()) {
-                    drawBlackFrameOnGlThread()
-                }
+            if (visibilityState.onResize() == ScreenRenderAction.REDRAW_LATCHED) {
+                drawLatchedFrameOnGlThread()
             }
         }
     }
 
-    fun release() {
+    fun setContentVisible(visible: Boolean) {
+        if (released.get()) return
+        glHandler?.post {
+            if (released.get()) return@post
+            when (visibilityState.onVisibilityChanged(visible)) {
+                ScreenRenderAction.DRAW_BLACK -> drawBlackFrameOnGlThread()
+                ScreenRenderAction.REDRAW_LATCHED -> drawLatchedFrameOnGlThread()
+                ScreenRenderAction.NONE, ScreenRenderAction.DRAW_NEW_FRAME -> Unit
+            }
+        }
+    }
+
+    /**
+     * Phase 1 of teardown (non-blocking): signals the GL thread to clean up EGL/Surface
+     * resources immediately so it runs concurrently while audio threads are also stopping.
+     */
+    fun beginRelease() {
         if (!released.compareAndSet(false, true)) return
         val handler = glHandler
         val thread = glThread
         glHandler = null
         glThread = null
+        pendingJoinThread = thread
         if (handler != null) {
             val latch = CountDownLatch(1)
-            handler.post {
+            releaseLatch = latch
+            val posted = handler.post {
                 cleanupOnGlThread()
                 latch.countDown()
             }
-            runCatching { latch.await(1, TimeUnit.SECONDS) }
+            if (!posted) {
+                latch.countDown()
+            }
         }
-        thread?.quitSafely()
-        if (thread != null && Thread.currentThread() !== thread) {
-            runCatching { thread.join(500) }
+    }
+
+    /**
+     * Phase 2 of teardown: waits up to [remainingMs] (part of a shared deadline) for
+     * GL cleanup and thread exit.
+     */
+    fun awaitRelease(remainingMs: Long) {
+        val deadlineNs = System.nanoTime() + remainingMs.coerceAtLeast(0L) * 1_000_000L
+        val latch = releaseLatch
+        releaseLatch = null
+        if (latch != null) {
+            val waitMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+            if (waitMs > 0L) {
+                runCatching { latch.await(waitMs, TimeUnit.MILLISECONDS) }
+                    .onFailure { Thread.currentThread().interrupt() }
+            }
         }
+        val thread = pendingJoinThread
+        pendingJoinThread = null
+        if (thread != null) {
+            thread.quitSafely()
+            if (Thread.currentThread() !== thread) {
+                val joinMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+                if (joinMs > 0L) {
+                    runCatching { thread.join(joinMs) }
+                        .onFailure { Thread.currentThread().interrupt() }
+                }
+            }
+        }
+    }
+
+    fun release(timeoutMs: Long = DEFAULT_RELEASE_TIMEOUT_MS) {
+        beginRelease()
+        awaitRelease(timeoutMs)
     }
 
     private fun initEglAndShader(encoderSurface: Surface) {
@@ -217,19 +262,9 @@ internal class ScreenCaptureSurface(
         }
     }
 
-    private fun drawLatestFrameOnGlThread() {
-        val st = surfaceTexture ?: return
-        if (released.get()) return
+    private fun drawLatchedFrameOnGlThread() {
+        if (released.get() || encoderEglSurface == EGL14.EGL_NO_SURFACE) return
         try {
-            // Always consume incoming VirtualDisplay buffers so the producer never stalls.
-            st.updateTexImage()
-            if (encoderEglSurface == EGL14.EGL_NO_SURFACE) return
-            if (!contentVisible.get()) {
-                drawBlackFrameOnGlThread()
-                return
-            }
-
-            st.getTransformMatrix(texMatrix)
             val fit = currentFit
             if (fit != lastDrawnFit || fit.viewportWidth != outputWidth || fit.viewportHeight != outputHeight) {
                 GLES20.glViewport(0, 0, outputWidth, outputHeight)
@@ -253,6 +288,26 @@ internal class ScreenCaptureSurface(
             if (!EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)) {
                 val err = EGL14.eglGetError()
                 Log.w(TAG, "Screen eglSwapBuffers failed: 0x${Integer.toHexString(err)}")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Screen frame blit skipped: ${t.message}")
+        }
+    }
+
+    private fun drawLatestFrameOnGlThread() {
+        val st = surfaceTexture ?: return
+        if (released.get()) return
+        try {
+            // Always consume incoming VirtualDisplay buffers so the producer never stalls.
+            st.updateTexImage()
+            if (encoderEglSurface == EGL14.EGL_NO_SURFACE) return
+            when (visibilityState.onFrameAvailable()) {
+                ScreenRenderAction.DRAW_BLACK -> drawBlackFrameOnGlThread()
+                ScreenRenderAction.DRAW_NEW_FRAME -> {
+                    st.getTransformMatrix(texMatrix)
+                    drawLatchedFrameOnGlThread()
+                }
+                ScreenRenderAction.NONE, ScreenRenderAction.REDRAW_LATCHED -> Unit
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Screen frame blit skipped: ${t.message}")
@@ -333,6 +388,7 @@ internal class ScreenCaptureSurface(
     companion object {
         private const val TAG = "OpenStreamScreenGl"
         private const val EGL_RECORDABLE_ANDROID = 0x3142
+        private const val DEFAULT_RELEASE_TIMEOUT_MS = 250L
 
         private val QUAD_POSITIONS: FloatBuffer = floatBufferOf(
             -1f, -1f,

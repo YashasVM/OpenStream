@@ -39,21 +39,25 @@ class ScreenCaptureContract(unittest.TestCase):
         self.assertIn("Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE", sdk)
         self.assertIn("MediaProjectionConfig.createConfigForUserChoice()", sdk)
         self.assertIn("manager.createScreenCaptureIntent()", sdk)
+        self.assertNotIn("createProjectionCallback", sdk)
 
         self.assertIn("Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE", service)
         self.assertIn("override fun onCapturedContentResize(", service)
         self.assertIn("override fun onCapturedContentVisibilityChanged(", service)
+        self.assertNotIn("override fun onStop() = onStop()", service)
         self.assertIn("activeDisplay.resize(", service)
         self.assertEqual(service.count("createVirtualDisplay("), 1)
         self.assertIn("captureSurface?.resizeInput(fit)", service)
         self.assertIn("captureSurface?.setContentVisible(isVisible)", service)
 
-    def test_teardown_releases_display_surface_and_audio_before_projection_stop(self):
+    def test_teardown_signals_all_workers_first_and_releases_before_projection_stop(self):
         service = (ANDROID / "java/dev/openstream/app/screen/ScreenCaptureService.kt").read_text(encoding="utf-8")
         finish = service[service.index("private fun finishCapture") : service.index("override fun onDestroy")]
-        self.assertLess(finish.index("display?.release()"), finish.index("captureSurface?.release()"))
-        self.assertLess(finish.index("captureSurface?.release()"), finish.index("releaseAudioHook?.invoke()"))
-        self.assertLess(finish.index("releaseAudioHook?.invoke()"), finish.index("capture?.stop()"))
+        self.assertLess(finish.index("display?.release()"), finish.index("surface?.beginRelease()"))
+        self.assertLess(finish.index("surface?.beginRelease()"), finish.index("signalAudioHook?.invoke()"))
+        self.assertLess(finish.index("signalAudioHook?.invoke()"), finish.index("surface?.awaitRelease(remainingMs)"))
+        self.assertLess(finish.index("surface?.awaitRelease(remainingMs)"), finish.index("finishAudioHook?.invoke(remainingMs)"))
+        self.assertLess(finish.index("finishAudioHook?.invoke(remainingMs)"), finish.index("capture?.stop()"))
 
 
 if __name__ == "__main__":

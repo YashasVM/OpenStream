@@ -35,54 +35,111 @@ class ScreenCaptureSdkAndTeardownTest {
     }
 
     @Test
-    fun teardownReleasesDisplaySurfaceAudioBeforeProjectionAndIsIdempotent() {
+    fun teardownSignalsAllWorkersFirstThenWaitsWithOneSharedDeadlineBeforeProjectionStop() {
         val events = mutableListOf<String>()
-        val teardown = ScreenCaptureTeardown()
+        var fakeNowNs = 1_000_000_000L
+        val teardown = ScreenCaptureTeardown(clockNs = { fakeNowNs })
+
+        var surfaceBudgetMs = -1L
+        var audioBudgetMs = -1L
 
         val first = teardown.runOnce(
+            totalDeadlineMs = 250L,
             releaseDisplay = { events += "display" },
-            releaseSurface = { events += "surface" },
-            releaseAudio = { events += "audio" },
+            signalSurface = { events += "signalSurface" },
+            signalAudio = { events += "signalAudio" },
+            awaitSurface = { remainingMs ->
+                surfaceBudgetMs = remainingMs
+                events += "awaitSurface"
+                // Simulate GL cleanup taking 180 ms of the shared 250 ms budget.
+                fakeNowNs += 180_000_000L
+            },
+            finishAudio = { remainingMs ->
+                audioBudgetMs = remainingMs
+                events += "finishAudio"
+            },
             stopProjection = { events += "projection" },
             stopForegroundService = { events += "service" },
             notifyStopped = { events += "notify" },
         )
+
         assertTrue(first)
-        assertEquals(listOf("display", "surface", "audio", "projection", "service", "notify"), events)
+        assertEquals(
+            listOf(
+                "display",
+                "signalSurface",
+                "signalAudio",
+                "awaitSurface",
+                "finishAudio",
+                "projection",
+                "service",
+                "notify",
+            ),
+            events,
+        )
+        assertEquals(250L, surfaceBudgetMs)
+        assertEquals(70L, audioBudgetMs)
 
         // Second exit path (e.g., onStop followed by onDestroy) must not double-release or double-notify.
         val second = teardown.runOnce(
             releaseDisplay = { events += "display2" },
-            releaseSurface = { events += "surface2" },
-            releaseAudio = { events += "audio2" },
+            signalSurface = { events += "signalSurface2" },
+            signalAudio = { events += "signalAudio2" },
+            awaitSurface = { events += "awaitSurface2" },
+            finishAudio = { events += "finishAudio2" },
             stopProjection = { events += "projection2" },
             stopForegroundService = { events += "service2" },
             notifyStopped = { events += "notify2" },
         )
         assertFalse(second)
-        assertEquals(listOf("display", "surface", "audio", "projection", "service", "notify"), events)
+        assertEquals(8, events.size)
     }
 
     @Test
-    fun teardownStillStopsProjectionAndServiceWhenEarlierStepThrows() {
+    fun teardownStillStopsProjectionWhenDeadlineExhaustedOrEarlierStepThrows() {
         val events = mutableListOf<String>()
-        val teardown = ScreenCaptureTeardown()
+        var fakeNowNs = 5_000_000_000L
+        val teardown = ScreenCaptureTeardown(clockNs = { fakeNowNs })
+        var audioBudgetMs = -1L
 
         teardown.runOnce(
+            totalDeadlineMs = 200L,
             releaseDisplay = {
                 events += "display"
                 throw RuntimeException("display failed")
             },
-            releaseSurface = { events += "surface" },
-            releaseAudio = {
-                events += "audio"
+            signalSurface = { events += "signalSurface" },
+            signalAudio = {
+                events += "signalAudio"
                 throw IllegalStateException("audio record dead")
+            },
+            awaitSurface = {
+                events += "awaitSurface"
+                // Exhaust the shared deadline.
+                fakeNowNs += 300_000_000L
+            },
+            finishAudio = { remainingMs ->
+                audioBudgetMs = remainingMs
+                events += "finishAudio"
             },
             stopProjection = { events += "projection" },
             stopForegroundService = { events += "service" },
             notifyStopped = { events += "notify" },
         )
 
-        assertEquals(listOf("display", "surface", "audio", "projection", "service", "notify"), events)
+        assertEquals(0L, audioBudgetMs)
+        assertEquals(
+            listOf(
+                "display",
+                "signalSurface",
+                "signalAudio",
+                "awaitSurface",
+                "finishAudio",
+                "projection",
+                "service",
+                "notify",
+            ),
+            events,
+        )
     }
 }

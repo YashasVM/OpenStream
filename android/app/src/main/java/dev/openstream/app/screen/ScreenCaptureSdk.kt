@@ -3,7 +3,6 @@ package dev.openstream.app.screen
 import android.annotation.TargetApi
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -45,37 +44,7 @@ internal object ScreenCaptureSdk {
             manager.createScreenCaptureIntent()
         }
 
-    fun createProjectionCallback(
-        onStop: () -> Unit,
-        onResize: (width: Int, height: Int) -> Unit,
-        onVisibilityChanged: (isVisible: Boolean) -> Unit,
-    ): MediaProjection.Callback =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            createProjectionCallbackApi34(onStop, onResize, onVisibilityChanged)
-        } else {
-            object : MediaProjection.Callback() {
-                override fun onStop() = onStop()
-            }
-        }
-
     @TargetApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     private fun createUserChoiceIntentApi34(manager: MediaProjectionManager): Intent =
         manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice())
-
-    @TargetApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    private fun createProjectionCallbackApi34(
-        onStop: () -> Unit,
-        onResize: (width: Int, height: Int) -> Unit,
-        onVisibilityChanged: (isVisible: Boolean) -> Unit,
-    ): MediaProjection.Callback = object : MediaProjection.Callback() {
-        override fun onStop() = onStop()
-
-        override fun onCapturedContentResize(width: Int, height: Int) {
-            onResize(width, height)
-        }
-
-        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
-            onVisibilityChanged(isVisible)
-        }
-    }
 }

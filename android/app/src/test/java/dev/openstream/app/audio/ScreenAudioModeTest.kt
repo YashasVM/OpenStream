@@ -156,4 +156,46 @@ class ScreenAudioModeTest {
         assertEquals(ScreenAudioMode.MICROPHONE, ScreenAudioMode.fromWireValue("unknown"))
         assertNotNull(ScreenAudioPolicy.inputLabel(appResolved, hasRecordAudioPermission = true))
     }
+
+    @Test
+    fun postShareMicMutedPreservesMuteSetBeforeOrDuringShareAndHandlesAppAudioAndRevokedConsent() {
+        // 1. Muted before share: remains muted when starting default MUTED or APP_AUDIO.
+        assertTrue(ScreenAudioPolicy.postShareMicMutedForMode(currentMicMuted = true, chosenMode = ScreenAudioMode.MUTED))
+        assertTrue(ScreenAudioPolicy.postShareMicMutedForMode(currentMicMuted = true, chosenMode = ScreenAudioMode.APP_AUDIO))
+
+        // 2. Muted during share: unmuted before -> user mutes via Mute toggle or picker -> stays muted after share ends.
+        var carry = ScreenAudioPolicy.postShareMicMutedForMode(currentMicMuted = false, chosenMode = ScreenAudioMode.MICROPHONE)
+        assertFalse(carry)
+        val (mutedMode, remembered) = ScreenAudioPolicy.toggleMute(ScreenAudioMode.MICROPHONE, ScreenAudioMode.MICROPHONE, muteOn = true)
+        assertEquals(ScreenAudioMode.MUTED, mutedMode)
+        carry = ScreenAudioPolicy.postShareMicMutedForMuteToggle(micMutedBeforeShare = false, restoredMode = mutedMode, muteOn = true)
+        assertTrue(carry)
+
+        // 3. Unmuted during share:
+        //    (a) unmuting from muted back to MICROPHONE clears mute.
+        val (unmutedMode, _) = ScreenAudioPolicy.toggleMute(mutedMode, remembered, muteOn = false)
+        assertEquals(ScreenAudioMode.MICROPHONE, unmutedMode)
+        carry = ScreenAudioPolicy.postShareMicMutedForMuteToggle(micMutedBeforeShare = false, restoredMode = unmutedMode, muteOn = false)
+        assertFalse(carry)
+        //    (b) muted before share -> explicitly choosing MICROPHONE or BOTH unmutes.
+        assertFalse(ScreenAudioPolicy.postShareMicMutedForMode(currentMicMuted = true, chosenMode = ScreenAudioMode.MICROPHONE))
+        assertFalse(ScreenAudioPolicy.postShareMicMutedForMode(currentMicMuted = true, chosenMode = ScreenAudioMode.BOTH))
+        //    (c) muted before share -> started APP_AUDIO -> mute -> unmute back to APP_AUDIO still keeps mic muted.
+        assertTrue(ScreenAudioPolicy.postShareMicMutedForMuteToggle(micMutedBeforeShare = true, restoredMode = ScreenAudioMode.APP_AUDIO, muteOn = false))
+        //    (d) unmuted before share -> started APP_AUDIO -> mute -> unmute back to APP_AUDIO restores unmuted.
+        assertFalse(ScreenAudioPolicy.postShareMicMutedForMuteToggle(micMutedBeforeShare = false, restoredMode = ScreenAudioMode.APP_AUDIO, muteOn = false))
+
+        // 4. App audio only: not a mute when mic was unmuted before, and does not turn on a pre-muted mic.
+        assertFalse(ScreenAudioPolicy.postShareMicMutedForMode(currentMicMuted = false, chosenMode = ScreenAudioMode.APP_AUDIO))
+        assertTrue(ScreenAudioPolicy.postShareMicMutedForMode(currentMicMuted = true, chosenMode = ScreenAudioMode.APP_AUDIO))
+
+        // 5. Share ended by revoked consent after muting during share: mute is preserved before camera restarts.
+        var revokedCarry = ScreenAudioPolicy.postShareMicMutedForMode(currentMicMuted = false, chosenMode = ScreenAudioMode.BOTH)
+        assertFalse(revokedCarry)
+        revokedCarry = ScreenAudioPolicy.postShareMicMutedForMuteToggle(micMutedBeforeShare = false, restoredMode = ScreenAudioMode.MUTED, muteOn = true)
+        assertTrue(revokedCarry)
+        // Switching to APP_AUDIO while muted does not silently unmute the mic before consent revocation either.
+        revokedCarry = ScreenAudioPolicy.postShareMicMutedForMode(currentMicMuted = revokedCarry, chosenMode = ScreenAudioMode.APP_AUDIO)
+        assertTrue(revokedCarry)
+    }
 }

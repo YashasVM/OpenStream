@@ -23,29 +23,48 @@ import dev.openstream.app.MainActivity
 import dev.openstream.app.R
 
 /**
- * Guarantees screen-share teardown releases VirtualDisplay, GL bridge, audio capture,
- * and MediaProjection in order at most once across all exit paths.
+ * Guarantees screen-share teardown signals all capture workers first, then waits with one
+ * shared short deadline before stopping MediaProjection, at most once across all exit paths.
  */
-internal class ScreenCaptureTeardown {
+internal class ScreenCaptureTeardown(
+    private val clockNs: () -> Long = System::nanoTime,
+) {
     private var finished = false
 
     fun runOnce(
+        totalDeadlineMs: Long = DEFAULT_TEARDOWN_DEADLINE_MS,
         releaseDisplay: () -> Unit,
-        releaseSurface: () -> Unit,
-        releaseAudio: () -> Unit,
+        signalSurface: () -> Unit,
+        signalAudio: () -> Unit,
+        awaitSurface: (remainingMs: Long) -> Unit,
+        finishAudio: (remainingMs: Long) -> Unit,
         stopProjection: () -> Unit,
         stopForegroundService: () -> Unit,
         notifyStopped: () -> Unit,
     ): Boolean {
         if (finished) return false
         finished = true
+        val deadlineNs = clockNs() + totalDeadlineMs.coerceAtLeast(1L) * 1_000_000L
+        fun remainingMs(): Long = ((deadlineNs - clockNs()) / 1_000_000L).coerceAtLeast(0L)
+
+        // Phase 1: signal/interrupt every producer concurrently without waiting.
         runCatching { releaseDisplay() }
-        runCatching { releaseSurface() }
-        runCatching { releaseAudio() }
+        runCatching { signalSurface() }
+        runCatching { signalAudio() }
+
+        // Phase 2: wait against one shared short deadline so the main thread cannot freeze.
+        runCatching { awaitSurface(remainingMs()) }
+        runCatching { finishAudio(remainingMs()) }
+
+        // Phase 3: end the projection and foreground service after capture has stopped.
         runCatching { stopProjection() }
         runCatching { stopForegroundService() }
         notifyStopped()
         return true
+    }
+
+    companion object {
+        const val DEFAULT_TEARDOWN_DEADLINE_MS = 250L
     }
 }
 
@@ -62,7 +81,8 @@ class ScreenCaptureService : Service() {
             microphone: Boolean,
             notificationText: String? = null,
             onProjectionReady: ((MediaProjection) -> Unit)? = null,
-            onBeforeProjectionStop: (() -> Unit)? = null,
+            onSignalAudioStop: (() -> Unit)? = null,
+            onFinishAudioStop: ((Long) -> Unit)? = null,
             onContentVisibilityChanged: ((Boolean) -> Unit)? = null,
             onStopped: (String) -> Unit,
         ) {
@@ -70,7 +90,8 @@ class ScreenCaptureService : Service() {
             require(width > 0 && height > 0 && densityDpi > 0)
             teardown = ScreenCaptureTeardown()
             stopped = onStopped
-            beforeProjectionStop = onBeforeProjectionStop
+            signalAudioStopHook = onSignalAudioStop
+            finishAudioStopHook = onFinishAudioStop
             contentVisibilityListener = onContentVisibilityChanged
             outputWidth = width
             outputHeight = height
@@ -127,7 +148,8 @@ class ScreenCaptureService : Service() {
     private var display: VirtualDisplay? = null
     private var captureSurface: ScreenCaptureSurface? = null
     private var stopped: ((String) -> Unit)? = null
-    private var beforeProjectionStop: (() -> Unit)? = null
+    private var signalAudioStopHook: (() -> Unit)? = null
+    private var finishAudioStopHook: ((Long) -> Unit)? = null
     private var contentVisibilityListener: ((Boolean) -> Unit)? = null
     private var outputWidth: Int = 0
     private var outputHeight: Int = 0
@@ -245,20 +267,29 @@ class ScreenCaptureService : Service() {
     private fun finishCapture(reason: String?) {
         val callback = stopped
         stopped = null
-        val releaseAudioHook = beforeProjectionStop
-        beforeProjectionStop = null
+        val signalAudioHook = signalAudioStopHook
+        signalAudioStopHook = null
+        val finishAudioHook = finishAudioStopHook
+        finishAudioStopHook = null
         contentVisibilityListener = null
+        val surface = captureSurface
+        captureSurface = null
         teardown.runOnce(
             releaseDisplay = {
                 display?.release()
                 display = null
             },
-            releaseSurface = {
-                captureSurface?.release()
-                captureSurface = null
+            signalSurface = {
+                surface?.beginRelease()
             },
-            releaseAudio = {
-                releaseAudioHook?.invoke()
+            signalAudio = {
+                signalAudioHook?.invoke()
+            },
+            awaitSurface = { remainingMs ->
+                surface?.awaitRelease(remainingMs)
+            },
+            finishAudio = { remainingMs ->
+                finishAudioHook?.invoke(remainingMs)
             },
             stopProjection = {
                 val capture = projection

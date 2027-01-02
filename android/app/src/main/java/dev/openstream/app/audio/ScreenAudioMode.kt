@@ -129,6 +129,41 @@ internal object ScreenAudioPolicy {
         }
     }
 
+    /**
+     * Computes what camera [micMuted] should become after a screen share ends.
+     *
+     * - Picking [ScreenAudioMode.MUTED] carries mute over so ending the share never
+     *   silently re-enables a microphone the user muted during the share.
+     * - Picking [ScreenAudioMode.MICROPHONE] or [ScreenAudioMode.BOTH] explicitly enables
+     *   the microphone (`false`).
+     * - Picking [ScreenAudioMode.APP_AUDIO] is not a microphone mute/unmute, so it preserves
+     *   [currentMicMuted] (neither muting an unmuted mic nor turning on a pre-muted mic).
+     */
+    fun postShareMicMutedForMode(
+        currentMicMuted: Boolean,
+        chosenMode: ScreenAudioMode,
+    ): Boolean = when (chosenMode) {
+        ScreenAudioMode.MUTED -> true
+        ScreenAudioMode.MICROPHONE, ScreenAudioMode.BOTH -> false
+        ScreenAudioMode.APP_AUDIO -> currentMicMuted
+    }
+
+    /**
+     * Updates the post-share camera [micMuted] state when the user taps the Mute toggle
+     * during a share. Muting always carries over (`true`); unmuting clears mute if the
+     * restored mode uses the microphone, or restores [micMutedBeforeShare] if unmuting
+     * back to [ScreenAudioMode.APP_AUDIO] so a pre-muted microphone is not turned on.
+     */
+    fun postShareMicMutedForMuteToggle(
+        micMutedBeforeShare: Boolean,
+        restoredMode: ScreenAudioMode,
+        muteOn: Boolean,
+    ): Boolean = when {
+        muteOn -> true
+        restoredMode.usesMicrophone -> false
+        else -> micMutedBeforeShare
+    }
+
     fun inputLabel(resolved: ResolvedScreenAudio, hasRecordAudioPermission: Boolean): String =
         when {
             !hasRecordAudioPermission && resolved.notice != null -> "No audio (permission)"

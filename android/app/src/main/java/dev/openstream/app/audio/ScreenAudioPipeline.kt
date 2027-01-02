@@ -110,11 +110,13 @@ internal class ScreenAudioPipeline(
                 nextGeneration
             }
 
-            captureThread = Thread({
-                runCaptureLoop(encoder, processor, generation)
-            }, "OpenStreamScreenAudio").apply {
-                isDaemon = true
-                start()
+            synchronized(inputLock) {
+                captureThread = Thread({
+                    runCaptureLoop(encoder, processor, generation)
+                }, "OpenStreamScreenAudio").apply {
+                    isDaemon = true
+                    start()
+                }
             }
         } catch (error: Throwable) {
             stop()
@@ -122,33 +124,75 @@ internal class ScreenAudioPipeline(
         }
     }
 
-    fun stop() = synchronized(lifecycleLock) {
+    /**
+     * Phase 1 of teardown (non-blocking): invalidates the capture generation, stops active
+     * mic and app AudioRecords so blocking reads return immediately, and interrupts both
+     * the mixer loop and the playback capture reader concurrently.
+     */
+    fun beginStop() {
         synchronized(deliveryLock) {
             captureGeneration += 1
         }
         meter = null
+        val routing: AudioRouting?
+        val recorder: AudioRecord?
+        val playback: AppPlaybackAudioCapture?
+        val capture: Thread?
+        synchronized(inputLock) {
+            routing = micRouting
+            micRouting = null
+            recorder = micRecord
+            playback = appCapture
+            capture = captureThread
+        }
+        runCatching { routing?.close() }
+        runCatching { recorder?.stop() }
+        runCatching { playback?.beginStop() }
+        capture?.interrupt()
+    }
+
+    /**
+     * Phase 2 of teardown: waits for audio threads up to [remainingMs] (shared deadline),
+     * then releases mic AudioRecord, app AudioRecord, and AAC MediaCodec.
+     */
+    fun finishStop(remainingMs: Long) = synchronized(lifecycleLock) {
+        val deadlineNs = System.nanoTime() + remainingMs.coerceAtLeast(0L) * 1_000_000L
+        beginStop()
         if (prefListenerRegistered) {
             runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefListener) }
             prefListenerRegistered = false
         }
-        stopActiveInputsLocked()
 
-        val capture = captureThread
+        val capture = synchronized(inputLock) {
+            val t = captureThread
+            captureThread = null
+            t
+        }
         if (capture != null && capture !== Thread.currentThread()) {
             capture.interrupt()
-            runCatching { capture.join(CAPTURE_THREAD_JOIN_TIMEOUT_MS) }
-                .onFailure { Thread.currentThread().interrupt() }
+            val joinMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+            if (joinMs > 0L) {
+                runCatching { capture.join(joinMs) }
+                    .onFailure { Thread.currentThread().interrupt() }
+            }
             if (capture.isAlive) {
-                Log.w(TAG, "Screen audio capture thread still alive after timeout; releasing codec")
+                Log.w(TAG, "Screen audio capture thread still alive after deadline; releasing resources")
             }
         }
-        captureThread = null
-        stopActiveInputsLocked()
+
+        val appRemainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+        closeMicrophoneLocked()
+        closeAppCaptureLocked(appRemainingMs)
 
         val encoder = codec
         codec = null
         runCatching { encoder?.stop() }
         runCatching { encoder?.release() }
+    }
+
+    fun stop(timeoutMs: Long = CAPTURE_THREAD_JOIN_TIMEOUT_MS) {
+        beginStop()
+        finishStop(timeoutMs)
     }
 
     private fun runCaptureLoop(encoder: MediaCodec, processor: PcmProcessor, generation: Long) {
@@ -186,11 +230,11 @@ internal class ScreenAudioPipeline(
                 )
 
                 var runtimeNotice = resolved.notice
-                val activeMic = reconcileMicrophone(resolved.captureMic && !micUnavailable, processor) { reason ->
+                val activeMic = reconcileMicrophone(generation, resolved.captureMic && !micUnavailable, processor) { reason ->
                     micUnavailable = true
                     runtimeNotice = reason
                 }
-                val activeApp = reconcileAppAudio(resolved.captureAppAudio) { reason ->
+                val activeApp = reconcileAppAudio(generation, resolved.captureAppAudio) { reason ->
                     playbackCaptureRefused = true
                     runtimeNotice = reason
                 }
@@ -331,11 +375,12 @@ internal class ScreenAudioPipeline(
     }
 
     private fun reconcileMicrophone(
+        generation: Long,
         wantsMic: Boolean,
         processor: PcmProcessor,
         onWarning: (String) -> Unit,
     ): AudioRecord? {
-        if (!wantsMic) {
+        if (!wantsMic || captureGeneration != generation) {
             if (micRecord != null) closeMicrophoneLocked()
             return null
         }
@@ -354,8 +399,16 @@ internal class ScreenAudioPipeline(
             check(minBufferSize > 0) { "AudioRecord unsupported for $sampleRate Hz / $channelCount ch" }
             val bufferSize = max(minBufferSize, bytesForDurationMs(MAX_CAPTURE_BUFFER_MS))
             val recorder = createMicRecorder(channelConfig, bufferSize)
+            if (captureGeneration != generation) {
+                runCatching { recorder.release() }
+                return null
+            }
             val routing = AudioRouting(context, recorder, processor)
             synchronized(inputLock) {
+                if (captureGeneration != generation) {
+                    runCatching { recorder.release() }
+                    return null
+                }
                 micRecord = recorder
                 micRouting = routing
             }
@@ -371,10 +424,11 @@ internal class ScreenAudioPipeline(
     }
 
     private fun reconcileAppAudio(
+        generation: Long,
         wantsAppAudio: Boolean,
         onRefused: (String) -> Unit,
     ): AppPlaybackAudioCapture? {
-        if (!wantsAppAudio) {
+        if (!wantsAppAudio || captureGeneration != generation) {
             if (appCapture != null) closeAppCaptureLocked()
             return null
         }
@@ -392,6 +446,9 @@ internal class ScreenAudioPipeline(
                 },
             )
             synchronized(inputLock) {
+                if (captureGeneration != generation) {
+                    return null
+                }
                 appCapture = capture
             }
             capture.start()
@@ -409,9 +466,9 @@ internal class ScreenAudioPipeline(
         }
     }
 
-    private fun stopActiveInputsLocked() {
+    private fun stopActiveInputsLocked(appRemainingMs: Long = 100L) {
         closeMicrophoneLocked()
-        closeAppCaptureLocked()
+        closeAppCaptureLocked(appRemainingMs)
     }
 
     private fun closeMicrophoneLocked() {
@@ -428,13 +485,16 @@ internal class ScreenAudioPipeline(
         runCatching { recorder?.release() }
     }
 
-    private fun closeAppCaptureLocked() {
+    private fun closeAppCaptureLocked(remainingMs: Long = 100L) {
         val capture: AppPlaybackAudioCapture?
         synchronized(inputLock) {
             capture = appCapture
             appCapture = null
         }
-        runCatching { capture?.stop() }
+        runCatching {
+            capture?.beginStop()
+            capture?.finishStop(remainingMs)
+        }
     }
 
     private fun syncProcessorEffects(micActive: Boolean = micRecord != null) {
@@ -610,6 +670,6 @@ internal class ScreenAudioPipeline(
         private const val AAC_LC_FRAME_SAMPLES = 1024
         private const val MAX_CAPTURE_BUFFER_MS = 80
         private const val TIMESTAMP_POLL_INTERVAL_FRAMES = 24
-        private const val CAPTURE_THREAD_JOIN_TIMEOUT_MS = 500L
+        private const val CAPTURE_THREAD_JOIN_TIMEOUT_MS = 250L
     }
 }

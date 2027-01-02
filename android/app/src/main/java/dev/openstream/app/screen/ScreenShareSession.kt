@@ -17,8 +17,9 @@ import dev.openstream.app.stream.StreamConfig
 import java.util.Locale
 
 /**
- * Coordinates screen-share audio mode, ScreenAudioPipeline lifecycle, content visibility,
- * and plain privacy status/notification updates so MainActivity stays small.
+ * Coordinates screen-share audio mode, ScreenAudioPipeline lifecycle, post-share mute
+ * persistence, content visibility, and plain privacy status/notification updates so
+ * MainActivity stays small.
  */
 internal class ScreenShareSession(
     context: Context,
@@ -35,6 +36,8 @@ internal class ScreenShareSession(
     @Volatile var requestedMode: ScreenAudioMode = ScreenAudioMode.MICROPHONE
         private set
     @Volatile private var lastNonMutedMode: ScreenAudioMode = ScreenAudioMode.MICROPHONE
+    @Volatile private var micMutedBeforeShare: Boolean = false
+    @Volatile private var carryPostShareMicMuted: Boolean = false
     @Volatile var contentVisible: Boolean = true
         private set
     @Volatile private var runtimeWarning: String? = null
@@ -50,10 +53,15 @@ internal class ScreenShareSession(
     fun defaultStartMode(micEnabledInSettings: Boolean, micMuted: Boolean): ScreenAudioMode =
         ScreenAudioPolicy.defaultModeForNewShare(micEnabledInSettings, micMuted)
 
-    fun prepareStart(chosenMode: ScreenAudioMode) {
+    fun prepareStart(chosenMode: ScreenAudioMode, micMutedBeforeShare: Boolean) {
         synchronized(lock) {
+            this.micMutedBeforeShare = micMutedBeforeShare
             requestedMode = chosenMode
             lastNonMutedMode = if (chosenMode != ScreenAudioMode.MUTED) chosenMode else ScreenAudioMode.MICROPHONE
+            carryPostShareMicMuted = ScreenAudioPolicy.postShareMicMutedForMode(
+                currentMicMuted = micMutedBeforeShare,
+                chosenMode = chosenMode,
+            )
             contentVisible = true
             runtimeWarning = null
         }
@@ -100,10 +108,12 @@ internal class ScreenShareSession(
             },
             onEncodedAccessUnit = onEncodedAccessUnit,
         )
-        synchronized(lock) {
-            pipeline?.stop()
+        val previous = synchronized(lock) {
+            val old = pipeline
             pipeline = audioPipeline
+            old
         }
+        runCatching { previous?.stop() }
         try {
             audioPipeline.start()
             pushNotificationAndUi()
@@ -123,6 +133,10 @@ internal class ScreenShareSession(
             if (nextMode != ScreenAudioMode.MUTED) {
                 lastNonMutedMode = nextMode
             }
+            carryPostShareMicMuted = ScreenAudioPolicy.postShareMicMutedForMode(
+                currentMicMuted = carryPostShareMicMuted,
+                chosenMode = nextMode,
+            )
             runtimeWarning = null
         }
         val resolved = resolveCurrent()
@@ -139,15 +153,34 @@ internal class ScreenShareSession(
     }
 
     fun setMuted(muteOn: Boolean) {
-        val (nextMode, remembered) = ScreenAudioPolicy.toggleMute(
-            current = requestedMode,
-            lastNonMuted = lastNonMutedMode,
-            muteOn = muteOn,
-        )
+        val nextMode: ScreenAudioMode
         synchronized(lock) {
+            val (toggled, remembered) = ScreenAudioPolicy.toggleMute(
+                current = requestedMode,
+                lastNonMuted = lastNonMutedMode,
+                muteOn = muteOn,
+            )
+            nextMode = toggled
             lastNonMutedMode = remembered
+            requestedMode = nextMode
+            carryPostShareMicMuted = ScreenAudioPolicy.postShareMicMutedForMuteToggle(
+                micMutedBeforeShare = micMutedBeforeShare,
+                restoredMode = nextMode,
+                muteOn = muteOn,
+            )
+            runtimeWarning = null
         }
-        setModeLive(nextMode)
+        val resolved = resolveCurrent()
+        if (nextMode != ScreenAudioMode.MUTED && !hasRecordAudioPermission()) {
+            setWarningAndNotify(ScreenAudioPolicy.NOTICE_PERMISSION_DENIED, toast = true)
+            return
+        }
+        pipeline?.setMode(nextMode)
+        if (resolved.notice != null) {
+            setWarningAndNotify(resolved.notice, toast = true)
+        } else {
+            pushNotificationAndUi()
+        }
     }
 
     fun onContentVisibilityChanged(visible: Boolean) {
@@ -155,15 +188,32 @@ internal class ScreenShareSession(
         pushNotificationAndUi()
     }
 
-    fun releaseAudio() {
+    /** Phase 1 of shared-deadline teardown: non-blocking stop signal to audio threads. */
+    fun signalAudioStop() {
+        val active = synchronized(lock) { pipeline }
+        runCatching { active?.beginStop() }
+    }
+
+    /** Phase 2 of shared-deadline teardown: joins within [remainingMs] and releases recorders/codec. */
+    fun finishAudioStop(remainingMs: Long) {
         val active = synchronized(lock) {
             val current = pipeline
             pipeline = null
             current
         }
-        runCatching { active?.stop() }
+        runCatching { active?.finishStop(remainingMs) }
         onAudioSilenceChanged(false)
     }
+
+    fun releaseAudio() {
+        signalAudioStop()
+        finishAudioStop(ScreenCaptureTeardown.DEFAULT_TEARDOWN_DEADLINE_MS)
+    }
+
+    /**
+     * Returns the camera [micMuted] state to carry back after the share ends.
+     */
+    fun postShareMicMuted(): Boolean = synchronized(lock) { carryPostShareMicMuted }
 
     fun reset() {
         releaseAudio()

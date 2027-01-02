@@ -31,7 +31,8 @@ class ScreenCaptureController(context: Context) {
         microphone: Boolean,
         notificationText: String? = null,
         onProjectionReady: ((MediaProjection) -> Unit)? = null,
-        onBeforeProjectionStop: (() -> Unit)? = null,
+        onSignalAudioStop: (() -> Unit)? = null,
+        onFinishAudioStop: ((Long) -> Unit)? = null,
         onContentVisibilityChanged: ((Boolean) -> Unit)? = null,
         onStopped: (String) -> Unit,
     ) {
@@ -59,7 +60,8 @@ class ScreenCaptureController(context: Context) {
                     microphone = microphone,
                     notificationText = notificationText,
                     onProjectionReady = onProjectionReady,
-                    onBeforeProjectionStop = onBeforeProjectionStop,
+                    onSignalAudioStop = onSignalAudioStop,
+                    onFinishAudioStop = onFinishAudioStop,
                     onContentVisibilityChanged = onContentVisibilityChanged,
                 ) { reason ->
                     stop()
