@@ -27,6 +27,7 @@ Most Android phone-camera tools cap free users at 480p, charge $40/year for manu
 - **No virtual webcam middleman.** Android encodes hardware H.264/HEVC + AAC into MPEG-TS over SRT 1.5.7, and the native OBS plugin decodes it directly with FFmpeg.
 - **Multi-cam first.** Add multiple OpenStream sources in OBS, bind discovered phones, and control lenses, zoom, torch, ISO, shutter, focus, and white balance from a native Qt6 dock.
 - **Local only.** Runs over your LAN, a hotspot, or verified USB tethering. No accounts, no cloud relays, no watermarks.
+- **No tracking.** OpenStream asks once whether it may add you to a [public user count](usage-counter/README.md). It is off unless you say yes, and there is no ID.
 
 ---
 
@@ -117,6 +118,7 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 - [x] **All cameras** tab: state, connection, bitrate, round trip, loss, battery, and temperature for every phone, with Connect all and Disconnect all
 - [x] Shared Wi-Fi limit split between wireless phones. USB phones are exempt
 - [x] Update notice in the dock and the app. It asks GitHub once a day, sends nothing about you or your devices, and can be turned off
+- [x] [Public user count](usage-counter/README.md), only for people who choose to be counted. No ID is created or sent
 - [x] Native FFmpeg decode directly in OBS (no virtual webcam)
 - [x] Live OBS timestamp re-anchoring (`MediaClock::reanchor`) to avoid stale-frame freezes after reconnects
 

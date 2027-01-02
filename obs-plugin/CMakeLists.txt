@@ -269,7 +269,7 @@ if (WIN32 OR (UNIX AND NOT APPLE))
         )
     endif()
     target_sources(openstream-obs PRIVATE src/openstream-dock.cpp src/camera-overview.cpp
-        src/update-notice.cpp src/obs-automation.cpp)
+        src/update-notice.cpp src/user-count.cpp src/https-request.cpp src/obs-automation.cpp)
     target_link_libraries(openstream-obs PRIVATE Qt6::Widgets ${OBS_FRONTEND_LIBRARY})
 endif()
 
@@ -325,11 +325,19 @@ if (BUILD_TESTING AND UNIX AND NOT APPLE)
     add_test(NAME openstream-camera-overview-tests COMMAND openstream-camera-overview-tests)
     set_tests_properties(openstream-camera-overview-tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+    # The test replaces https_request, so it never touches the network.
+    add_executable(openstream-user-count-tests tests/test_user_count.cpp src/user-count.cpp)
+    target_include_directories(openstream-user-count-tests PRIVATE src)
+    target_link_libraries(openstream-user-count-tests PRIVATE Qt6::Widgets Threads::Threads)
+    target_compile_definitions(openstream-user-count-tests PRIVATE OPENSTREAM_VERSION="${OPENSTREAM_VERSION}")
+    add_test(NAME openstream-user-count-tests COMMAND openstream-user-count-tests)
+    set_tests_properties(openstream-user-count-tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
     add_executable(openstream-dock-tests
         tests/test_openstream_dock.cpp
         src/openstream-dock.cpp
         src/camera-overview.cpp
-        src/update-notice.cpp)
+        src/update-notice.cpp src/user-count.cpp src/https-request.cpp)
     target_include_directories(openstream-dock-tests PRIVATE src ${_plugin_includes})
     target_link_libraries(openstream-dock-tests PRIVATE Qt6::Widgets)
     target_compile_definitions(openstream-dock-tests PRIVATE OPENSTREAM_VERSION="${OPENSTREAM_VERSION}")

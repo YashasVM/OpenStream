@@ -98,6 +98,7 @@ import dev.openstream.app.stream.ConnectionTarget
 import dev.openstream.app.stream.StreamConfig
 import dev.openstream.app.stream.SrtStreamClient
 import dev.openstream.app.stream.VideoQuality
+import dev.openstream.app.count.UserCount
 import dev.openstream.app.update.UpdateCheck
 import dev.openstream.app.stream.ReceiverCapabilities
 import dev.openstream.app.network.MultiPathNetworkMonitor
@@ -377,6 +378,8 @@ class MainActivity : Activity() {
         setupGestureDetector()
 
         val retained = MicOnlyService.takeRetainedSession()
+        // Not while something else wants an answer, such as a connection link.
+        if (savedInstanceState == null && retained == null && intent?.data == null) UserCount.askIfReady(this)
         if (retained != null) {
             currentPort = retained.currentPort
             streamConfig = retained.streamConfig
@@ -3824,6 +3827,7 @@ class MainActivity : Activity() {
         renegotiatingUntilMs = 0L
         if (liveSinceMs == 0L) {
             liveSinceMs = SystemClock.elapsedRealtime()
+            UserCount.streamStarted(this)
             deck.haptics.play(Haptics.Effect.Confirm)
             window.decorView.announceForAccessibility(getString(R.string.status_streaming, targetName))
             if (sheet == DeckSheet.Adjust) sheet = DeckSheet.None
