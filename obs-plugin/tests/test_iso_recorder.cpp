@@ -1444,9 +1444,9 @@ void test_mid_stream_portrait_orientation_segment_split() {
     EncodedSegment seg_land;
     EncodedSegment seg_port;
     EncodedSegment seg_land2;
-    check(encode_segment(AV_CODEC_ID_H264, 640, 360, 20, 0, &seg_land));
-    check(encode_segment(AV_CODEC_ID_H264, 360, 640, 20, 60000, &seg_port));
-    check(encode_segment(AV_CODEC_ID_H264, 640, 360, 20, 120000, &seg_land2));
+    check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 20, 10, 90000, &seg_land));
+    check(encode_annexb_av(AV_CODEC_ID_H264, 360, 640, 20, 10, 90000 + 20 * 3000, &seg_port));
+    check(encode_annexb_av(AV_CODEC_ID_H264, 640, 360, 20, 10, 90000 + 40 * 3000, &seg_land2));
 
     AVFormatContext *tmpl_ctx = avformat_alloc_context();
     AVStream *vs = avformat_new_stream(tmpl_ctx, nullptr);
