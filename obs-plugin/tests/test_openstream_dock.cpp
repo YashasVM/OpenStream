@@ -136,6 +136,10 @@ void obs_frontend_remove_event_callback(obs_frontend_event_cb, void *) { g_front
 obs_source_t *obs_frontend_get_current_scene(void) { return &g_scene; }
 obs_source_t *obs_frontend_get_current_preview_scene(void) { return nullptr; }
 bool obs_frontend_preview_program_mode_active(void) { return false; }
+void obs_frontend_get_scenes(struct obs_frontend_source_list *list) {
+  if (list) list->sources = {};
+}
+char *obs_frontend_get_current_scene_collection(void) { return nullptr; }
 char *obs_frontend_get_current_record_output_path(void) { return nullptr; }
 void obs_frontend_open_source_properties(obs_source_t *) {}
 }
@@ -187,6 +191,10 @@ bool openstream_camera_preview_frame(obs_source_t *s, int *w, int *h,
 }
 QFuture<QJsonObject> openstream_capture_preset(obs_source_t *) { return {}; }
 std::optional<QFuture<camera_presets::ApplyResult>> openstream_apply_preset(
+    obs_source_t *, const QJsonObject &, camera_presets::Scope, camera_presets::Generation::Ticket) {
+  return std::nullopt;
+}
+std::optional<QFuture<camera_presets::ApplyReport>> openstream_apply_preset_detailed(
     obs_source_t *, const QJsonObject &, camera_presets::Scope, camera_presets::Generation::Ticket) {
   return std::nullopt;
 }
