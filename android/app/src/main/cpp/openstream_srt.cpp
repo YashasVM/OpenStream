@@ -23,6 +23,7 @@
 
 #if OPENSTREAM_HAVE_LIBSRT
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netdb.h>
 #include <net/if.h>
 #include <netinet/tcp.h>
@@ -1267,14 +1268,17 @@ class NativeSender {
         continue;
       }
 
-      timeval hsTimeout{};
-      hsTimeout.tv_sec = 2;
-      setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &hsTimeout, sizeof(hsTimeout));
-      setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &hsTimeout, sizeof(hsTimeout));
+      timeval hsSlice{};
+      hsSlice.tv_sec = 0;
+      hsSlice.tv_usec = 100 * 1000;
+      setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &hsSlice, sizeof(hsSlice));
+      timeval hsSendTimeout{};
+      hsSendTimeout.tv_sec = 1;
+      setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &hsSendTimeout, sizeof(hsSendTimeout));
 #ifdef TCP_NODELAY
       setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
 #endif
-      if (!verifyAdbHandshake(client, expectedToken)) {
+      if (!verifyAdbHandshake(client, expectedToken, expectedLifecycleGeneration)) {
         static constexpr uint8_t kRejectReply[4] = {'E', 'R', 1, 1};
         sendAllTcp(client, kRejectReply, sizeof(kRejectReply));
         ::close(client);
@@ -2255,12 +2259,25 @@ class NativeSender {
     return true;
   }
 
-  static bool recvExactTcp(int fd, uint8_t *buf, size_t size) {
+  bool recvExactTcp(int fd,
+                    uint8_t *buf,
+                    size_t size,
+                    std::chrono::steady_clock::time_point deadline,
+                    uint64_t expectedLifecycleGeneration) {
     size_t got = 0;
     while (got < size) {
+      if (!isLifecycleCurrent(expectedLifecycleGeneration)) return false;
+      if (std::chrono::steady_clock::now() >= deadline) return false;
       const ssize_t n = ::recv(fd, buf + got, size - got, 0);
-      if (n <= 0) return false;
-      got += static_cast<size_t>(n);
+      if (n > 0) {
+        got += static_cast<size_t>(n);
+        continue;
+      }
+      if (n == 0) return false;
+#if defined(EINTR) && defined(EAGAIN)
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+#endif
+      return false;
     }
     return true;
   }
@@ -2274,22 +2291,36 @@ class NativeSender {
     size_t sent = 0;
     while (sent < size) {
       const ssize_t n = ::send(fd, buf + sent, size - sent, kFlags);
-      if (n <= 0) return false;
-      sent += static_cast<size_t>(n);
+      if (n > 0) {
+        sent += static_cast<size_t>(n);
+        continue;
+      }
+#ifdef EINTR
+      if (n < 0 && errno == EINTR) continue;
+#endif
+      return false;
     }
     return true;
   }
 
-  static bool verifyAdbHandshake(int fd, const std::string &expectedToken) {
+  bool verifyAdbHandshake(int fd,
+                          const std::string &expectedToken,
+                          uint64_t expectedLifecycleGeneration) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     uint8_t header[10] = {};
-    if (!recvExactTcp(fd, header, sizeof(header))) return false;
+    if (!recvExactTcp(fd, header, sizeof(header), deadline, expectedLifecycleGeneration)) {
+      return false;
+    }
     static constexpr uint8_t kMagic[6] = {'O', 'S', 'A', 'D', 'B', '1'};
     if (std::memcmp(header, kMagic, sizeof(kMagic)) != 0 || header[6] != 1) return false;
     const uint16_t tokenLen =
         static_cast<uint16_t>((static_cast<uint16_t>(header[8]) << 8u) | header[9]);
     if (tokenLen < 32 || tokenLen > 256) return false;
     std::string token(tokenLen, '\0');
-    if (!recvExactTcp(fd, reinterpret_cast<uint8_t *>(token.data()), tokenLen)) return false;
+    if (!recvExactTcp(fd, reinterpret_cast<uint8_t *>(token.data()), tokenLen,
+                      deadline, expectedLifecycleGeneration)) {
+      return false;
+    }
     if (token.size() != expectedToken.size()) return false;
     uint8_t diff = 0;
     for (size_t i = 0; i < token.size(); ++i) {

@@ -41,8 +41,11 @@ bool openstream_set_camera_label(obs_source_t *source, const char *label);
 // {"id","name","usb","wifi","hotspot","busy","match"} objects, where
 // "match" means the phone is reachable over the source's chosen transport.
 const char *openstream_camera_phones_json(obs_source_t *source);
-// Connection transport: "auto" (USB first, Wi-Fi backup), "usb" or "wifi".
+// Connection transport: "auto" (USB first, Wi-Fi backup), "usb", "usb_adb" or "wifi".
 bool openstream_set_camera_transport(obs_source_t *source, const char *transport);
+// Per-computer ADB executable path (stored in QSettings, never in scene settings).
+std::string openstream_get_adb_path();
+bool openstream_set_adb_path(const char *path);
 struct OpenStreamConnectionStatus {
   bool enabled = false;
   bool receiving = false;

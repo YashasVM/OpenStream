@@ -35,6 +35,7 @@
 #include "control-json.hpp"
 #include <QJsonArray>
 #include <QPromise>
+#include <QSettings>
 #include "network-routes.hpp"
 #include "discovery-network.hpp"
 #include "socket-send.hpp"
@@ -168,13 +169,11 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   std::string slot_label;
   std::string selected_phone_id;
   std::string connection_transport;
-  std::string adb_path;
   std::string adb_serial;
   {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
     srt_url = ctx->srt_url;
     connection_transport = ctx->connection_transport;
-    adb_path = ctx->adb_path;
     adb_serial = ctx->adb_serial;
     listener_port = ctx->listener_port;
     hardware_decode = ctx->hardware_decode;
@@ -201,7 +200,6 @@ void openstream_start_worker(OpenStreamSource *ctx) {
       ctx->active_slot_label == slot_label &&
       ctx->active_selected_phone_id == selected_phone_id &&
       ctx->active_connection_transport == connection_transport &&
-      ctx->active_adb_path == adb_path &&
       ctx->active_adb_serial == adb_serial;
   if (same_active_config && ctx->listener_running.load() && ctx->worker.joinable() &&
       !ctx->stop_requested.load()) {
@@ -220,7 +218,6 @@ void openstream_start_worker(OpenStreamSource *ctx) {
   ctx->active_slot_label = slot_label;
   ctx->active_selected_phone_id = selected_phone_id;
   ctx->active_connection_transport = connection_transport;
-  ctx->active_adb_path = adb_path;
   ctx->active_adb_serial = adb_serial;
   ctx->clock_sync_generation.fetch_add(1, std::memory_order_acq_rel);
   ctx->clock_synced.store(false, std::memory_order_release);
@@ -252,6 +249,7 @@ void openstream_update(void *data, obs_data_t *settings) {
   bool audio_only_changed = false;
   bool next_audio_only = false;
   bool previous_audio_only = false;
+  int adb_transition = 0;  // +1 acquire, -1 release (executed outside settings_mutex)
   std::optional<PhoneDevice> active_phone_for_mic;
   {
     std::lock_guard<std::mutex> lock(ctx->settings_mutex);
@@ -303,19 +301,15 @@ void openstream_update(void *data, obs_data_t *settings) {
         (selected_phone && selected_phone[0] != '\0') ? selected_phone : PhoneDiscoveryReceiver::kAutoPhoneId;
     ctx->connection_transport =
         normalize_transport(obs_data_get_string(settings, "connection_transport"));
-    const char *adb_path_raw = obs_data_get_string(settings, "adb_path");
-    ctx->adb_path = adb_path_raw ? adb_path_raw : "";
     const char *adb_serial_raw = obs_data_get_string(settings, "adb_serial");
     ctx->adb_serial = adb_serial_raw ? adb_serial_raw : "";
     const bool want_adb = ctx->connection_transport == kTransportUsbAdb;
     if (want_adb && !ctx->adb_discovery_acquired) {
-      AdbPhoneDiscovery().acquire(ctx->adb_path, ctx->adb_serial);
       ctx->adb_discovery_acquired = true;
-    } else if (want_adb) {
-      AdbPhoneDiscovery().update_config(ctx->adb_path);
+      adb_transition = 1;
     } else if (!want_adb && ctx->adb_discovery_acquired) {
-      AdbPhoneDiscovery().release();
       ctx->adb_discovery_acquired = false;
+      adb_transition = -1;
     }
     const char *profile_raw = obs_data_get_string(settings, "stream_profile");
     next_audio_only = (profile_raw && std::string(profile_raw) == "audio_only");
@@ -365,6 +359,11 @@ void openstream_update(void *data, obs_data_t *settings) {
     obs_data_set_string(settings, "pairing_hint", ctx->pairing_hint.c_str());
     obs_data_set_string(settings, "pairing_url", pairing_url.c_str());
     should_start = ctx->enabled;
+  }
+  if (adb_transition > 0) {
+    AdbPhoneDiscovery().acquire();
+  } else if (adb_transition < 0) {
+    AdbPhoneDiscovery().release();
   }
   if (audio_only_changed && active_phone_for_mic.has_value()) {
     const std::string host = active_phone_for_mic->host;
@@ -508,7 +507,6 @@ void openstream_defaults(obs_data_t *settings) {
   obs_data_set_default_string(settings, "srt_url", "shin:auto");
   obs_data_set_default_string(settings, "selected_phone_id", PhoneDiscoveryReceiver::kAutoPhoneId);
   obs_data_set_default_string(settings, "connection_transport", kTransportAuto);
-  obs_data_set_default_string(settings, "adb_path", "");
   obs_data_set_default_string(settings, "adb_serial", "");
   obs_data_set_default_string(settings, "stream_profile", "video");
   obs_data_set_default_string(settings, "phone_target_hint", "Open OpenStream on your phone to pair");
@@ -591,12 +589,6 @@ obs_properties_t *openstream_properties(void *data) {
       "USB needs a USB data cable and USB tethering turned on in Android Settings. "
       "USB (ADB) uses a USB data cable with USB debugging enabled instead of USB tethering. "
       "Automatic uses USB tethering when available and falls back to Wi-Fi.");
-
-  obs_property_t *adb_path_prop = obs_properties_add_text(
-      slot_group, "adb_path", "ADB executable path (optional)", OBS_TEXT_DEFAULT);
-  obs_property_set_long_description(
-      adb_path_prop,
-      "Leave blank to find adb on PATH or standard Android SDK locations. Only used when Connect over is USB (ADB).");
 
   obs_property_t *adb_serial_prop = obs_properties_add_text(
       slot_group, "adb_serial", "USB ADB device serial (optional)", OBS_TEXT_DEFAULT);
@@ -1126,6 +1118,14 @@ bool openstream_set_camera_transport(obs_source_t *source, const char *transport
     obs_data_release(settings);
     return true;
   });
+}
+
+std::string openstream_get_adb_path() {
+  return AdbPhoneDiscovery::configured_adb_path();
+}
+
+bool openstream_set_adb_path(const char *path) {
+  return AdbPhoneDiscovery::set_configured_adb_path(path ? path : "");
 }
 
 bool openstream_set_camera_label(obs_source_t *source, const char *label) {

@@ -76,20 +76,28 @@ AdbSelectionOutcome select_adb_usb_device(const std::vector<AdbDeviceEntry> &ent
 struct CommandResult {
   bool launched = false;
   bool timed_out = false;
+  bool cancelled = false;
   int exit_code = -1;
   std::string stdout_text;
   std::string stderr_text;
 };
 
-// Locates the adb binary: configured_path -> PATH -> usual Android SDK locations.
-// Returns empty string if not found.
+// Validates that [path] is an absolute local path (no UNC, no relative path)
+// whose filename is `adb` (Linux) or `adb.exe` (Windows).
+bool is_valid_adb_executable_path(std::string_view path);
+
+// Locates the adb binary: validated configured_path -> absolute PATH entries ->
+// usual Android SDK locations. Returns UTF-8 path or empty string if not found.
 std::string find_adb_executable(std::string_view configured_path);
 
 // Runs [executable] with [args] passed directly as an argv list (never via a
-// shell), with no console window on Windows, and bounded by [timeout_ms].
+// shell), with explicit handle/FD isolation (no inherited OBS sockets/files,
+// no console window on Windows), bounded by [timeout_ms], and abortable via
+// [cancel_flag].
 CommandResult run_adb_command(const std::string &executable,
                               const std::vector<std::string> &args,
-                              int timeout_ms = 3000);
+                              int timeout_ms = 3000,
+                              const std::atomic<bool> *cancel_flag = nullptr);
 
 // Tracks and cleans up ONLY the `adb forward` mappings created by this plugin.
 // Never invokes `adb kill-server` or `adb forward --remove-all`.
@@ -97,25 +105,41 @@ class AdbForwardManager {
  public:
   struct ForwardEntry {
     std::string serial;
+    std::string transport_id;
     int local_port = 0;
     int remote_port = 0;
   };
 
   using Runner = std::function<CommandResult(const std::string &,
-                                             const std::vector<std::string> &, int)>;
+                                             const std::vector<std::string> &,
+                                             int,
+                                             const std::atomic<bool> *)>;
 
   explicit AdbForwardManager(Runner runner = run_adb_command);
   ~AdbForwardManager();
 
-  // Ensures a `tcp:<local_port> -> tcp:<remote_port>` forward exists for [serial].
-  // Returns the local loopback port on success, or 0 on failure.
-  int ensure_forward(const std::string &adb_path, const std::string &serial, int remote_port);
+  // Checks `adb forward --list` and drops any cached entries that disappeared
+  // (e.g. after a quick unplug/replug or adb server restart).
+  void reconcile_with_forward_list(const std::string &adb_path,
+                                   const std::atomic<bool> *cancel_flag = nullptr);
+
+  // Ensures a `tcp:<local_port> -> tcp:<remote_port>` forward exists for [serial]
+  // with [transport_id]. Recreates if the transport_id changed. Returns local port or 0.
+  int ensure_forward(const std::string &adb_path,
+                     const std::string &serial,
+                     int remote_port,
+                     const std::string &transport_id = "",
+                     const std::atomic<bool> *cancel_flag = nullptr);
 
   // Removes all forwards this manager created for [serial].
-  void remove_forwards_for_serial(const std::string &adb_path, const std::string &serial);
+  void remove_forwards_for_serial(const std::string &adb_path,
+                                  const std::string &serial,
+                                  const std::atomic<bool> *cancel_flag = nullptr);
 
-  // Removes all forwards this manager created across all serials.
-  void remove_all_owned_forwards();
+  // Removes all forwards this manager created across all serials, bounded by
+  // [total_budget_ms] so shutdown never stalls.
+  void remove_all_owned_forwards(int total_budget_ms = 2000,
+                                 const std::atomic<bool> *cancel_flag = nullptr);
 
   std::vector<ForwardEntry> owned_forwards() const;
 

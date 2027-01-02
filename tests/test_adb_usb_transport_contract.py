@@ -50,13 +50,23 @@ class AdbUsbTransportContractTests(unittest.TestCase):
 
     def test_adb_subprocess_safety_and_forward_cleanup(self) -> None:
         obs_transport = read("obs-plugin/src/adb-transport.cpp")
+        source = obs_source()
 
-        # Direct exec with no console window on Windows and no shell invocation.
+        # Direct exec with handle/FD isolation, no console window on Windows, and no shell invocation.
         self.assertIn("CREATE_NO_WINDOW", obs_transport)
         self.assertIn("CreateProcessW", obs_transport)
+        self.assertIn("PROC_THREAD_ATTRIBUTE_HANDLE_LIST", obs_transport)
+        self.assertIn("PeekNamedPipe", obs_transport)
+        self.assertIn("pipe2(", obs_transport)
+        self.assertIn("SYS_close_range", obs_transport)
         self.assertIn("::execv(", obs_transport)
+        self.assertIn("is_valid_adb_executable_path", obs_transport)
+        self.assertIn("reconcile_with_forward_list", obs_transport)
         for forbidden in ("cmd.exe", "/bin/sh", "std::system(", "popen(", "kill-server", "--remove-all"):
             self.assertNotIn(forbidden, obs_transport)
+
+        # adb_path must NEVER be read from scene/source settings.
+        self.assertNotIn('obs_data_get_string(settings, "adb_path")', source)
 
         # Removes only owned forwards via --remove tcp:<port>.
         self.assertIn('"--remove"', obs_transport)

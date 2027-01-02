@@ -8,6 +8,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * Exercises the Kotlin reference copy (`AdbTcpProtocol`) of the OSADB1 framing
+ * rules and `CameraControlServer`'s loopback token enforcement. The native C++
+ * handshake in `openstream_srt.cpp` is not executed by these JVM tests.
+ */
 class AdbTcpProtocolTest {
 
     private val validToken = "0123456789abcdef0123456789abcdef"

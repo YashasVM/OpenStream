@@ -24,7 +24,7 @@ class ReservationRetries {
 };
 
 void openstream_worker(OpenStreamSource *ctx, std::string base_srt_url, std::string selected_phone_id,
-                       std::string connection_transport, std::string adb_serial) {
+                       std::string connection_transport, std::string adb_serial = "") {
   avformat_network_init();
 
   const bool auto_phone_selection =

@@ -1705,6 +1705,30 @@ class OpenStreamDock final : public QWidget {
     form->addWidget(name_);
     connect(name_, &QLineEdit::editingFinished, this, [this] { renameSelectedSource(); });
 
+    auto *adb_label = new QLabel("ADB path (optional)", settings_);
+    makeSecondary(adb_label);
+    form->addWidget(adb_label);
+
+    adb_path_ = new QLineEdit(settings_);
+    adb_path_->setObjectName("openstreamAdbPath");
+    adb_path_->setAccessibleName("ADB executable path");
+    adb_path_->setPlaceholderText("Auto-detect from PATH / Android SDK");
+    adb_path_->setToolTip(
+        "Per-computer absolute path to adb or adb.exe (not saved in OBS scenes). Leave blank to auto-detect.");
+    adb_path_->setText(QString::fromStdString(openstream_get_adb_path()));
+    adb_label->setBuddy(adb_path_);
+    form->addWidget(adb_path_);
+    connect(adb_path_, &QLineEdit::editingFinished, this, [this] {
+      const QString trimmed = adb_path_->text().trimmed();
+      const QByteArray utf8 = trimmed.toUtf8();
+      if (!openstream_set_adb_path(utf8.constData())) {
+        flash("ADB path must be an absolute local path to adb or adb.exe.");
+        adb_path_->setText(QString::fromStdString(openstream_get_adb_path()));
+      } else {
+        adb_path_->setText(trimmed);
+      }
+    });
+
     auto *advanced = new QPushButton("Properties", settings_);
     advanced->setToolTip("Open this source's OBS properties (ports, latency, manual pairing)");
     connect(advanced, &QPushButton::clicked, this, [this] {
@@ -2058,7 +2082,7 @@ class OpenStreamDock final : public QWidget {
              : transport == QStringLiteral("usb_adb")
                  ? "<b>Looking for USB (ADB) phones...</b><br>Turn on <b>USB debugging</b> in "
                    "Android Developer options, plug in a USB data cable, tap <b>Allow</b> on the "
-                   "trust prompt, and open OpenStream. Set the ADB path in Properties if needed."
+                   "trust prompt, and open OpenStream. Set the ADB path below if needed."
                  : "<b>Looking for phones...</b><br>Open the OpenStream app on your phone. "
                    "It appears here within a few seconds.<br><br>No shared Wi-Fi? Join the "
                    "phone's hotspot, or let the phone join this computer's.";
@@ -2606,6 +2630,7 @@ class OpenStreamDock final : public QWidget {
   // Settings
   QWidget *settings_ = nullptr;
   QLineEdit *name_ = nullptr;
+  QLineEdit *adb_path_ = nullptr;
 
   QTimer *refresh_ = nullptr;
   bool widget_shown_ = false;

@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -13,8 +14,12 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -36,7 +41,6 @@ void test_framing_roundtrip_and_partial_reads() {
   assert(encode_frame(kFrameTypeMedia, kFrameFlagKeyframe, ts_payload.data(), ts_payload.size(), wire));
   assert(encode_frame(kFrameTypeHeartbeat, 0, nullptr, 0, wire));
 
-  // Feed 1 byte at a time to exercise every partial-read boundary.
   FrameParser parser;
   int frames_seen = 0;
   for (size_t i = 0; i < wire.size(); ++i) {
@@ -65,7 +69,6 @@ void test_framing_roundtrip_and_partial_reads() {
 }
 
 void test_framing_oversize_and_malformed() {
-  // Oversize media payload (> kMaxFrameBytes)
   uint8_t oversize_hdr[kFrameHeaderBytes] = {kFrameTypeMedia, 0, 0, 0, 0, 0, 0, 0};
   write_be32(oversize_hdr + 4, static_cast<uint32_t>(kMaxFrameBytes + kMpegTsPacketSize));
   {
@@ -77,7 +80,6 @@ void test_framing_oversize_and_malformed() {
            ParseResult::ProtocolError);
   }
 
-  // Non-188-aligned media payload
   uint8_t unaligned_hdr[kFrameHeaderBytes] = {kFrameTypeMedia, 0, 0, 0, 0, 0, 0, 100};
   {
     FrameParser parser;
@@ -88,7 +90,6 @@ void test_framing_oversize_and_malformed() {
            ParseResult::ProtocolError);
   }
 
-  // Heartbeat with non-zero payload
   uint8_t bad_hb[kFrameHeaderBytes] = {kFrameTypeHeartbeat, 0, 0, 0, 0, 0, 0, 4};
   {
     FrameParser parser;
@@ -99,7 +100,6 @@ void test_framing_oversize_and_malformed() {
            ParseResult::ProtocolError);
   }
 
-  // Non-zero reserved bytes
   uint8_t bad_reserved[kFrameHeaderBytes] = {kFrameTypeHeartbeat, 0, 0x01, 0, 0, 0, 0, 0};
   {
     FrameParser parser;
@@ -110,7 +110,6 @@ void test_framing_oversize_and_malformed() {
            ParseResult::ProtocolError);
   }
 
-  // Unknown frame type
   uint8_t bad_type[kFrameHeaderBytes] = {0x99, 0, 0, 0, 0, 0, 0, 0};
   {
     FrameParser parser;
@@ -142,6 +141,29 @@ void test_auth_handshake_and_reply() {
   assert(parse_auth_reply(garbage, 4) == AuthReplyStatus::Malformed);
 }
 
+void test_adb_path_validation() {
+  assert(!is_valid_adb_executable_path(""));
+  assert(!is_valid_adb_executable_path("adb"));
+  assert(!is_valid_adb_executable_path("adb.exe"));
+  assert(!is_valid_adb_executable_path(".\\adb.exe"));
+  assert(!is_valid_adb_executable_path("./adb"));
+  assert(!is_valid_adb_executable_path("\\\\server\\share\\adb.exe"));
+  assert(!is_valid_adb_executable_path("//server/share/adb"));
+  assert(!is_valid_adb_executable_path("\\\\?\\UNC\\server\\share\\adb.exe"));
+#ifdef _WIN32
+  assert(is_valid_adb_executable_path("C:\\Android\\platform-tools\\adb.exe"));
+  assert(is_valid_adb_executable_path("C:\\Users\\J\xC3\xB6hn\\Sdk\\platform-tools\\ADB.EXE"));
+  assert(!is_valid_adb_executable_path("C:\\Windows\\System32\\calc.exe"));
+  assert(!is_valid_adb_executable_path("C:\\Android\\platform-tools\\adb"));
+  assert(!is_valid_adb_executable_path("\\Android\\platform-tools\\adb.exe"));
+#else
+  assert(is_valid_adb_executable_path("/usr/bin/adb"));
+  assert(is_valid_adb_executable_path("/home/j\xC3\xB6hn/Android/Sdk/platform-tools/adb"));
+  assert(!is_valid_adb_executable_path("/bin/sh"));
+  assert(!is_valid_adb_executable_path("/usr/bin/adb.exe"));
+#endif
+}
+
 void test_adb_devices_parsing_and_route_gating() {
   const std::string sample =
       "* daemon not running; starting now at tcp:5037\n"
@@ -169,31 +191,26 @@ void test_adb_devices_parsing_and_route_gating() {
   assert(entries[7].state == AdbDeviceState::WirelessRejected);
   assert(entries[8].state == AdbDeviceState::EmulatorRejected);
 
-  // Multiple USB phones without serial -> ambiguous diagnostic
   const auto multi = select_adb_usb_device(entries, "");
   assert(!multi.selected.has_value());
   assert(multi.multiple_ready);
   assert(multi.ready_usb_devices.size() == 2);
   assert(multi.diagnostic.find("Multiple USB phones") != std::string::npos);
 
-  // Selecting by explicit USB serial succeeds
   const auto picked = select_adb_usb_device(entries, "PIXEL8USB99");
   assert(picked.selected.has_value());
   assert(picked.selected->serial == "PIXEL8USB99");
 
-  // Selecting a wireless serial is strictly rejected
   const auto wireless_pick = select_adb_usb_device(entries, "192.168.1.42:5555");
   assert(!wireless_pick.selected.has_value());
   assert(wireless_pick.diagnostic.find("Wireless ADB") != std::string::npos);
 
-  // Unauthorized-only output produces clear trust prompt message
   const auto unauth_only = select_adb_usb_device(
       parse_adb_devices_output("List of devices attached\nABC123\tunauthorized usb:1-1\n"), "");
   assert(!unauth_only.selected.has_value());
   assert(unauth_only.diagnostic.find("unauthorized") != std::string::npos);
   assert(unauth_only.diagnostic.find("Allow USB debugging") != std::string::npos);
 
-  // Wireless-only output produces clear wireless-rejected message
   const auto wifi_only = select_adb_usb_device(
       parse_adb_devices_output(
           "List of devices attached\nadb-12345-xyz._adb-tls-connect._tcp\tdevice model:Pixel\n"),
@@ -202,41 +219,70 @@ void test_adb_devices_parsing_and_route_gating() {
   assert(wifi_only.diagnostic.find("Wireless ADB") != std::string::npos);
 }
 
-void test_forward_manager_tracks_and_cleans_only_owned_forwards() {
+void test_forward_manager_replug_and_server_restart_recovery() {
   std::vector<std::vector<std::string>> invocations;
   int next_port = 41001;
-  AdbForwardManager mgr([&](const std::string &, const std::vector<std::string> &args, int) {
+  std::string forward_list_output;
+
+  AdbForwardManager mgr([&](const std::string &, const std::vector<std::string> &args, int,
+                            const std::atomic<bool> *) {
     invocations.push_back(args);
     CommandResult res;
     res.launched = true;
     res.exit_code = 0;
     if (args.size() >= 5 && args[2] == "forward" && args[3] == "tcp:0") {
       res.stdout_text = std::to_string(next_port++) + "\n";
+    } else if (args.size() == 2 && args[0] == "forward" && args[1] == "--list") {
+      res.stdout_text = forward_list_output;
     }
     return res;
   });
 
-  // Rejects wireless serials
-  assert(mgr.ensure_forward("/usr/bin/adb", "192.168.1.10:5555", 9101) == 0);
-  assert(mgr.ensure_forward("/usr/bin/adb", "adb-x-y._adb-tls-connect._tcp", 9101) == 0);
+  // Rejects wireless serials.
+  assert(mgr.ensure_forward("/usr/bin/adb", "192.168.1.10:5555", 9101, "1") == 0);
+  assert(mgr.ensure_forward("/usr/bin/adb", "adb-x-y._adb-tls-connect._tcp", 9101, "2") == 0);
   assert(invocations.empty());
 
-  const int p1 = mgr.ensure_forward("/usr/bin/adb", "USB1", 9101);
-  const int p2 = mgr.ensure_forward("/usr/bin/adb", "USB1", 9102);
-  const int p1_cached = mgr.ensure_forward("/usr/bin/adb", "USB1", 9101);
+  const int p1 = mgr.ensure_forward("/usr/bin/adb", "USB1", 9101, "10");
+  const int p2 = mgr.ensure_forward("/usr/bin/adb", "USB1", 9102, "10");
+  const int p1_cached = mgr.ensure_forward("/usr/bin/adb", "USB1", 9101, "10");
   assert(p1 == 41001 && p2 == 41002 && p1_cached == 41001);
   assert(mgr.owned_forwards().size() == 2);
+
+  // Quick unplug/replug changes transport_id ("10" -> "11"): cached port must be replaced.
+  const int p1_replugged = mgr.ensure_forward("/usr/bin/adb", "USB1", 9101, "11");
+  assert(p1_replugged == 41003);
+
+  // ADB server restart clears `adb forward --list`: reconcile must drop dead forwards.
+  forward_list_output = "";
+  mgr.reconcile_with_forward_list("/usr/bin/adb");
+  assert(mgr.owned_forwards().empty());
+  const int p1_after_restart = mgr.ensure_forward("/usr/bin/adb", "USB1", 9101, "11");
+  assert(p1_after_restart == 41004);
 
   mgr.remove_forwards_for_serial("/usr/bin/adb", "USB1");
   assert(mgr.owned_forwards().empty());
 
-  // Verify ONLY --remove tcp:<port> was called, NEVER --remove-all or kill-server.
   for (const auto &cmd : invocations) {
     for (const auto &arg : cmd) {
       assert(arg != "--remove-all");
       assert(arg != "kill-server");
     }
   }
+}
+
+void test_grandchild_holding_stdout_does_not_hang(const std::string &self_exe) {
+  const auto started = std::chrono::steady_clock::now();
+  const CommandResult res = run_adb_command(self_exe, {"--spawn-grandchild"}, 3000);
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started).count();
+
+  assert(res.launched);
+  assert(!res.timed_out);
+  assert(res.exit_code == 0);
+  assert(res.stdout_text.find("child-ok") != std::string::npos);
+  // Grandchild sleeps for 4 seconds holding stdout; parent must return promptly.
+  assert(elapsed_ms < 2000);
 }
 
 void test_loopback_media_input_auth_failure() {
@@ -292,14 +338,53 @@ void test_loopback_media_input_auth_failure() {
 #endif
 }
 
+int run_grandchild_helper() {
+  std::this_thread::sleep_for(std::chrono::seconds(4));
+  return 0;
+}
+
+int run_spawn_grandchild_helper(const char *self_exe) {
+  std::cout << "child-ok\n" << std::flush;
+#ifdef _WIN32
+  std::string cmd = std::string("\"") + self_exe + "\" --grandchild";
+  std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
+  mutable_cmd.push_back('\0');
+  STARTUPINFOA si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (CreateProcessA(self_exe, mutable_cmd.data(), nullptr, nullptr, TRUE,
+                     CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+  }
+#else
+  const pid_t pid = ::fork();
+  if (pid == 0) {
+    char *const argv[] = {const_cast<char *>(self_exe), const_cast<char *>("--grandchild"), nullptr};
+    ::execv(self_exe, argv);
+    ::_exit(127);
+  }
+#endif
+  return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc >= 2 && std::strcmp(argv[1], "--grandchild") == 0) {
+    return run_grandchild_helper();
+  }
+  if (argc >= 2 && std::strcmp(argv[1], "--spawn-grandchild") == 0) {
+    return run_spawn_grandchild_helper(argv[0]);
+  }
+
   test_framing_roundtrip_and_partial_reads();
   test_framing_oversize_and_malformed();
   test_auth_handshake_and_reply();
+  test_adb_path_validation();
   test_adb_devices_parsing_and_route_gating();
-  test_forward_manager_tracks_and_cleans_only_owned_forwards();
+  test_forward_manager_replug_and_server_restart_recovery();
+  test_grandchild_holding_stdout_does_not_hang(argv[0]);
   test_loopback_media_input_auth_failure();
   std::cout << "All ADB transport tests passed.\n";
   return 0;

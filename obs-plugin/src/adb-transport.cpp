@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <sstream>
 
 #ifdef _WIN32
@@ -30,6 +31,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -68,31 +70,6 @@ std::string_view trim_ascii(std::string_view s) {
   return s.substr(first, last - first + 1);
 }
 
-bool is_regular_executable_file(const std::filesystem::path &path) {
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
-#ifndef _WIN32
-  return ::access(path.c_str(), X_OK) == 0;
-#else
-  return true;
-#endif
-}
-
-std::string get_env_string(const char *name) {
-#ifdef _WIN32
-  const DWORD needed = GetEnvironmentVariableA(name, nullptr, 0);
-  if (needed == 0) return {};
-  std::string value(needed, '\0');
-  const DWORD written = GetEnvironmentVariableA(name, value.data(), needed);
-  if (written == 0 || written >= needed) return {};
-  value.resize(written);
-  return value;
-#else
-  const char *v = std::getenv(name);
-  return v ? std::string(v) : std::string{};
-#endif
-}
-
 #ifdef _WIN32
 std::wstring utf8_to_wide(std::string_view text) {
   if (text.empty()) return {};
@@ -103,6 +80,43 @@ std::wstring utf8_to_wide(std::string_view text) {
   MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
                       out.data(), needed);
   return out;
+}
+
+std::string wide_to_utf8(std::wstring_view text) {
+  if (text.empty()) return {};
+  const int needed = WideCharToMultiByte(
+      CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+  if (needed <= 0) return {};
+  std::string out(static_cast<size_t>(needed), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                      out.data(), needed, nullptr, nullptr);
+  return out;
+}
+
+std::filesystem::path utf8_to_path(std::string_view utf8) {
+  return std::filesystem::path(utf8_to_wide(utf8));
+}
+
+std::string path_to_utf8(const std::filesystem::path &path) {
+  return wide_to_utf8(path.wstring());
+}
+
+std::string get_env_utf8(const wchar_t *name) {
+  const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+  if (needed == 0) return {};
+  std::wstring value(needed, L'\0');
+  const DWORD written = GetEnvironmentVariableW(name, value.data(), needed);
+  if (written == 0 || written >= needed) return {};
+  value.resize(written);
+  return wide_to_utf8(value);
+}
+
+bool is_unc_path_utf8(std::string_view path) {
+  if (path.size() >= 2 &&
+      ((path[0] == '\\' && path[1] == '\\') || (path[0] == '/' && path[1] == '/'))) {
+    return true;
+  }
+  return false;
 }
 
 // Standard Windows CreateProcess argument quoting (CommandLineToArgvW rules).
@@ -133,13 +147,22 @@ std::wstring quote_win_arg(const std::wstring &arg) {
   return out;
 }
 
-void drain_win_pipe(HANDLE pipe, std::string &out) {
-  char buf[1024];
-  DWORD read_bytes = 0;
-  while (ReadFile(pipe, buf, sizeof(buf), &read_bytes, nullptr) && read_bytes > 0) {
+// Non-blocking drain using PeekNamedPipe so a longer-lived grandchild holding
+// the write end of stdout/stderr can never block the parent indefinitely.
+void peek_drain_win_pipe(HANDLE pipe, std::string &out) {
+  char buf[2048];
+  for (;;) {
+    DWORD avail = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) {
+      break;
+    }
+    const DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+    DWORD got = 0;
+    if (!ReadFile(pipe, buf, to_read, &got, nullptr) || got == 0) {
+      break;
+    }
     if (out.size() < kMaxCommandOutputBytes) {
-      const size_t take = std::min(static_cast<size_t>(read_bytes),
-                                   kMaxCommandOutputBytes - out.size());
+      const size_t take = std::min(static_cast<size_t>(got), kMaxCommandOutputBytes - out.size());
       out.append(buf, take);
     }
   }
@@ -149,12 +172,68 @@ void close_native_socket(intptr_t s) {
   if (s >= 0) closesocket(static_cast<SOCKET>(s));
 }
 #else
+std::filesystem::path utf8_to_path(std::string_view utf8) {
+  return std::filesystem::path(std::string(utf8));
+}
+
+std::string path_to_utf8(const std::filesystem::path &path) {
+  return path.string();
+}
+
+std::string get_env_utf8(const char *name) {
+  const char *v = std::getenv(name);
+  return v ? std::string(v) : std::string{};
+}
+
+bool is_unc_path_utf8(std::string_view path) {
+  return path.size() >= 2 &&
+         ((path[0] == '\\' && path[1] == '\\') || (path[0] == '/' && path[1] == '/'));
+}
+
 void close_native_socket(intptr_t s) {
   if (s >= 0) ::close(static_cast<int>(s));
 }
 #endif
 
+bool is_regular_executable_file(const std::filesystem::path &path) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
+#ifndef _WIN32
+  return ::access(path.c_str(), X_OK) == 0;
+#else
+  return true;
+#endif
+}
+
+bool is_absolute_local_dir(std::string_view dir) {
+  const std::string_view trimmed = trim_ascii(dir);
+  if (trimmed.empty() || is_unc_path_utf8(trimmed)) return false;
+  const std::filesystem::path p = utf8_to_path(trimmed);
+  return p.is_absolute();
+}
+
 }  // namespace
+
+bool is_valid_adb_executable_path(std::string_view path) {
+  const std::string_view trimmed = trim_ascii(path);
+  if (trimmed.empty()) return false;
+  if (is_unc_path_utf8(trimmed)) return false;
+  const std::filesystem::path p = utf8_to_path(trimmed);
+  if (!p.is_absolute()) return false;
+#ifdef _WIN32
+  // Require local drive root (e.g. "C:\..."), never drive-relative or UNC.
+  const std::wstring w = p.wstring();
+  if (w.size() < 3 || !((w[0] >= L'A' && w[0] <= L'Z') || (w[0] >= L'a' && w[0] <= L'z')) ||
+      w[1] != L':' || (w[2] != L'\\' && w[2] != L'/')) {
+    return false;
+  }
+  const std::string filename = to_lower_ascii(path_to_utf8(p.filename()));
+  return filename == "adb.exe";
+#else
+  const std::string filename = path_to_utf8(p.filename());
+  return filename == "adb";
+#endif
+}
 
 bool is_wireless_adb_serial(std::string_view serial) {
   if (serial.empty()) return false;
@@ -186,9 +265,8 @@ std::vector<AdbDeviceEntry> parse_adb_devices_output(std::string_view output) {
     const std::string_view line = trim_ascii(raw_line);
     if (line.empty()) continue;
     if (line.rfind("List of devices attached", 0) == 0) continue;
-    if (line.front() == '*') continue;  // "* daemon not running; starting now..."
+    if (line.front() == '*') continue;
 
-    // Split first whitespace-delimited token as serial.
     const size_t sep = line.find_first_of(" \t");
     if (sep == std::string_view::npos) continue;
     const std::string_view serial = line.substr(0, sep);
@@ -198,7 +276,6 @@ std::vector<AdbDeviceEntry> parse_adb_devices_output(std::string_view output) {
     AdbDeviceEntry entry;
     entry.serial = std::string(serial);
 
-    // State can be "no permissions ..." (multi-word) or a single token.
     std::string_view kv_part;
     if (rest.rfind("no permissions", 0) == 0) {
       entry.raw_state = "no permissions";
@@ -222,7 +299,6 @@ std::vector<AdbDeviceEntry> parse_adb_devices_output(std::string_view output) {
       }
     }
 
-    // Parse key:value tokens (usb:..., product:..., model:..., device:..., transport_id:...).
     size_t kv_pos = 0;
     while (kv_pos < kv_part.size()) {
       const size_t tok_start = kv_part.find_first_not_of(" \t", kv_pos);
@@ -245,7 +321,6 @@ std::vector<AdbDeviceEntry> parse_adb_devices_output(std::string_view output) {
       else if (key == "transport_id") entry.transport_id = std::string(val);
     }
 
-    // Strict USB-only gate: reject wireless ADB and emulators regardless of state.
     if (is_wireless_adb_serial(entry.serial)) {
       entry.state = AdbDeviceState::WirelessRejected;
     } else if (is_emulator_adb_serial(entry.serial)) {
@@ -368,69 +443,83 @@ AdbSelectionOutcome select_adb_usb_device(const std::vector<AdbDeviceEntry> &ent
 std::string find_adb_executable(std::string_view configured_path) {
   const std::string_view trimmed = trim_ascii(configured_path);
   if (!trimmed.empty()) {
-    const std::filesystem::path p(trimmed);
+    if (!is_valid_adb_executable_path(trimmed)) {
+      return {};
+    }
+    const std::filesystem::path p = utf8_to_path(trimmed);
     if (is_regular_executable_file(p)) {
-      return p.string();
+      return path_to_utf8(p);
     }
     return {};
   }
 
 #ifdef _WIN32
-  constexpr const char *kExeName = "adb.exe";
+  constexpr const wchar_t *kExeNameW = L"adb.exe";
   constexpr char kPathSep = ';';
+  const std::string path_env = get_env_utf8(L"PATH");
 #else
   constexpr const char *kExeName = "adb";
   constexpr char kPathSep = ':';
+  const std::string path_env = get_env_utf8("PATH");
 #endif
 
-  // 1. Search PATH.
-  const std::string path_env = get_env_string("PATH");
+  // 1. Search absolute, non-UNC entries in PATH (skip relative directories).
   size_t pos = 0;
   while (pos < path_env.size()) {
     const size_t sep = path_env.find(kPathSep, pos);
-    const std::string dir =
-        (sep == std::string::npos) ? path_env.substr(pos) : path_env.substr(pos, sep - pos);
+    const std::string_view dir =
+        (sep == std::string::npos)
+            ? std::string_view(path_env).substr(pos)
+            : std::string_view(path_env).substr(pos, sep - pos);
     pos = (sep == std::string::npos) ? path_env.size() : sep + 1;
-    if (dir.empty()) continue;
-    const std::filesystem::path candidate = std::filesystem::path(dir) / kExeName;
-    if (is_regular_executable_file(candidate)) {
-      return candidate.string();
-    }
-  }
-
-  // 2. Search Android SDK environment variables.
-  std::vector<std::filesystem::path> candidates;
-  for (const char *var : {"ANDROID_SDK_ROOT", "ANDROID_HOME"}) {
-    const std::string root = get_env_string(var);
-    if (!root.empty()) {
-      candidates.push_back(std::filesystem::path(root) / "platform-tools" / kExeName);
-    }
-  }
-
-  // 3. Search usual SDK locations.
+    if (!is_absolute_local_dir(dir)) continue;
 #ifdef _WIN32
-  const std::string local_app_data = get_env_string("LOCALAPPDATA");
-  if (!local_app_data.empty()) {
-    candidates.push_back(std::filesystem::path(local_app_data) / "Android" / "Sdk" /
-                         "platform-tools" / kExeName);
-  }
-  candidates.push_back(std::filesystem::path("C:\\Android\\platform-tools") / kExeName);
-  candidates.push_back(std::filesystem::path("C:\\platform-tools") / kExeName);
+    const std::filesystem::path candidate = utf8_to_path(dir) / kExeNameW;
 #else
-  const std::string home = get_env_string("HOME");
-  if (!home.empty()) {
-    candidates.push_back(std::filesystem::path(home) / "Android" / "Sdk" / "platform-tools" /
-                         kExeName);
-    candidates.push_back(std::filesystem::path(home) / "android-sdk" / "platform-tools" /
-                         kExeName);
+    const std::filesystem::path candidate = utf8_to_path(dir) / kExeName;
+#endif
+    const std::string utf8 = path_to_utf8(candidate);
+    if (is_valid_adb_executable_path(utf8) && is_regular_executable_file(candidate)) {
+      return utf8;
+    }
+  }
+
+  // 2. Search Android SDK environment variables and standard SDK locations.
+  std::vector<std::filesystem::path> candidates;
+#ifdef _WIN32
+  for (const wchar_t *var : {L"ANDROID_SDK_ROOT", L"ANDROID_HOME"}) {
+    const std::string root = get_env_utf8(var);
+    if (is_absolute_local_dir(root)) {
+      candidates.push_back(utf8_to_path(root) / L"platform-tools" / kExeNameW);
+    }
+  }
+  const std::string local_app_data = get_env_utf8(L"LOCALAPPDATA");
+  if (is_absolute_local_dir(local_app_data)) {
+    candidates.push_back(utf8_to_path(local_app_data) / L"Android" / L"Sdk" /
+                         L"platform-tools" / kExeNameW);
+  }
+  candidates.push_back(std::filesystem::path(L"C:\\Android\\platform-tools") / kExeNameW);
+  candidates.push_back(std::filesystem::path(L"C:\\platform-tools") / kExeNameW);
+#else
+  for (const char *var : {"ANDROID_SDK_ROOT", "ANDROID_HOME"}) {
+    const std::string root = get_env_utf8(var);
+    if (is_absolute_local_dir(root)) {
+      candidates.push_back(utf8_to_path(root) / "platform-tools" / kExeName);
+    }
+  }
+  const std::string home = get_env_utf8("HOME");
+  if (is_absolute_local_dir(home)) {
+    candidates.push_back(utf8_to_path(home) / "Android" / "Sdk" / "platform-tools" / kExeName);
+    candidates.push_back(utf8_to_path(home) / "android-sdk" / "platform-tools" / kExeName);
   }
   candidates.push_back("/usr/bin/adb");
   candidates.push_back("/usr/local/bin/adb");
 #endif
 
   for (const auto &candidate : candidates) {
-    if (is_regular_executable_file(candidate)) {
-      return candidate.string();
+    const std::string utf8 = path_to_utf8(candidate);
+    if (is_valid_adb_executable_path(utf8) && is_regular_executable_file(candidate)) {
+      return utf8;
     }
   }
   return {};
@@ -438,9 +527,14 @@ std::string find_adb_executable(std::string_view configured_path) {
 
 CommandResult run_adb_command(const std::string &executable,
                               const std::vector<std::string> &args,
-                              int timeout_ms) {
+                              int timeout_ms,
+                              const std::atomic<bool> *cancel_flag) {
   CommandResult result;
   if (executable.empty()) return result;
+  if (cancel_flag && cancel_flag->load()) {
+    result.cancelled = true;
+    return result;
+  }
   const int bounded_timeout_ms = std::clamp(timeout_ms, 200, 30000);
 
 #ifdef _WIN32
@@ -459,6 +553,31 @@ CommandResult run_adb_command(const std::string &executable,
   SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
   SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0);
 
+  // Use PROC_THREAD_ATTRIBUTE_HANDLE_LIST so ONLY stdout_write and stderr_write
+  // are inherited by the child (and any adb server grandchild it spawns), never
+  // arbitrary OBS sockets or open files.
+  SIZE_T attr_size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+  std::vector<uint8_t> attr_buf(attr_size);
+  auto *attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+  bool attr_ready = false;
+  HANDLE inherited_handles[2] = {stdout_write, stderr_write};
+  if (attr_size > 0 && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+    if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  inherited_handles, sizeof(inherited_handles), nullptr, nullptr)) {
+      attr_ready = true;
+    } else {
+      DeleteProcThreadAttributeList(attr_list);
+    }
+  }
+  if (!attr_ready) {
+    CloseHandle(stdout_read);
+    CloseHandle(stdout_write);
+    CloseHandle(stderr_read);
+    CloseHandle(stderr_write);
+    return result;
+  }
+
   std::wstring exe_w = utf8_to_wide(executable);
   std::wstring cmdline = quote_win_arg(exe_w);
   for (const auto &arg : args) {
@@ -466,28 +585,30 @@ CommandResult run_adb_command(const std::string &executable,
     cmdline += quote_win_arg(utf8_to_wide(arg));
   }
 
-  STARTUPINFOW si = {};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdOutput = stdout_write;
-  si.hStdError = stderr_write;
-  si.hStdInput = nullptr;
+  STARTUPINFOEXW si = {};
+  si.StartupInfo.cb = sizeof(si);
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdOutput = stdout_write;
+  si.StartupInfo.hStdError = stderr_write;
+  si.StartupInfo.hStdInput = nullptr;
+  si.lpAttributeList = attr_list;
 
   PROCESS_INFORMATION pi = {};
-  // Direct CreateProcessW with explicit application name and CREATE_NO_WINDOW
-  // (never invokes a shell, never flashes a console window).
+  // Direct CreateProcessW with explicit application name, CREATE_NO_WINDOW,
+  // and EXTENDED_STARTUPINFO_PRESENT (never invokes a shell, no console window).
   const BOOL ok = CreateProcessW(
       exe_w.c_str(),
       cmdline.data(),
       nullptr,
       nullptr,
       TRUE,
-      CREATE_NO_WINDOW,
+      CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
       nullptr,
       nullptr,
-      &si,
+      &si.StartupInfo,
       &pi);
 
+  DeleteProcThreadAttributeList(attr_list);
   CloseHandle(stdout_write);
   CloseHandle(stderr_write);
 
@@ -498,37 +619,65 @@ CommandResult run_adb_command(const std::string &executable,
   }
   result.launched = true;
 
-  std::thread out_reader([&] { drain_win_pipe(stdout_read, result.stdout_text); });
-  std::thread err_reader([&] { drain_win_pipe(stderr_read, result.stderr_text); });
+  // Poll pipes with PeekNamedPipe alongside the child process handle so that
+  // even if a longer-lived grandchild (e.g. adb server) holds the write end
+  // open, we return as soon as the direct child exits (after draining buffered
+  // bytes) or at the deadline / cancel_flag without ever deadlocking.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded_timeout_ms);
+  bool child_exited = false;
+  for (;;) {
+    peek_drain_win_pipe(stdout_read, result.stdout_text);
+    peek_drain_win_pipe(stderr_read, result.stderr_text);
 
-  const DWORD wait = WaitForSingleObject(pi.hProcess, static_cast<DWORD>(bounded_timeout_ms));
-  if (wait == WAIT_TIMEOUT) {
-    result.timed_out = true;
-    TerminateProcess(pi.hProcess, 1);
-    WaitForSingleObject(pi.hProcess, 1000);
+    if (cancel_flag && cancel_flag->load()) {
+      result.cancelled = true;
+      if (!child_exited) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 500);
+      }
+      break;
+    }
+
+    const DWORD wait = WaitForSingleObject(pi.hProcess, 15);
+    if (wait == WAIT_OBJECT_0) {
+      child_exited = true;
+      // Final drain of anything written right before child exit.
+      peek_drain_win_pipe(stdout_read, result.stdout_text);
+      peek_drain_win_pipe(stderr_read, result.stderr_text);
+      break;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      result.timed_out = true;
+      TerminateProcess(pi.hProcess, 1);
+      WaitForSingleObject(pi.hProcess, 500);
+      peek_drain_win_pipe(stdout_read, result.stdout_text);
+      peek_drain_win_pipe(stderr_read, result.stderr_text);
+      break;
+    }
   }
+
   DWORD exit_code = 1;
   if (GetExitCodeProcess(pi.hProcess, &exit_code)) {
     result.exit_code = static_cast<int>(exit_code);
   }
   CloseHandle(pi.hProcess);
   CloseHandle(pi.hThread);
-
-  if (out_reader.joinable()) out_reader.join();
-  if (err_reader.joinable()) err_reader.join();
   CloseHandle(stdout_read);
   CloseHandle(stderr_read);
   return result;
 #else
   int stdout_pipe[2] = {-1, -1};
   int stderr_pipe[2] = {-1, -1};
-  if (::pipe(stdout_pipe) != 0) return result;
-  if (::pipe(stderr_pipe) != 0) {
+  if (::pipe2(stdout_pipe, O_CLOEXEC) != 0) return result;
+  if (::pipe2(stderr_pipe, O_CLOEXEC) != 0) {
     ::close(stdout_pipe[0]);
     ::close(stdout_pipe[1]);
     return result;
   }
 
+  // Prepare argv and max_fd BEFORE fork() so the child performs zero heap
+  // allocations between fork() and execv().
   std::vector<char *> argv;
   argv.reserve(args.size() + 2);
   argv.push_back(const_cast<char *>(executable.c_str()));
@@ -536,6 +685,9 @@ CommandResult run_adb_command(const std::string &executable,
     argv.push_back(const_cast<char *>(arg.c_str()));
   }
   argv.push_back(nullptr);
+
+  long max_fd = ::sysconf(_SC_OPEN_MAX);
+  if (max_fd < 3 || max_fd > 65536) max_fd = 1024;
 
   const pid_t pid = ::fork();
   if (pid < 0) {
@@ -551,12 +703,21 @@ CommandResult run_adb_command(const std::string &executable,
     const int devnull = ::open("/dev/null", O_RDONLY);
     if (devnull >= 0) {
       ::dup2(devnull, STDIN_FILENO);
-      ::close(devnull);
+      if (devnull > STDERR_FILENO) ::close(devnull);
     }
-    ::close(stdout_pipe[0]);
-    ::close(stdout_pipe[1]);
-    ::close(stderr_pipe[0]);
-    ::close(stderr_pipe[1]);
+    // Close every inherited descriptor >= 3 so adb / adb server never holds
+    // OBS sockets, files, or pipe ends open after OBS exits.
+    bool closed_via_range = false;
+#if defined(__linux__) && defined(SYS_close_range)
+    if (::syscall(SYS_close_range, 3u, ~0u, 0u) == 0) {
+      closed_via_range = true;
+    }
+#endif
+    if (!closed_via_range) {
+      for (int fd = 3; fd < static_cast<int>(max_fd); ++fd) {
+        ::close(fd);
+      }
+    }
     ::execv(executable.c_str(), argv.data());
     ::_exit(127);
   }
@@ -567,6 +728,28 @@ CommandResult run_adb_command(const std::string &executable,
   fcntl(stdout_pipe[0], F_SETFL, O_NONBLOCK);
   fcntl(stderr_pipe[0], F_SETFL, O_NONBLOCK);
 
+  const auto drain_fd = [](int fd, std::string &dst, bool &open_flag) {
+    char buf[1024];
+    for (;;) {
+      const ssize_t n = ::read(fd, buf, sizeof(buf));
+      if (n > 0) {
+        if (dst.size() < kMaxCommandOutputBytes) {
+          const size_t take =
+              std::min(static_cast<size_t>(n), kMaxCommandOutputBytes - dst.size());
+          dst.append(buf, take);
+        }
+      } else if (n == 0) {
+        open_flag = false;
+        break;
+      } else {
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        open_flag = false;
+        break;
+      }
+    }
+  };
+
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded_timeout_ms);
   bool out_open = true;
@@ -574,13 +757,31 @@ CommandResult run_adb_command(const std::string &executable,
   int status = 0;
   bool exited = false;
 
-  while (out_open || err_open) {
+  while (!exited || (out_open || err_open)) {
+    if (cancel_flag && cancel_flag->load()) {
+      result.cancelled = true;
+      if (!exited) ::kill(pid, SIGKILL);
+      break;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) {
       result.timed_out = true;
-      ::kill(pid, SIGKILL);
+      if (!exited) ::kill(pid, SIGKILL);
       break;
     }
+
+    if (!exited) {
+      const pid_t w = ::waitpid(pid, &status, WNOHANG);
+      if (w == pid) {
+        exited = true;
+        // Final non-blocking drain in case a grandchild still holds the pipe
+        // open; do not hang waiting for EOF from a grandchild.
+        if (out_open) drain_fd(stdout_pipe[0], result.stdout_text, out_open);
+        if (err_open) drain_fd(stderr_pipe[0], result.stderr_text, err_open);
+        break;
+      }
+    }
+
     const int remaining_ms = static_cast<int>(
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
     pollfd fds[2];
@@ -594,56 +795,36 @@ CommandResult run_adb_command(const std::string &executable,
       err_idx = static_cast<int>(nfds);
       fds[nfds++] = {stderr_pipe[0], POLLIN, 0};
     }
-    const int ready = ::poll(fds, nfds, std::max(1, std::min(remaining_ms, 100)));
+    if (nfds == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      continue;
+    }
+    const int ready = ::poll(fds, nfds, std::max(1, std::min(remaining_ms, 50)));
     if (ready > 0) {
-      const auto read_pipe = [](int fd, std::string &dst, bool &open_flag) {
-        char buf[1024];
-        for (;;) {
-          const ssize_t n = ::read(fd, buf, sizeof(buf));
-          if (n > 0) {
-            if (dst.size() < kMaxCommandOutputBytes) {
-              const size_t take =
-                  std::min(static_cast<size_t>(n), kMaxCommandOutputBytes - dst.size());
-              dst.append(buf, take);
-            }
-          } else if (n == 0) {
-            open_flag = false;
-            break;
-          } else {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            open_flag = false;
-            break;
-          }
-        }
-      };
       if (out_idx >= 0 && (fds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-        read_pipe(stdout_pipe[0], result.stdout_text, out_open);
+        drain_fd(stdout_pipe[0], result.stdout_text, out_open);
       }
       if (err_idx >= 0 && (fds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-        read_pipe(stderr_pipe[0], result.stderr_text, err_open);
+        drain_fd(stderr_pipe[0], result.stderr_text, err_open);
       }
-    }
-    if (!exited && ::waitpid(pid, &status, WNOHANG) == pid) {
-      exited = true;
     }
   }
 
   ::close(stdout_pipe[0]);
   ::close(stderr_pipe[0]);
 
-  if (!exited) {
-    while (::waitpid(pid, &status, WNOHANG) == 0) {
-      if (std::chrono::steady_clock::now() >= deadline) {
-        result.timed_out = true;
-        ::kill(pid, SIGKILL);
-        ::waitpid(pid, &status, 0);
-        exited = true;
-        break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  // Always reap the child so no zombie is ever left behind.
+  while (!exited) {
+    const pid_t w = ::waitpid(pid, &status, 0);
+    if (w == pid) {
+      exited = true;
+    } else if (w < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
     }
   }
-  if (WIFEXITED(status)) {
+  if (exited && WIFEXITED(status)) {
     result.exit_code = WEXITSTATUS(status);
   }
   return result;
@@ -657,32 +838,91 @@ AdbForwardManager::~AdbForwardManager() {
   remove_all_owned_forwards();
 }
 
+void AdbForwardManager::reconcile_with_forward_list(const std::string &adb_path,
+                                                    const std::atomic<bool> *cancel_flag) {
+  if (adb_path.empty()) return;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (forwards_.empty()) return;
+  }
+  const CommandResult res = runner_(adb_path, {"forward", "--list"}, 2000, cancel_flag);
+  if (!res.launched || res.timed_out || res.cancelled || res.exit_code != 0) {
+    return;
+  }
+
+  // Each line of `adb forward --list` is: "<serial> tcp:<local> tcp:<remote>"
+  std::set<std::tuple<std::string, int, int>> live;
+  size_t pos = 0;
+  while (pos < res.stdout_text.size()) {
+    const size_t eol = res.stdout_text.find('\n', pos);
+    const std::string_view raw =
+        (eol == std::string::npos)
+            ? std::string_view(res.stdout_text).substr(pos)
+            : std::string_view(res.stdout_text).substr(pos, eol - pos);
+    pos = (eol == std::string::npos) ? res.stdout_text.size() : eol + 1;
+
+    std::istringstream iss{std::string(trim_ascii(raw))};
+    std::string serial, local_spec, remote_spec;
+    if (!(iss >> serial >> local_spec >> remote_spec)) continue;
+    if (local_spec.rfind("tcp:", 0) != 0 || remote_spec.rfind("tcp:", 0) != 0) continue;
+    int local_port = 0, remote_port = 0;
+    const auto lp = std::from_chars(local_spec.data() + 4,
+                                    local_spec.data() + local_spec.size(), local_port);
+    const auto rp = std::from_chars(remote_spec.data() + 4,
+                                    remote_spec.data() + remote_spec.size(), remote_port);
+    if (lp.ec == std::errc{} && rp.ec == std::errc{} &&
+        local_port >= 1 && local_port <= 65535 && remote_port >= 1 && remote_port <= 65535) {
+      live.emplace(std::move(serial), local_port, remote_port);
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::erase_if(forwards_, [&](const ForwardEntry &e) {
+    return live.find({e.serial, e.local_port, e.remote_port}) == live.end();
+  });
+}
+
 int AdbForwardManager::ensure_forward(const std::string &adb_path,
                                       const std::string &serial,
-                                      int remote_port) {
+                                      int remote_port,
+                                      const std::string &transport_id,
+                                      const std::atomic<bool> *cancel_flag) {
   if (adb_path.empty() || serial.empty() || remote_port < 1 || remote_port > 65535) {
     return 0;
   }
   if (is_wireless_adb_serial(serial) || is_emulator_adb_serial(serial)) {
     return 0;
   }
+
+  int stale_local_port = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     last_adb_path_ = adb_path;
-    for (const auto &entry : forwards_) {
-      if (entry.serial == serial && entry.remote_port == remote_port) {
-        return entry.local_port;
+    for (auto it = forwards_.begin(); it != forwards_.end(); ++it) {
+      if (it->serial == serial && it->remote_port == remote_port) {
+        if (transport_id.empty() || it->transport_id.empty() ||
+            it->transport_id == transport_id) {
+          return it->local_port;
+        }
+        // Device re-enumerated with a new transport_id (quick unplug/replug).
+        stale_local_port = it->local_port;
+        forwards_.erase(it);
+        break;
       }
     }
   }
 
-  // Ask adb to pick an unused local loopback port (`tcp:0`) so multiple phones
-  // never collide on host ports.
+  if (stale_local_port > 0) {
+    runner_(adb_path,
+            {"-s", serial, "forward", "--remove", "tcp:" + std::to_string(stale_local_port)},
+            1000, cancel_flag);
+  }
+
   const CommandResult res = runner_(
       adb_path,
       {"-s", serial, "forward", "tcp:0", "tcp:" + std::to_string(remote_port)},
-      3000);
-  if (!res.launched || res.timed_out || res.exit_code != 0) {
+      3000, cancel_flag);
+  if (!res.launched || res.timed_out || res.cancelled || res.exit_code != 0) {
     return 0;
   }
   const std::string_view port_str = trim_ascii(res.stdout_text);
@@ -696,12 +936,13 @@ int AdbForwardManager::ensure_forward(const std::string &adb_path,
 
   std::lock_guard<std::mutex> lock(mutex_);
   last_adb_path_ = adb_path;
-  forwards_.push_back({serial, local_port, remote_port});
+  forwards_.push_back({serial, transport_id, local_port, remote_port});
   return local_port;
 }
 
 void AdbForwardManager::remove_forwards_for_serial(const std::string &adb_path,
-                                                   const std::string &serial) {
+                                                   const std::string &serial,
+                                                   const std::atomic<bool> *cancel_flag) {
   std::vector<ForwardEntry> to_remove;
   std::string exe;
   {
@@ -722,11 +963,12 @@ void AdbForwardManager::remove_forwards_for_serial(const std::string &adb_path,
     runner_(exe,
             {"-s", entry.serial, "forward", "--remove",
              "tcp:" + std::to_string(entry.local_port)},
-            2000);
+            1500, cancel_flag);
   }
 }
 
-void AdbForwardManager::remove_all_owned_forwards() {
+void AdbForwardManager::remove_all_owned_forwards(int total_budget_ms,
+                                                  const std::atomic<bool> *cancel_flag) {
   std::vector<ForwardEntry> to_remove;
   std::string exe;
   {
@@ -734,12 +976,18 @@ void AdbForwardManager::remove_all_owned_forwards() {
     exe = last_adb_path_;
     to_remove.swap(forwards_);
   }
-  if (exe.empty()) return;
+  if (exe.empty() || to_remove.empty()) return;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(200, total_budget_ms));
   for (const auto &entry : to_remove) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) break;
+    const int rem = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
     runner_(exe,
             {"-s", entry.serial, "forward", "--remove",
              "tcp:" + std::to_string(entry.local_port)},
-            2000);
+            std::min(rem, 1000), cancel_flag);
   }
 }
 
@@ -817,10 +1065,10 @@ int AdbMediaInput::recv_with_interrupt(uint8_t *buf, size_t size, int timeout_ms
   for (;;) {
     if ((stop_flag_ && stop_flag_->load()) ||
         (renegotiate_flag_ && renegotiate_flag_->load())) {
-      return -2;  // Interrupted
+      return -2;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) return -3;  // Timed out
+    if (now >= deadline) return -3;
     const int wait_ms = static_cast<int>(
         std::min<int64_t>(100, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
 #ifdef _WIN32
@@ -952,7 +1200,6 @@ int AdbMediaInput::open(AVFormatContext *format_ctx,
     return -1;
   }
 
-  // Send authenticated OSADB1 handshake and verify 4-byte reply.
   if (!send_all(handshake.data(), handshake.size(), kAdbHandshakeTimeoutMs)) {
     if (error_out) *error_out = "Failed to send ADB media auth handshake";
     close();
@@ -1051,8 +1298,6 @@ int AdbMediaInput::read_some(uint8_t *buf, int buf_size) {
         ready_ts_ = std::move(payload);
         ready_offset_ = 0;
       }
-      // Heartbeats (kFrameTypeHeartbeat) simply keep the loop alive without
-      // emitting bytes into the MPEG-TS demuxer.
     }
   }
 

@@ -3,71 +3,86 @@
 
 class AdbPhoneDiscovery {
  public:
-  void acquire(const std::string &adb_path, const std::string &adb_serial) {
+  static constexpr const char *kSettingsOrg = "OpenStream";
+  static constexpr const char *kSettingsApp = "OpenStreamOBS";
+  static constexpr const char *kAdbPathKey = "adb/executablePath";
+
+  static std::string configured_adb_path() {
     Core &core = shared_core();
-    std::thread stale;
-    bool need_launch = false;
+    std::lock_guard<std::mutex> lock(core.mutex);
+    ensure_path_loaded_locked(core);
+    return core.configured_adb_path;
+  }
+
+  // Stores the per-computer ADB executable path in QSettings (never scene settings).
+  // Empty string clears the override back to PATH / standard SDK auto-detection.
+  // Returns false if a non-empty path is rejected by is_valid_adb_executable_path().
+  static bool set_configured_adb_path(const std::string &path) {
+    if (!path.empty() && !openstream::adb::is_valid_adb_executable_path(path)) {
+      return false;
+    }
+    QSettings settings(kSettingsOrg, kSettingsApp);
+    if (path.empty()) {
+      settings.remove(kAdbPathKey);
+    } else {
+      settings.setValue(kAdbPathKey, QString::fromUtf8(path.c_str()));
+    }
+    Core &core = shared_core();
     {
       std::lock_guard<std::mutex> lock(core.mutex);
-      if (!adb_path.empty()) core.configured_adb_path = adb_path;
-      else if (core.refcount == 0) core.configured_adb_path.clear();
-      (void)adb_serial;
-      if (++core.refcount == 1) {
-        if (core.worker.joinable()) stale = std::move(core.worker);
-        core.running = true;
-        need_launch = true;
-      }
+      core.path_loaded = true;
+      core.configured_adb_path = path;
       core.wake_now = true;
     }
-    if (stale.joinable()) stale.join();
-    if (need_launch) {
+    core.cv.notify_all();
+    return true;
+  }
+
+  // Non-blocking: never joins a thread and safe to call without holding settings_mutex.
+  void acquire() {
+    Core &core = shared_core();
+    {
       std::lock_guard<std::mutex> lock(core.mutex);
-      if (!core.worker.joinable() && core.running.load()) {
+      ensure_path_loaded_locked(core);
+      if (core.shutdown) return;
+      ++core.refcount;
+      core.wake_now = true;
+      if (!core.worker.joinable()) {
         core.worker = std::thread(&AdbPhoneDiscovery::run_shared, &core);
       }
     }
     core.cv.notify_all();
   }
 
-  void update_config(const std::string &adb_path) {
-    Core &core = shared_core();
-    {
-      std::lock_guard<std::mutex> lock(core.mutex);
-      if (core.configured_adb_path != adb_path) {
-        core.configured_adb_path = adb_path;
-        core.wake_now = true;
-      }
-    }
-    core.cv.notify_all();
-  }
-
+  // Non-blocking: signals the worker to clean up forwards on its own thread and sleep.
+  // Never joins on the UI thread or while holding settings_mutex.
   void release() {
     Core &core = shared_core();
-    std::thread to_join;
     {
       std::lock_guard<std::mutex> lock(core.mutex);
       if (core.refcount == 0) return;
-      if (--core.refcount == 0) {
-        core.running = false;
-        if (core.worker.joinable()) to_join = std::move(core.worker);
-      }
+      --core.refcount;
+      core.wake_now = true;
     }
     core.cv.notify_all();
-    if (to_join.joinable()) to_join.join();
   }
 
+  // Called only from obs_module_unload(): cancels any in-flight adb command and
+  // joins the worker with bounded cleanup time.
   static void shutdown_all() {
     Core &core = shared_core();
     std::thread to_join;
     {
       std::lock_guard<std::mutex> lock(core.mutex);
       core.refcount = 0;
-      core.running = false;
+      core.shutdown = true;
+      core.cancel_adb.store(true);
+      core.wake_now = true;
       if (core.worker.joinable()) to_join = std::move(core.worker);
     }
     core.cv.notify_all();
     if (to_join.joinable()) to_join.join();
-    core.forwards.remove_all_owned_forwards();
+    core.forwards.remove_all_owned_forwards(1500, nullptr);
   }
 
   static std::vector<PhoneDevice> devices() {
@@ -122,7 +137,6 @@ class AdbPhoneDiscovery {
       return std::nullopt;
     }
 
-    // Auto-select only when exactly one USB phone is attached and ready (no ambiguity).
     const auto outcome = openstream::adb::select_adb_usb_device(core.raw_entries, "");
     if (!outcome.selected.has_value()) return std::nullopt;
     for (const auto &p : core.phones) {
@@ -133,23 +147,16 @@ class AdbPhoneDiscovery {
     return std::nullopt;
   }
 
-  static void notify_now() {
-    Core &core = shared_core();
-    {
-      std::lock_guard<std::mutex> lock(core.mutex);
-      core.wake_now = true;
-    }
-    core.cv.notify_all();
-  }
-
  private:
   struct Core {
-    std::atomic<bool> running{false};
     std::thread worker;
     std::mutex mutex;
     std::condition_variable cv;
     int refcount = 0;
+    bool shutdown = false;
     bool wake_now = false;
+    bool path_loaded = false;
+    std::atomic<bool> cancel_adb{false};
     std::string configured_adb_path;
     std::string base_error;
     std::vector<openstream::adb::AdbDeviceEntry> raw_entries;
@@ -162,14 +169,41 @@ class AdbPhoneDiscovery {
     return core;
   }
 
+  static void ensure_path_loaded_locked(Core &core) {
+    if (core.path_loaded) return;
+    core.path_loaded = true;
+    const QSettings settings(kSettingsOrg, kSettingsApp);
+    const std::string saved = settings.value(kAdbPathKey).toString().toUtf8().toStdString();
+    if (!saved.empty() && openstream::adb::is_valid_adb_executable_path(saved)) {
+      core.configured_adb_path = saved;
+    }
+  }
+
   static void run_shared(Core *core) {
     std::set<std::string> active_serials;
     std::string last_adb_exe;
 
-    while (core->running.load()) {
+    for (;;) {
       std::string configured_path;
       {
-        std::lock_guard<std::mutex> lock(core->mutex);
+        std::unique_lock<std::mutex> lock(core->mutex);
+        if (core->shutdown) break;
+        if (core->refcount == 0) {
+          const bool had_state =
+              !core->phones.empty() || !core->raw_entries.empty() || !core->base_error.empty();
+          core->phones.clear();
+          core->raw_entries.clear();
+          core->base_error.clear();
+          lock.unlock();
+          if (!active_serials.empty() || !core->forwards.owned_forwards().empty()) {
+            core->forwards.remove_all_owned_forwards(1500, &core->cancel_adb);
+            active_serials.clear();
+          }
+          if (had_state) PhoneDiscoveryReceiver::notify_external_change();
+          lock.lock();
+          core->cv.wait(lock, [&] { return core->shutdown || core->refcount > 0; });
+          if (core->shutdown) break;
+        }
         configured_path = core->configured_adb_path;
         core->wake_now = false;
       }
@@ -181,38 +215,44 @@ class AdbPhoneDiscovery {
 
       if (adb_exe.empty()) {
         base_error = configured_path.empty()
-                         ? "adb not found. Install Android Platform-Tools or set the ADB path in Properties."
-                         : "Configured adb path was not found: " + configured_path;
+                         ? "adb not found. Install Android Platform-Tools or set the ADB path in the dock."
+                         : "Configured adb path was not found or invalid: " + configured_path;
         if (!last_adb_exe.empty()) {
-          core->forwards.remove_all_owned_forwards();
+          core->forwards.remove_all_owned_forwards(1500, &core->cancel_adb);
           active_serials.clear();
         }
       } else {
         last_adb_exe = adb_exe;
-        const auto res = openstream::adb::run_adb_command(adb_exe, {"devices", "-l"}, 3000);
+        const auto res =
+            openstream::adb::run_adb_command(adb_exe, {"devices", "-l"}, 3000, &core->cancel_adb);
+        if (res.cancelled) break;
         if (!res.launched || res.timed_out || res.exit_code != 0) {
           base_error = res.timed_out
                            ? "adb devices timed out. Check your USB cable or Android Platform-Tools."
-                           : "Could not run adb devices. Check the ADB path in Properties.";
+                           : "Could not run adb devices. Check the ADB path in the dock.";
         } else {
+          // Verify cached forwards still exist (recovers from quick unplug/replug
+          // between polls or an adb server restart).
+          core->forwards.reconcile_with_forward_list(adb_exe, &core->cancel_adb);
+
           entries = openstream::adb::parse_adb_devices_output(res.stdout_text);
           std::set<std::string> current_ready;
           for (const auto &entry : entries) {
             if (entry.is_usb_ready()) current_ready.insert(entry.serial);
           }
 
-          // Clean up forwards we created for any unplugged/disappeared serial.
           for (const auto &old_serial : active_serials) {
             if (current_ready.find(old_serial) == current_ready.end()) {
-              core->forwards.remove_forwards_for_serial(adb_exe, old_serial);
+              core->forwards.remove_forwards_for_serial(adb_exe, old_serial, &core->cancel_adb);
             }
           }
           active_serials = current_ready;
 
           for (const auto &entry : entries) {
-            if (!entry.is_usb_ready() || !core->running.load()) continue;
+            if (!entry.is_usb_ready() || core->cancel_adb.load()) continue;
             const int local_ctrl = core->forwards.ensure_forward(
-                adb_exe, entry.serial, openstream::adb::kDefaultAdbControlPort);
+                adb_exe, entry.serial, openstream::adb::kDefaultAdbControlPort,
+                entry.transport_id, &core->cancel_adb);
             if (local_ctrl <= 0) continue;
 
             QJsonObject hello;
@@ -222,7 +262,8 @@ class AdbPhoneDiscovery {
             const int remote_media = std::clamp(
                 json_int_value(hello, "adbMediaPort").value_or(openstream::adb::kDefaultAdbMediaPort),
                 1, 65535);
-            const int local_media = core->forwards.ensure_forward(adb_exe, entry.serial, remote_media);
+            const int local_media = core->forwards.ensure_forward(
+                adb_exe, entry.serial, remote_media, entry.transport_id, &core->cancel_adb);
             if (local_media <= 0) continue;
 
             PhoneDevice phone;
@@ -279,10 +320,10 @@ class AdbPhoneDiscovery {
 
       std::unique_lock<std::mutex> lock(core->mutex);
       core->cv.wait_for(lock, std::chrono::seconds(2), [&] {
-        return !core->running.load() || core->wake_now;
+        return core->shutdown || core->refcount == 0 || core->wake_now;
       });
     }
 
-    core->forwards.remove_all_owned_forwards();
+    core->forwards.remove_all_owned_forwards(1500, nullptr);
   }
 };

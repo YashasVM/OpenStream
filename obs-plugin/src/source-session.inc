@@ -17,7 +17,6 @@ struct OpenStreamSource {
   std::string slot_status = "Waiting for phone";
   std::string selected_phone_id = PhoneDiscoveryReceiver::kAutoPhoneId;
   std::string connection_transport = kTransportAuto;
-  std::string adb_path;
   std::string adb_serial;
   bool adb_discovery_acquired = false;
   int listener_port = 0;
@@ -80,7 +79,6 @@ struct OpenStreamSource {
   std::string active_slot_label;
   std::string active_selected_phone_id = PhoneDiscoveryReceiver::kAutoPhoneId;
   std::string active_connection_transport = kTransportAuto;
-  std::string active_adb_path;
   std::string active_adb_serial;
   std::optional<PhoneDevice> active_phone;
   std::vector<std::string> available_camera_lenses;

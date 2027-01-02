@@ -2,7 +2,7 @@
 
 If your phone cannot enable **USB tethering** (for example, carrier-locked phones) or Windows RNDIS routing fails, you can stream over a USB data cable using **ADB** instead. This is opt-in; Wi-Fi, hotspot, and USB tethering remain the default.
 
-1080p60, 4K30 SDR, and 10-bit HLG10 HDR all work over USB (ADB) when the phone is physically attached by USB. **Wireless ADB is rejected** so high modes never silently run over Wi-Fi.
+USB (ADB) is designed for 1080p60, 4K30 SDR, and 10-bit HLG10 HDR when the phone is physically attached by USB, and has not yet been tested end-to-end on physical Android hardware. **Wireless ADB is rejected** so high modes cannot silently run over Wi-Fi.
 
 ## Setup
 
@@ -10,8 +10,8 @@ If your phone cannot enable **USB tethering** (for example, carrier-locked phone
 OpenStream does not bundle `adb`. Install **Android SDK Platform-Tools** from [developer.android.com/tools/releases/platform-tools](https://developer.android.com/tools/releases/platform-tools) (or your Linux package manager, e.g. `sudo apt install adb`).
 
 OpenStream searches for `adb` in this order:
-1. **ADB executable path** in the OpenStream source **Properties** (optional)
-2. Your system `PATH`
+1. **ADB path (optional)** in the **OpenStream Camera Control** dock (stored per computer, never saved in OBS scene collections; must be an absolute local path to `adb` or `adb.exe`)
+2. Absolute directories on your system `PATH`
 3. Standard Android SDK locations (`ANDROID_SDK_ROOT`, `ANDROID_HOME`, `%LOCALAPPDATA%\Android\Sdk\platform-tools` on Windows, `~/Android/Sdk/platform-tools` and `/usr/bin/adb` on Linux)
 
 ### 2. Enable USB debugging on the phone
@@ -32,14 +32,14 @@ When several phones are plugged in over USB, each phone appears in the dock with
 ## Security & how it works
 
 - `adb forward` carries TCP only, so OpenStream sends framed MPEG-TS over a loopback-only (`127.0.0.1`) TCP socket (`OSADB1`) and forwards the HTTP control channel (`127.0.0.1:9101`) separately.
-- Because other apps on the phone can reach `127.0.0.1`, both the media socket handshake and all loopback control requests authenticate with the active session's `reservationToken`.
+- Because other apps on the phone can reach `127.0.0.1`, the `reservationToken` protects an **active** session: both the media socket handshake and all loopback control requests authenticate with the active session's token. It does **not** prevent another app on the phone from making the initial `/reserve` while the phone is free (unreserved).
 - OpenStream removes only the port forwards it created and never runs `adb kill-server`.
 
 ## Troubleshooting
 
 | Message | What to do |
 | --- | --- |
-| `adb not found` | Install Android Platform-Tools, add it to `PATH`, or set **ADB executable path** in source **Properties**. |
+| `adb not found` | Install Android Platform-Tools, add it to `PATH`, or set **ADB path (optional)** in the OpenStream dock. |
 | `USB device <serial> is unauthorized` | Unlock the phone and tap **Allow** on the **Allow USB debugging?** dialog. If no prompt appears, revoke USB debugging authorizations in Developer options and replug the cable. |
 | `USB device <serial> is offline` | Unplug and replug the USB data cable, or try another USB port/cable. |
 | `No USB permission` (Linux) | Add your user to `plugdev` and install `android-sdk-platform-tools-common` (udev rules). |

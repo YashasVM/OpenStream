@@ -3,9 +3,14 @@ package dev.openstream.app.stream
 import java.security.MessageDigest
 
 /**
- * Kotlin-side mirror of the OSADB1 framed, authenticated loopback TCP protocol.
- * Mirrors `adb_tcp_framing.hpp` (Android JNI) and `adb-framing.hpp` (OBS plugin)
- * so JVM unit tests can exercise framing, bounds, partial reads, and auth rules.
+ * Kotlin reference implementation of the OSADB1 framed, authenticated loopback
+ * TCP protocol constants and framing rules.
+ *
+ * The live Android sender handshake and framing run in native C++
+ * (`android/app/src/main/cpp/openstream_srt.cpp`), while OBS parses frames in
+ * `obs-plugin/src/adb-framing.hpp`. JVM unit tests in `AdbTcpProtocolTest`
+ * exercise this Kotlin copy and `CameraControlServer`'s loopback token check,
+ * not the native C++ handshake in `openstream_srt.cpp`.
  */
 object AdbTcpProtocol {
     const val DEFAULT_ADB_MEDIA_PORT = 9102
