@@ -5,6 +5,7 @@
 #include "iso-timeline.hpp"
 #include "camera-overview.hpp"
 #include "update-notice.hpp"
+#include "user-count.hpp"
 
 #include <QDateTime>
 #include <QFileInfo>
@@ -291,6 +292,8 @@ class OpenStreamDock final : public QWidget {
 
     buildSettings(content, layout);
     layout->addWidget(new UpdateNotice(content));
+    user_count_ = new UserCount(content);
+    layout->addWidget(user_count_);
 
     layout->addStretch();
 
@@ -2331,6 +2334,9 @@ class OpenStreamDock final : public QWidget {
     const bool visible = dockVisible();
     if (visible) refreshSourceWidgets();
     overview_->refresh(sources_, visible);
+    if (std::any_of(sources_.begin(), sources_.end(),
+                    [](obs_source_t *source) { return openstream_camera_connection_status(source).receiving; }))
+      user_count_->camera_live();
     refreshIsoStatus();
   }
 
@@ -2549,6 +2555,7 @@ class OpenStreamDock final : public QWidget {
   QPushButton *manual_exposure_apply_ = nullptr;
 
   CameraOverview *overview_ = nullptr;
+  UserCount *user_count_ = nullptr;
 
   // Tabs & Multi-Cam ISO Recording
   QTabWidget *tabs_ = nullptr;

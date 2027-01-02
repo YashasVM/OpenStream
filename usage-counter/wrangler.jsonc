@@ -1,0 +1,17 @@
+{
+  "name": "openstream-count",
+  "account_id": "bb13c5aed893f0140aacff72cab0747b",
+  "main": "worker.js",
+  "compatibility_date": "2026-10-21",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "openstream-count.yash0.in", "custom_domain": true }],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "openstream-count", "database_id": "e4e24019-2e5d-45c0-bddd-d49c2976f91c" }
+  ],
+  "ratelimits": [
+    { "name": "LIMIT", "namespace_id": "4301", "simple": { "limit": 10, "period": 60 } }
+  ],
+  // The app promises that requests are not logged. Keep this off.
+  "observability": { "enabled": false }
+}

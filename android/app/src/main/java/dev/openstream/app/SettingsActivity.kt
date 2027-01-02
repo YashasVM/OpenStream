@@ -37,6 +37,7 @@ import dev.openstream.app.network.HighQualityCapabilities
 import dev.openstream.app.stream.ConnectionTarget
 import dev.openstream.app.stream.StreamConfig
 import dev.openstream.app.stream.VideoQuality
+import dev.openstream.app.count.UserCount
 import dev.openstream.app.update.UpdateCheck
 
 /** Video quality, streaming behaviour and connection. Changes are saved as they are made. */
@@ -128,6 +129,12 @@ class SettingsActivity : Activity() {
                     runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateCheck.RELEASE_PAGE))) }
                 }
             }
+        }
+
+        section("User count")
+        card {
+            toggle("Count me as a user", KEY_COUNT_ME, false)
+            row("What is sent") { UserCount.openPage(this@SettingsActivity) }
         }
 
         checkCapabilities()
@@ -485,6 +492,7 @@ class SettingsActivity : Activity() {
         const val KEY_FRAMING_GRID = "framing_grid"
         const val KEY_TALLY = "tally"
         const val KEY_UPDATE_CHECK = "check_for_updates"
+        const val KEY_COUNT_ME = "count_me"
         const val KEY_STREAM_WHEN_HIDDEN = "stream_when_hidden"
         const val KEY_AUTO_HIDE_HUD = "auto_hide_hud"
         const val KEY_STAY_ON_DEFAULT = "stay_on_default"

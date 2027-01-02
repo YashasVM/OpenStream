@@ -1,4 +1,5 @@
 #include "update-notice.hpp"
+#include "https-request.hpp"
 #include "update-version.hpp"
 
 #include <QCheckBox>
@@ -7,7 +8,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
-#include <QLibrary>
 #include <QPromise>
 #include <QSettings>
 #include <QTimer>
@@ -17,42 +17,6 @@ namespace {
 constexpr int kSecondsPerDay = 86400;
 
 QSettings settings() { return QSettings("OpenStream", "OpenStreamOBS"); }
-
-size_t append(char *data, size_t size, size_t count, void *out) {
-  auto *body = static_cast<QByteArray *>(out);
-  if (body->size() + static_cast<qsizetype>(size * count) > 1024 * 1024) return 0;
-  body->append(data, static_cast<qsizetype>(size * count));
-  return size * count;
-}
-
-// OBS already ships libcurl on every platform. Looking it up here avoids a new
-// link dependency, and without it there is simply no update notice.
-QByteArray fetch_latest_release() {
-#ifdef _WIN32
-  QLibrary curl("libcurl");
-#else
-  QLibrary curl("curl", 4);
-#endif
-  const auto init = reinterpret_cast<void *(*)()>(curl.resolve("curl_easy_init"));
-  const auto set = reinterpret_cast<int (*)(void *, int, ...)>(curl.resolve("curl_easy_setopt"));
-  const auto perform = reinterpret_cast<int (*)(void *)>(curl.resolve("curl_easy_perform"));
-  const auto cleanup = reinterpret_cast<void (*)(void *)>(curl.resolve("curl_easy_cleanup"));
-  if (!init || !set || !perform || !cleanup) return {};
-  void *handle = init();
-  if (!handle) return {};
-  QByteArray body;
-  // Option numbers are part of libcurl's stable ABI.
-  set(handle, 10002 /* URL */, "https://api.github.com/repos/YashasVM/OpenStream/releases/latest");
-  set(handle, 10018 /* USERAGENT */, "OpenStream");
-  set(handle, 13 /* TIMEOUT */, 5L);
-  set(handle, 99 /* NOSIGNAL */, 1L);
-  set(handle, 45 /* FAILONERROR */, 1L);
-  set(handle, 20011 /* WRITEFUNCTION */, &append);
-  set(handle, 10001 /* WRITEDATA */, &body);
-  const int error = perform(handle);
-  cleanup(handle);
-  return error == 0 ? body : QByteArray();
-}
 }  // namespace
 
 UpdateNotice::UpdateNotice(QWidget *parent) : QWidget(parent) {
@@ -111,7 +75,7 @@ void UpdateNotice::check() {
   reply.start();
   reply_->setFuture(reply.future());
   worker_ = std::async(std::launch::async, [reply = std::move(reply)]() mutable {
-    reply.addResult(fetch_latest_release());
+    reply.addResult(https_request("https://api.github.com/repos/YashasVM/OpenStream/releases/latest").value_or(QByteArray()));
     reply.finish();
   });
 }
