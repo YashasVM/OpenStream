@@ -149,7 +149,7 @@ Offsets use the arrival of each segment’s first keyframe at OBS. Different net
 - [x] Direct Camera2 HLG10 → hardware HEVC Main10 → MPEG-TS (`0x24` + VPS/SPS/PPS) → OBS `I010`/`P010` with BT.2020/HLG metadata and strict 8-bit downgrade rejection
 
 **Screen Share & IRL**
-- [x] In-app Android screen share via `MediaProjection` with explicit consent, foreground service, and revocation teardown
+- [x] In-app Android screen share via `MediaProjection` with explicit consent, foreground service, and revocation teardown: Android 14+ single-app or full-screen choice with live resize/visibility handling, plus Android 10+ opt-in internal app audio (`AudioPlaybackCapture`) with live switching between Microphone, App audio, Mic + App audio, and Muted (some apps block playback capture — see [docs/screen-share.md](docs/screen-share.md))
 - [x] Standalone `scrcpy` screen-share launcher (`screen-share/`) with per-app virtual display mode
 - [x] Built-in IRL Live (Beta) for direct RTMP(S)/SRT streaming to Twitch, YouTube, Kick, Facebook, or custom servers with locked-screen capture, ABR, auto-reconnect, and network handover *(single-destination H.264; unencrypted custom SRT; no OAuth, chat, or SRTLA)*
 - [x] Companion self-hosted [OpenStream-IRL](openstream-irl/README.md) Android + Tailscale HLS relay with on-device MPEG-TS buffering for OBS Browser Source
